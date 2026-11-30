@@ -1,0 +1,790 @@
+//! Ecclesia Editor root NSH application module (`dev.ecclesia.editor`).
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::sync::RwLock;
+
+use ecclesia_shell::{ShellLaunchConfig, root_shell_with_config};
+use ecclesia_ui::theme::{Density, ThemeChoice, apply as apply_theme, tokens_for};
+use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::element::Root;
+use nsh_core::element::desktop::{
+    OpenChange, current_window, on_last_window_closed, quit, set_quit_mode, window,
+};
+use nsh_core::geometry::{px, size};
+use nsh_core::prelude::*;
+
+/// Canonical application bundle identifier (`D8`).
+pub const APP_ID: &str = "dev.ecclesia.editor";
+
+/// Core 4 static hinted `Maple Mono NF` faces bundled alongside the executable in `fonts/`.
+pub const BUNDLED_CODE_FONT_FILES: [&str; 4] = [
+    "MapleMono-NF-Regular.ttf",
+    "MapleMono-NF-Bold.ttf",
+    "MapleMono-NF-Italic.ttf",
+    "MapleMono-NF-BoldItalic.ttf",
+];
+
+const MAIN_WINDOW_SIZE: (f32, f32) = (1360.0, 860.0);
+
+static LAUNCH_CONFIG: RwLock<Option<ShellLaunchConfig>> = RwLock::new(None);
+
+/// Locates the bundled `fonts/` directory next to the executable (installed/portable builds),
+/// falling back to the repository packaging assets directory during development.
+#[must_use]
+pub fn find_bundled_fonts_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("fonts");
+        if sibling.join(BUNDLED_CODE_FONT_FILES[0]).is_file() {
+            return Some(sibling);
+        }
+    }
+    let cwd_assets = PathBuf::from("packaging/windows/Assets/fonts");
+    if cwd_assets.join(BUNDLED_CODE_FONT_FILES[0]).is_file() {
+        return Some(cwd_assets);
+    }
+    let manifest_assets =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows/Assets/fonts");
+    if manifest_assets.join(BUNDLED_CODE_FONT_FILES[0]).is_file() {
+        return Some(manifest_assets);
+    }
+    None
+}
+
+fn register_bundled_code_fonts() {
+    let Some(fonts_dir) = find_bundled_fonts_dir() else {
+        return;
+    };
+    spawn(async move {
+        let loaded = blocking(move || {
+            let mut faces = Vec::with_capacity(BUNDLED_CODE_FONT_FILES.len());
+            for file in BUNDLED_CODE_FONT_FILES {
+                let path = fonts_dir.join(file);
+                if let Ok(bytes) = std::fs::read(&path) {
+                    faces.push(bytes);
+                }
+            }
+            faces
+        })
+        .await;
+
+        if let Ok(faces) = loaded {
+            for bytes in faces {
+                let _ = register_font(bytes).await;
+            }
+        }
+    });
+}
+
+/// Sets the process-wide launch configuration parsed from CLI flags before mounting [`root`].
+pub fn set_launch_config(config: ShellLaunchConfig) {
+    if let Ok(mut guard) = LAUNCH_CONFIG.write() {
+        *guard = Some(config);
+    }
+}
+
+/// The app's UI set (`nsh.json` `"rust"`).
+#[native_module("ecclesia/editor")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+}
+
+/// Root application component rendered by the NSH desktop runtime in Pure Rust mode.
+///
+/// Declares the NSH 0.7.2 Window Model v2 top-level window (`id("main")`) with a custom
+/// frameless Vivaldi-inspired title bar (`TitleBarStyle::Hidden`) and clean quit on close.
+#[component]
+pub fn App() -> impl IntoElement {
+    apply_theme(ThemeChoice::default());
+    register_bundled_code_fonts();
+    set_quit_mode(QuitMode::LastWindowClosed);
+    on_last_window_closed(quit);
+
+    let config = LAUNCH_CONFIG
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+    let closed = Cell::new(false);
+    let title_bar_height = Density::Regular.metrics().title_bar_height;
+
+    window()
+        .id("main")
+        .title("Ecclesia Editor".to_owned())
+        .default_size(size(px(MAIN_WINDOW_SIZE.0), px(MAIN_WINDOW_SIZE.1)))
+        .restore_bounds(true)
+        .on_open_change(move |event: &OpenChange| {
+            if !event.open && !closed.replace(true) {
+                quit();
+            }
+        })
+        .content(move || {
+            let mut bar = TitleBarOptions::default();
+            bar.style = TitleBarStyle::Hidden;
+            bar.height = Some(px(title_bar_height));
+            let mut attrs = WindowAttributes::default();
+            attrs.title_bar = Some(bar);
+            current_window().set(attrs);
+
+            view()
+                .flex_1()
+                .bg(move || nsh_base::theme().background)
+                .child(root_shell_with_config(config.clone()))
+        })
+}
+
+/// Constructs the NSH [`Root`] with Ecclesia Editor's OKLCH theme tokens pre-applied before first paint.
+#[must_use]
+pub fn root() -> Root {
+    let choice = ThemeChoice::default();
+    Root::of::<App>()
+        .tokens(tokens_for(choice))
+        .appearance(choice.appearance)
+}
+
+/// Converts parsed `ecclesia-cli` arguments into [`ShellLaunchConfig`].
+#[must_use]
+pub fn launch_config_from_cli(cmd: &ecclesia_cli::CliCommand) -> ShellLaunchConfig {
+    match cmd {
+        ecclesia_cli::CliCommand::Open {
+            targets,
+            view_mode,
+            options,
+            ..
+        } => {
+            let mut workspace_root = None;
+            let mut initial_files = Vec::new();
+            for target in targets {
+                if target.path.is_dir() && workspace_root.is_none() {
+                    workspace_root = Some(target.path.clone());
+                } else {
+                    if workspace_root.is_none()
+                        && let Some(parent) = target.path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        workspace_root = Some(parent.to_path_buf());
+                    }
+                    initial_files.push(target.path.clone());
+                }
+            }
+            ShellLaunchConfig {
+                workspace_root,
+                start_offline: options.offline,
+                start_in_note: false,
+                note_title: None,
+                initial_files,
+                start_hex: matches!(view_mode, ecclesia_cli::OpenViewMode::Hex),
+            }
+        }
+        ecclesia_cli::CliCommand::Note { target, options } => ShellLaunchConfig {
+            workspace_root: None,
+            start_offline: options.offline,
+            start_in_note: true,
+            note_title: target.clone(),
+            initial_files: Vec::new(),
+            start_hex: false,
+        },
+        ecclesia_cli::CliCommand::Diff {
+            left,
+            right,
+            options,
+        } => ShellLaunchConfig {
+            workspace_root: left
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf),
+            start_offline: options.offline,
+            start_in_note: false,
+            note_title: None,
+            initial_files: vec![left.clone(), right.clone()],
+            start_hex: false,
+        },
+        ecclesia_cli::CliCommand::Merge {
+            local,
+            remote,
+            base,
+            output,
+            options,
+        } => {
+            let mut initial_files = vec![local.clone(), remote.clone(), base.clone()];
+            if let Some(out) = output {
+                initial_files.push(out.clone());
+            }
+            ShellLaunchConfig {
+                workspace_root: local
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf),
+                start_offline: options.offline,
+                start_in_note: false,
+                note_title: None,
+                initial_files,
+                start_hex: false,
+            }
+        }
+        ecclesia_cli::CliCommand::Help | ecclesia_cli::CliCommand::Version => {
+            ShellLaunchConfig::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    struct TempWorkspace(std::path::PathBuf);
+
+    impl TempWorkspace {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "ecclesia_app_{label}_{}_{}",
+                std::process::id(),
+                nanos
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static HEADLESS_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn app_boots_headless_with_vivaldi_shell_and_exercises_core_flows() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("headless_e2e");
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        // 1. Verify Vivaldi chrome, default VS Code mode, active Rust tab, and live O(log N) word count.
+        h.wait_for("Default Workspace").expect("workspace pill");
+        h.wait_for("main.rs").expect("active tab");
+        h.wait_for("VS Code").expect("default VS Code input mode");
+        h.wait_for("23 words").expect("live O(log N) word count");
+
+        // 2. Switch to Typst sample -> triggers Smart Typst Auto-Tile + real system `typst` preview!
+        h.press("paper.typ (Typst + Live Preview)")
+            .expect("open typst sample");
+        h.wait_for("typst").expect("typst language badge");
+        h.wait_for("#set page(paper: \"a4\", margin: 2cm)")
+            .expect("typst source synced into editor");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("tiled Typst live preview pane");
+
+        // 2a-i. Toggle Output Document Dark Mode icon on the Typst preview toolbar!
+        h.press("Switch Output Document to Dark Mode")
+            .expect("switch typst preview to dark mode");
+        h.wait_for("Switch Output Document to Light Mode")
+            .expect("dark mode active toggle icon");
+        h.press("Switch Output Document to Light Mode")
+            .expect("switch typst preview back to light mode");
+
+        // 2a-ii. Open Typst Autocomplete & Command Help popup and verify live command catalog!
+        h.press("Typst Autocomplete & Command Help (Ctrl+Space)")
+            .expect("open typst autocomplete popup");
+        h.wait_for("Typst Autocomplete & Command Help")
+            .expect("typst autocomplete popup header");
+        h.press("Close").expect("close typst autocomplete popup");
+
+        // 2a-iii. Open Tinymist Typst Studio sidebar -> verify all 6 tabs + Typst icon size controls!
+        h.press("Typst Studio").expect("open typst studio sidebar");
+        h.wait_for("TYPST STUDIO (TINYMIST)")
+            .expect("typst studio drawer title");
+        h.wait_for("Symbols").expect("symbols tab");
+        h.wait_for("18px").expect("default typst icon size");
+        h.press("Increase Typst Icon Size")
+            .expect("increase typst icon size");
+        h.wait_for("20px").expect("increased typst icon size");
+        h.press("Decrease Typst Icon Size")
+            .expect("decrease typst icon size");
+        h.wait_for("18px").expect("restored typst icon size");
+        h.wait_for("Greek").expect("math symbol category pills");
+        h.press("Docs").expect("switch to docs tab");
+        h.press("Templates").expect("switch to templates tab");
+        h.press("Export").expect("switch to export tab");
+        h.wait_for("PDF 1.7").expect("export hub pdf preset");
+        h.press("Explorer").expect("return to explorer sidebar");
+
+        // 2b. Switch to Markdown sample -> triggers native NSH `TextView` live preview!
+        h.press("guide.md (Markdown + NSH Preview)")
+            .expect("open markdown guide");
+        h.wait_for("markdown").expect("markdown language badge");
+        h.wait_for("MARKDOWN LIVE PREVIEW (NSH TEXTVIEW)")
+            .expect("native NSH Markdown preview pane");
+
+        // 2c. Open Settings modal -> verify paste inputs for `typst` and `tinymist` paths!
+        h.press("Settings (Typst & Tinymist Paths)")
+            .expect("open settings modal");
+        h.wait_for("System Typst Binary Path")
+            .expect("typst path setting");
+        h.wait_for("System Tinymist Binary Path (Background Runner)")
+            .expect("tinymist path setting");
+        h.press("Close").expect("close settings modal");
+
+        // 3. Open Quick Commands (F2) and create a persistent Buffer Note (zero nagging, SQLite WAL).
+        h.press("Quick Commands (F2)").expect("open quick commands");
+        h.wait_for("New Persistent Buffer Note")
+            .expect("quick commands list");
+        h.press("New Persistent Buffer Note")
+            .expect("create buffer note");
+        h.wait_for("markdown")
+            .expect("buffer note markdown language");
+
+        // 4. Toggle Start Page dashboard and return cleanly.
+        h.press("Start Page").expect("open start page");
+        h.wait_for("BATTERIES INCLUDED IN CORE")
+            .expect("start page cards");
+        h.press("Return to Editor").expect("close start page");
+
+        // 5. Switch 3-tier Input Mode from VS Code -> Vim / LazyVim.
+        h.press("VS Code").expect("switch to vim/lazyvim");
+        h.wait_for("Vim / LazyVim")
+            .expect("vim/lazyvim status badge");
+
+        // 6. Toggle Air-Gapped Offline Mode (`NetGate`) and Break Mode (`Ctrl+.`).
+        h.press("Local").expect("enable air-gapped offline mode");
+        h.wait_for("Offline").expect("offline status badge");
+        h.press("Break").expect("enter break mode");
+        h.wait_for("Break Mode — Take a breath")
+            .expect("break mode veil");
+        h.press("Resume Editing (Ctrl+.)")
+            .expect("resume from break mode");
+    }
+
+    #[test]
+    fn keyboard_shortcuts_and_tinymist_chords_work_end_to_end() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("shortcuts_e2e");
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("main.rs").expect("initial tab");
+
+        // --- 1. Command Palette & Quick Open (`F1`, `F2`, `Ctrl+Shift+P`, `Ctrl+P`, `Escape`) ---
+        for key in ["f1", "f2", "ctrl+shift+p", "ctrl+p"] {
+            h.press_key(key)
+                .unwrap_or_else(|e| panic!("{key} failed: {e}"));
+            h.wait_for("New Persistent Buffer Note")
+                .unwrap_or_else(|e| panic!("command palette did not open via {key}: {e}"));
+            h.press_key("escape")
+                .expect("Escape closes command palette");
+        }
+
+        // --- 2. Settings (`Ctrl+,`), Start Page (`Ctrl+Shift+H`), Word Summary (`Ctrl+Shift+C`), Terminal (`Ctrl+\``) ---
+        h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+        h.wait_for("Typst Icons & Math Symbols Size")
+            .expect("settings modal opened via Ctrl+,");
+        h.press_key("escape").expect("Escape closes settings");
+
+        h.press_key("ctrl+shift+h")
+            .expect("Ctrl+Shift+H opens Start Page");
+        h.wait_for("BATTERIES INCLUDED IN CORE")
+            .expect("Start Page via Ctrl+Shift+H");
+        h.press_key("ctrl+shift+h")
+            .expect("Ctrl+Shift+H closes Start Page");
+
+        h.press_key("ctrl+shift+c")
+            .expect("Ctrl+Shift+C opens Word Summary");
+        h.wait_for("Reading Time")
+            .expect("word summary popover via Ctrl+Shift+C");
+        h.press_key("escape").expect("Escape closes Word Summary");
+
+        h.press_key("ctrl+`").expect("Ctrl+` opens Terminal drawer");
+        h.wait_for("INTEGRATED TERMINAL (VT100 · OSC 133)")
+            .expect("terminal drawer via Ctrl+`");
+        h.press_key("ctrl+`")
+            .expect("Ctrl+` closes Terminal drawer");
+
+        // --- 3. Sidebar Toggle (`Ctrl+B`, `F4`, `Ctrl+K B`) & Ecclesia Workspaces Branding ---
+        h.press("Workspaces").expect("open Workspaces panel");
+        h.wait_for("ECCLESIA WORKSPACES")
+            .expect("Ecclesia Workspaces heading");
+        h.wait_for("Tab Style: Pill").expect("Pill tab style label");
+
+        h.press_key("ctrl+b").expect("Ctrl+B hides sidebar");
+        h.press_key("ctrl+b").expect("Ctrl+B shows sidebar");
+        h.wait_for("ECCLESIA WORKSPACES")
+            .expect("sidebar restored via Ctrl+B");
+        h.press_key("f4").expect("F4 hides sidebar");
+        h.press_key("f4").expect("F4 shows sidebar");
+        h.wait_for("ECCLESIA WORKSPACES")
+            .expect("sidebar restored via F4");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("b").expect("Ctrl+K B hides sidebar");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("b").expect("Ctrl+K B restores sidebar");
+        h.wait_for("ECCLESIA WORKSPACES")
+            .expect("sidebar restored via Ctrl+K B");
+
+        // --- 4. All Activity Bar Panel Shortcuts (`Ctrl+Shift+E/F/G/D/X/Y/O/N`, `Ctrl+F`, `Ctrl+H`, `Alt+Ctrl+F`) ---
+        h.press_key("ctrl+f").expect("Ctrl+F focuses Find");
+        h.wait_for("FIND IN ACTIVE BUFFER")
+            .expect("Search/Find via Ctrl+F");
+        h.press_key("ctrl+shift+e").expect("Ctrl+Shift+E Explorer");
+        h.wait_for("QUICK SAMPLES")
+            .expect("Explorer via Ctrl+Shift+E");
+        h.press_key("ctrl+h").expect("Ctrl+H Find/Replace");
+        h.wait_for("FIND IN ACTIVE BUFFER")
+            .expect("Search via Ctrl+H");
+        h.press_key("ctrl+shift+g")
+            .expect("Ctrl+Shift+G Source Control");
+        h.wait_for("LOCAL GIT & COMMIT GRAPH")
+            .expect("Source Control via Ctrl+Shift+G");
+        h.press_key("alt+ctrl+f").expect("Alt+Ctrl+F Find/Replace");
+        h.wait_for("FIND IN ACTIVE BUFFER")
+            .expect("Search via Alt+Ctrl+F");
+        h.press_key("ctrl+shift+d")
+            .expect("Ctrl+Shift+D Diagnostics/Debug");
+        h.wait_for("LSP 3.18 & :MASON TOOLCHAINS")
+            .expect("Diagnostics via Ctrl+Shift+D");
+        h.press_key("ctrl+shift+o").expect("Ctrl+Shift+O Outline");
+        h.wait_for("SYNTAX-AWARE PROSE ANALYTICS")
+            .expect("Outline via Ctrl+Shift+O");
+        h.press_key("ctrl+shift+n")
+            .expect("Ctrl+Shift+N Buffer Notes");
+        h.wait_for("INDESTRUCTIBLE NOTES (SQLITE WAL)")
+            .expect("Buffer Notes via Ctrl+Shift+N");
+        h.press_key("ctrl+shift+f").expect("Ctrl+Shift+F Search");
+        h.wait_for("FIND IN ACTIVE BUFFER")
+            .expect("Search via Ctrl+Shift+F");
+        h.press_key("ctrl+shift+x")
+            .expect("Ctrl+Shift+X Typst Studio");
+        h.wait_for("TYPST STUDIO (TINYMIST)")
+            .expect("Typst Studio via Ctrl+Shift+X");
+        h.press_key("ctrl+shift+e").expect("return to Explorer");
+        h.press_key("ctrl+shift+y")
+            .expect("Ctrl+Shift+Y Typst Studio");
+        h.wait_for("TYPST STUDIO (TINYMIST)")
+            .expect("Typst Studio via Ctrl+Shift+Y");
+
+        // --- 5. Tab Switching, Creation, Save, Close & Reopen ---
+        h.press_key("ctrl+2").expect("Ctrl+2 -> script.py");
+        h.wait_for("python").expect("script.py via Ctrl+2");
+        h.press_key("ctrl+1").expect("Ctrl+1 -> main.rs");
+        h.wait_for("rust").expect("main.rs via Ctrl+1");
+        h.press_key("ctrl+pagedown")
+            .expect("Ctrl+PageDown -> next tab");
+        h.wait_for("python").expect("next tab via Ctrl+PageDown");
+        h.press_key("ctrl+pageup").expect("Ctrl+PageUp -> prev tab");
+        h.wait_for("rust").expect("prev tab via Ctrl+PageUp");
+        h.press_key("ctrl+tab").expect("Ctrl+Tab -> MRU tab");
+        h.wait_for("python").expect("MRU tab via Ctrl+Tab");
+        h.press_key("ctrl+shift+tab")
+            .expect("Ctrl+Shift+Tab -> prev tab");
+        h.wait_for("rust").expect("prev tab via Ctrl+Shift+Tab");
+
+        h.press_key("ctrl+s").expect("Ctrl+S on untitled sample");
+        h.wait_for("Untitled buffer has no disk path yet")
+            .expect("Ctrl+S status feedback");
+
+        h.press_key("ctrl+n").expect("Ctrl+N new buffer note");
+        h.wait_for("markdown").expect("new note via Ctrl+N");
+        h.press_key("ctrl+s").expect("Ctrl+S on buffer note");
+        h.wait_for("Buffer Note is auto-saved")
+            .expect("auto-saved note feedback");
+        h.press_key("ctrl+w").expect("Ctrl+W closes active tab");
+        h.press_key("ctrl+shift+t")
+            .expect("Ctrl+Shift+T reopens closed tab");
+        h.wait_for("Restored last closed tab/stack")
+            .expect("reopen tab via Ctrl+Shift+T");
+        h.press_key("ctrl+alt+n")
+            .expect("Ctrl+Alt+N creates another note");
+        h.wait_for("markdown").expect("new note via Ctrl+Alt+N");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("w").expect("Ctrl+K W closes active tab");
+
+        h.press_key("ctrl+\\").expect("Ctrl+\\ splits editor");
+        h.wait_for("Tile Vertical")
+            .expect("split vertical via Ctrl+\\");
+        h.press_key("ctrl+f9").expect("Ctrl+F9 cycles tiling");
+        h.wait_for("Tile Horizontal")
+            .expect("tile horizontal via Ctrl+F9");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("u").expect("Ctrl+K U untiles");
+        h.wait_for("Untiled to single pane")
+            .expect("untile via Ctrl+K U");
+
+        // --- 6. Zoom In / Zoom Out / Reset (`Ctrl+=`, `Ctrl+Shift+=`, `Ctrl+-`, `Ctrl+Shift+-`, `Ctrl+0`) ---
+        h.press_key("ctrl+=").expect("Ctrl+= zooms in");
+        h.wait_for("115%").expect("zoom 115% via Ctrl+=");
+        h.press_key("ctrl+shift+=")
+            .expect("Ctrl+Shift+= (Ctrl++) zooms in");
+        h.wait_for("130%").expect("zoom 130% via Ctrl+Shift+=");
+        h.press_key("ctrl+-").expect("Ctrl+- zooms out");
+        h.wait_for("115%").expect("zoom 115% via Ctrl+-");
+        h.press_key("ctrl+shift+-").expect("Ctrl+Shift+- zooms out");
+        h.wait_for("100%").expect("zoom 100% via Ctrl+Shift+-");
+        h.press_key("ctrl+=").expect("Ctrl+= zooms in before reset");
+        h.wait_for("115%").expect("zoom 115% before reset");
+        h.press_key("ctrl+0").expect("Ctrl+0 resets zoom");
+        h.wait_for("Zoom reset: 100% (13.0pt)")
+            .expect("zoom reset via Ctrl+0");
+
+        // --- 7. Markdown Preview Shortcuts (`Ctrl+Shift+M`, `Ctrl+Shift+V`) ---
+        h.press_key("ctrl+shift+e").expect("Explorer");
+        h.press("guide.md (Markdown + NSH Preview)")
+            .expect("open guide.md");
+        h.wait_for("MARKDOWN LIVE PREVIEW (NSH TEXTVIEW)")
+            .expect("markdown split preview");
+        h.press_key("ctrl+shift+m")
+            .expect("Ctrl+Shift+M cycles markdown view");
+        h.wait_for("MD: Preview")
+            .expect("markdown preview only via Ctrl+Shift+M");
+        h.press_key("ctrl+shift+v")
+            .expect("Ctrl+Shift+V cycles markdown view");
+        h.wait_for("MD: Source")
+            .expect("markdown source only via Ctrl+Shift+V");
+        h.press_key("ctrl+shift+m")
+            .expect("Ctrl+Shift+M back to split");
+
+        // --- 8. Complete Typst & Tinymist Shortcut + Chord Suite ---
+        h.press("paper.typ (Typst + Live Preview)")
+            .expect("open paper.typ");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("typst preview active");
+
+        // Icon size (`Ctrl+Alt+]`, `Ctrl+Alt+[`, `Ctrl+Alt+0`) & All 340 symbols rendered
+        h.press_key("ctrl+shift+x").expect("Typst Studio");
+        h.wait_for("340 symbols")
+            .expect("All tab shows complete 340-symbol catalog");
+        h.wait_for("∞")
+            .expect("late-catalog symbol ∞ rendered under All (no 48-symbol truncation)");
+        h.press_key("ctrl+alt+]")
+            .expect("Ctrl+Alt+] increases Typst icon size");
+        h.wait_for("20px").expect("icon size 20px via Ctrl+Alt+]");
+        h.press_key("ctrl+alt+[")
+            .expect("Ctrl+Alt+[ decreases Typst icon size");
+        h.wait_for("18px").expect("icon size 18px via Ctrl+Alt+[");
+        h.press_key("ctrl+alt+]").expect("bump to 20px");
+        h.press_key("ctrl+alt+0")
+            .expect("Ctrl+Alt+0 resets Typst icon size");
+        h.wait_for("18px").expect("icon size reset via Ctrl+Alt+0");
+
+        // Dark mode (`Ctrl+Alt+D` + `Ctrl+K D`)
+        h.press_key("ctrl+alt+d")
+            .expect("Ctrl+Alt+D toggles preview dark mode");
+        h.wait_for("Typst output preview: Dark Mode")
+            .expect("dark mode via Ctrl+Alt+D");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("d").expect("Ctrl+K D toggles back to light");
+        h.wait_for("Typst output preview: Light Mode")
+            .expect("light mode via Ctrl+K D");
+
+        // Pin Main (`Ctrl+Alt+P` + `Ctrl+K P`)
+        h.press_key("ctrl+alt+p").expect("Ctrl+Alt+P pins main");
+        h.wait_for("Pinned main Typst file: paper.typ")
+            .expect("pinned via Ctrl+Alt+P");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("p").expect("Ctrl+K P unpins main");
+        h.wait_for("Unpinned main Typst file")
+            .expect("unpinned via Ctrl+K P");
+
+        // Preview to Side (`Ctrl+K U` -> `Ctrl+K V`, `Ctrl+Shift+B`, `F5`)
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("u").expect("Ctrl+K U untiles");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("v").expect("Ctrl+K V opens preview to side");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("preview opened via Ctrl+K V");
+        // Export PDF (`Ctrl+Alt+E`), Clear Cache (`Ctrl+K C`), Format (`Alt+Shift+F`), Compile (`Ctrl+Shift+B`, `F5`)
+        h.press_key("ctrl+alt+e")
+            .expect("Ctrl+Alt+E exports Typst PDF");
+        h.wait_for("Exported PDF 1.7 -> paper.pdf")
+            .expect("PDF exported via Ctrl+Alt+E");
+        assert!(
+            tmp.0.join("exports").join("paper.pdf").exists(),
+            "Ctrl+Alt+E must produce real paper.pdf on disk"
+        );
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("c").expect("Ctrl+K C clears Tinymist cache");
+        h.wait_for("Cleared Tinymist compiler cache")
+            .expect("cache cleared via Ctrl+K C");
+        h.press_key("alt+shift+f")
+            .expect("Alt+Shift+F formats Typst document");
+        h.press_key("ctrl+shift+b")
+            .expect("Ctrl+Shift+B recompiles Typst");
+        h.press_key("f5").expect("F5 recompiles Typst");
+
+        // Theme (`Ctrl+K T` -> Dracula -> Material), Save Session (`Ctrl+K S`), Zen/Break (`Ctrl+K Z`), Cancel Chord (`Ctrl+K Escape`)
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("t")
+            .expect("Ctrl+K T cycles color theme to Dracula");
+        h.wait_for("Theme: Dracula")
+            .expect("Dracula theme activated via Ctrl+K T");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("t")
+            .expect("Ctrl+K T cycles color theme to Material");
+        h.wait_for("Theme: Material")
+            .expect("Material theme activated via Ctrl+K T");
+        h.press_key("ctrl+,")
+            .expect("open Settings to check Material & Dracula presets");
+        h.wait_for("Material Palette: Background #212121 · Foreground #EEFFFF · Accent #80CBC4")
+            .expect("Material hex palette verified in Settings");
+        h.press("Dracula")
+            .expect("select Dracula theme in Settings");
+        h.wait_for("Dracula Palette: Background #282A36 · Foreground #F8F8F2 · Accent #BD93F9")
+            .expect("Dracula hex palette verified in Settings");
+        h.press_key("escape").expect("close Settings");
+
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("s").expect("Ctrl+K S saves session snapshot");
+        h.wait_for("Saved Session Snapshot")
+            .expect("session saved via Ctrl+K S");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("escape").expect("Ctrl+K Escape cancels chord");
+        h.wait_for("Cancelled Ctrl+K chord")
+            .expect("chord cancel feedback");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix");
+        h.press_key("z").expect("Ctrl+K Z enters Zen/Break mode");
+        h.wait_for("Break Mode — Take a breath")
+            .expect("Zen/Break mode via Ctrl+K Z");
+        h.press_key("escape").expect("Escape exits Zen/Break mode");
+
+        // Autocomplete (`Ctrl+Space` + `Escape` focus restore) & native `Ctrl+/` comment + `Ctrl+Z` Undo!
+        h.press_key("ctrl+space")
+            .expect("Ctrl+Space opens Typst assist");
+        h.wait_for("Typst Autocomplete & Command Help")
+            .expect("Typst assist via Ctrl+Space");
+        h.press_key("escape")
+            .expect("Escape closes Typst assist and restores editor focus");
+
+        h.press_key("ctrl+/")
+            .expect("Ctrl+/ toggles Typst // line comment");
+        h.wait_for("// #set page(paper: \"a4\", margin: 2cm)")
+            .expect("Typst line commented via native Ctrl+/");
+        h.press_key("ctrl+z")
+            .expect("Ctrl+Z undoes comment in editor");
+        h.wait_for("#set page(paper: \"a4\", margin: 2cm)")
+            .expect("Typst comment undone via native Ctrl+Z");
+    }
+
+    #[test]
+    fn drag_and_drop_opens_supported_files_and_folders_in_sidebar() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("drag_drop_e2e");
+
+        // Prepare dropped files and a dropped project folder with nested structure.
+        let dropped_rs = tmp.0.join("hello_drop.rs");
+        std::fs::write(&dropped_rs, "fn dropped_rust() { println!(\"ok\"); }\n")
+            .expect("write dropped rust file");
+
+        let dropped_bin = tmp.0.join("program.exe");
+        std::fs::write(&dropped_bin, b"MZ\x90\x00\x03\x00\x00\x00\x04\x00")
+            .expect("write binary exe file");
+
+        let project_dir = tmp.0.join("dropped_project");
+        let nested_dir = project_dir.join("chapters");
+        std::fs::create_dir_all(&nested_dir).expect("create nested dropped folder");
+        std::fs::write(project_dir.join("README.md"), "# Dropped Project\n")
+            .expect("write README.md");
+        std::fs::write(
+            nested_dir.join("thesis.typ"),
+            "= Dropped Typst Thesis\n\nHello from nested folder.\n",
+        )
+        .expect("write nested thesis.typ");
+
+        let to_file_uri = |p: &std::path::Path| -> String {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if s.starts_with('/') {
+                format!("file://{s}")
+            } else {
+                format!("file:///{s}")
+            }
+        };
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("main.rs").expect("initial tab");
+
+        // 1. Drop a supported `.rs` file -> opens in a tab, displays its source, and saves cleanly via Ctrl+S.
+        h.drop_files("id:ecclesia-workbench", vec![to_file_uri(&dropped_rs)])
+            .expect("drop .rs file");
+        h.wait_for("Opened hello_drop.rs")
+            .expect("dropped .rs toast");
+        h.wait_for("fn dropped_rust() { println!(\"ok\"); }")
+            .expect("dropped .rs buffer content");
+        h.press_key("ctrl+s")
+            .expect("Ctrl+S saves disk-backed dropped file");
+        h.wait_for("Saved hello_drop.rs")
+            .expect("Ctrl+S saved dropped file toast");
+
+        // 2. Drop an unsupported binary `.exe` -> safely skipped with toast feedback.
+        h.drop_files("id:ecclesia-workbench", vec![to_file_uri(&dropped_bin)])
+            .expect("drop .exe binary");
+        h.wait_for("Skipped unsupported binary: program.exe")
+            .expect("binary skip toast");
+
+        // 3. Drop a folder -> opens it in the Explorer sidebar like VS Code / Zed, expands subfolder, opens nested file!
+        h.drop_files("id:ecclesia-workbench", vec![to_file_uri(&project_dir)])
+            .expect("drop project folder");
+        h.wait_for("Opened folder: dropped_project")
+            .expect("folder opened toast");
+        h.wait_for("WORKSPACE: DROPPED_PROJECT")
+            .expect("Explorer sidebar header shows dropped folder");
+        h.wait_for("chapters")
+            .expect("subfolder visible in Explorer");
+        h.wait_for("README.md")
+            .expect("root file visible in Explorer");
+
+        h.press("chapters").expect("expand chapters subfolder");
+        h.wait_for("thesis.typ")
+            .expect("nested thesis.typ visible after expanding subfolder");
+        h.press("thesis.typ").expect("open nested thesis.typ");
+        h.wait_for("= Dropped Typst Thesis")
+            .expect("nested thesis.typ opened in editor");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("Typst live preview auto-tiled for nested .typ");
+    }
+
+    #[test]
+    fn bundled_maple_mono_nf_fonts_are_discoverable_and_valid_ttf() {
+        let dir = find_bundled_fonts_dir().expect("bundled Maple Mono NF fonts directory");
+        for file in BUNDLED_CODE_FONT_FILES {
+            let bytes = std::fs::read(dir.join(file)).expect("read bundled Maple Mono NF font");
+            assert!(
+                bytes.len() > 1_000_000,
+                "expected full hinted Maple Mono NF font {file}"
+            );
+            assert_eq!(
+                &bytes[..4],
+                b"\x00\x01\x00\x00",
+                "expected TrueType SFNT header in {file}"
+            );
+        }
+    }
+}

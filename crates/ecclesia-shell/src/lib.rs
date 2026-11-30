@@ -1,0 +1,2942 @@
+//! Ecclesia Editor chrome shell — Vivaldi-inspired UI built natively on NSH 0.7.2,
+//! wiring all 18 core Rust engines (Text/Rope/PieceTree/MultiBuffer, 597 Pygments lexers,
+//! Syntax/Prose analytics, Buffer Notes SQLite WAL+FTS5, Notepad++ Search/Transforms/Hex,
+//! Vim/LazyVim 3-Tier Modal FSM, Git/Multi-Forge, Typst/Tinymist Studio, LSP 3.18/:Mason,
+//! DAP Debugger, Integrated Terminal, Remote Dev, Workspace Trust/Vault, Extensions/Emmet).
+
+pub mod commands;
+pub mod file_drop;
+pub mod markdown;
+pub mod panels;
+pub mod services;
+pub mod settings;
+mod settings_ui;
+mod shortcuts;
+pub mod start_page;
+pub mod typst_assist;
+pub mod typst_preview;
+pub mod typst_studio;
+pub mod workbench;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use commands::{CommandId, eval_quick_input, filter_commands};
+use ecclesia_editor::{DocumentMetrics, register_all_pygments_languages};
+use ecclesia_modal::InputProfile;
+use ecclesia_net::NetworkMode;
+use ecclesia_search::{
+    BytesPerRow, DuplicateMode, SortKind, SortOrder, TrimSide, format_hex_dump, format_json,
+    remove_duplicate_lines, sort_lines, trim_whitespace,
+};
+use ecclesia_syntax::{analyze_prose, compute_breadcrumbs, extract_outline};
+use ecclesia_text::{Rope, decode_bytes};
+use ecclesia_typst::{
+    InsertContext, compile_typst_preview_pages, complete_typst_prefix, extract_identifier_at_end,
+    extract_typst_labels, format_dropped_asset, search_symbols,
+};
+use ecclesia_ui::controls::{
+    ButtonVariant, action_button, keycap, pill_badge, rail_icon_button, search_input_with_focus,
+    status_pill,
+};
+use ecclesia_ui::icons::{Icon, icon_view};
+use ecclesia_ui::theme::{
+    DEFAULT_CODE_FONT_STACK, Density, FAMILIES, ThemeChoice, apply as apply_theme,
+};
+use file_drop::{DroppedFileKind, MAX_DROPPED_FILE_BYTES, classify_dropped_file, parse_file_uri};
+use markdown::{
+    MARKDOWN_SAMPLE, MarkdownViewMode, is_markdown_language, markdown_preview_pane,
+    toggle_markdown_task,
+};
+use nsh_base::editor::{EditorCompletionItem, EditorCompletionKind, EditorCompletionRequest};
+use nsh_base::{
+    Editor, EditorApi, EditorDiagnostic, EditorDiagnosticSeverity, EditorPosition, EditorRange,
+    button, editor, theme, title_bar,
+};
+use nsh_core::platform::Appearance;
+use nsh_core::prelude::*;
+use panels::{
+    PanelContext, activate_tab_in_context, flush_live_buffer_to_workbench, next_workspace_color,
+    side_panel_drawer, sync_active_tab_into_signals,
+};
+use services::{NoteSummaryItem, ServiceHandle, ShellServices};
+use settings_ui::settings_modal;
+use start_page::start_page_view;
+use typst_assist::{TypstAssistState, typst_assist_popup};
+use typst_preview::{TypstLiveState, TypstPreviewSignals, typst_live_preview_pane};
+use typst_studio::{TypstExportAction, TypstStudioContext, TypstStudioTab};
+use workbench::{
+    PanelBehavior, SidePanel, StackDisplayMode, TabKind, TabVisualStyle, TileLayout,
+    WorkbenchState, WorkspaceId,
+};
+
+const RUST_SAMPLE: &str = r#"//! Ecclesia Editor — Blazingly Fast Native Rust + NSH Editor
+
+fn main() {
+    let lexers = 597;
+    println!("Hello from Ecclesia Editor ({lexers} Pygments languages built in)!");
+}
+"#;
+
+const TYPST_SAMPLE: &str = r#"#set page(paper: "a4", margin: 2cm)
+#set text(font: "New Computer Modern", size: 11pt)
+
+= Ecclesia Editor: Native Typst Studio <intro>
+
+Ecclesia embeds *Typst* and *Tinymist* natively with zero browser overhead.
+
+== Mathematical Typesetting <math>
+
+$ integral_0^infinity e^(-x^2) dif x = sqrt(pi) / 2 $
+"#;
+
+const PYTHON_SAMPLE: &str = r#"#!/usr/bin/env python3
+"""Quick sample showing live Pygments highlighting & O(log N) word count."""
+
+def fibonacci(n: int) -> list[int]:
+    seq = [0, 1]
+    for _ in range(max(0, n - 2)):
+        seq.append(seq[-1] + seq[-2])
+    return seq[:n]
+
+print(fibonacci(10))
+"#;
+
+/// Startup configuration passed from `ecclesia-app` / `ecclesia-cli` into the shell.
+#[derive(Debug, Clone, Default)]
+pub struct ShellLaunchConfig {
+    /// Initial workspace root directory (defaults to current directory).
+    pub workspace_root: Option<PathBuf>,
+    /// Start immediately in Air-Gapped Offline Mode (`--offline`).
+    pub start_offline: bool,
+    /// Open directly to a newly created persistent Buffer Note (`--note`).
+    pub start_in_note: bool,
+    /// Optional title for `--note <title>`.
+    pub note_title: Option<String>,
+    /// Files passed on the command line to open immediately on startup.
+    pub initial_files: Vec<PathBuf>,
+    /// Start directly in the Hex Inspector view (`--hex`).
+    pub start_hex: bool,
+}
+
+/// Renders the complete frameless Vivaldi-inspired NSH shell with default launch config.
+pub fn root_shell() -> impl IntoElement {
+    root_shell_with_config(ShellLaunchConfig::default())
+}
+
+/// Renders the complete frameless Vivaldi-inspired NSH shell with explicit startup options.
+pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
+    register_all_pygments_languages();
+    shortcuts::register_typst_editor_language();
+
+    let workspace_root = config
+        .workspace_root
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let services = ServiceHandle::new(ShellServices::initialize(
+        workspace_root,
+        config.start_offline,
+    ));
+
+    let initial_wb = WorkbenchState::starter(RUST_SAMPLE, TYPST_SAMPLE, PYTHON_SAMPLE);
+    let initial_active_id = initial_wb.active_tab().map(|t| t.id);
+    let wb = signal(initial_wb);
+    let active_tab_id = signal(initial_active_id);
+    let editor_ref = component_ref::<Editor>();
+
+    let offline_mode = signal(config.start_offline);
+    let workspace_trusted = signal(services.with(|s| s.is_workspace_trusted()));
+    let active_panel = signal(Some(SidePanel::Explorer));
+    let last_active_panel = signal(SidePanel::Explorer);
+    let workspace_root_rev = signal(0_u64);
+    let expanded_dirs = signal(HashSet::<PathBuf>::new());
+    let file_drag_active = signal(false);
+    let initial_dark_mode = services.with(|s| s.user_settings.dark_mode);
+    let initial_family_idx = services.with(|s| {
+        FAMILIES
+            .iter()
+            .position(|f| f.id == s.user_settings.theme_family_id)
+            .unwrap_or(0)
+    });
+    let dark_mode = signal(initial_dark_mode);
+    let family_idx = signal(initial_family_idx);
+    let quick_open = signal(false);
+    let quick_query = signal(String::new());
+    let ws_popover_open = signal(false);
+    let summary_open = signal(false);
+    let break_mode = signal(false);
+    let home_open = signal(false);
+    let terminal_open = signal(false);
+    let hex_mode = signal(config.start_hex);
+    let settings_open = signal(false);
+    let md_mode = signal(MarkdownViewMode::Split);
+    let editor_font_size = signal(13.0_f32);
+    let typst_zoom = signal(100_u32);
+    let typst_preview_dark = signal(services.with(|s| s.user_settings.typst_preview_dark_mode));
+    let typst_icon_size_px = signal(services.with(|s| s.user_settings.clamped_typst_icon_size()));
+    let typst_slide_mode = signal(false);
+    let typst_pinned_main = signal(None::<String>);
+    let typst_compile_seq = signal(0_u64);
+    let typst_watch_rev = signal(0_u64);
+    let typst_path_input = signal(services.with(|s| s.user_settings.typst_binary_path.clone()));
+    let tinymist_path_input =
+        signal(services.with(|s| s.user_settings.tinymist_binary_path.clone()));
+    let typst_live = signal(services.with(|s| {
+        let tinymist_pid = s
+            .tinymist_lsp
+            .as_ref()
+            .and_then(|lsp| lsp.is_running().then(|| lsp.pid()));
+        TypstLiveState {
+            detected_typst: s.detected_typst.clone(),
+            detected_tinymist: s.detected_tinymist.clone(),
+            tinymist_pid,
+            ..Default::default()
+        }
+    }));
+    let typst_sym_category = signal(SharedString::from("All"));
+    let typst_recent_symbols = signal(Vec::<String>::new());
+    let typst_studio_tab = signal(TypstStudioTab::Symbols);
+    let typst_docs_query = signal(String::new());
+    let typst_fonts_query = signal(String::new());
+    let typst_available_fonts = signal(Vec::<String>::new());
+    let typst_assist = signal(TypstAssistState::default());
+    let chord_pending = signal(false);
+
+    let input_profile = signal(InputProfile::StandardVsCode);
+    let toast_status = signal(SharedString::from("Ready"));
+
+    let note_search_query = signal(String::new());
+    let notes_revision = signal(0_u64);
+    let find_query = signal(String::new());
+    let typst_sym_query = signal(String::new());
+    let commit_msg = signal(String::new());
+
+    let active_lang = signal(SharedString::from("rust"));
+    let buffer_text = signal(RUST_SAMPLE.to_owned());
+    let rope_state = signal(Rope::from_text(RUST_SAMPLE));
+    let metrics = Density::Regular.metrics();
+
+    if !config.initial_files.is_empty() {
+        for file_path in &config.initial_files {
+            if let Ok(raw) = std::fs::read(file_path) {
+                let decoded = decode_bytes(&raw).text;
+                let title = file_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                let lang = ecclesia_editor::detect_language(Some(&title), &decoded)
+                    .unwrap_or("text")
+                    .to_owned();
+                let is_typst = lang == "typst";
+                wb.update(|w| {
+                    w.open_tab(
+                        title,
+                        lang.clone(),
+                        decoded.clone(),
+                        TabKind::File {
+                            path: Some(file_path.to_string_lossy().into_owned()),
+                        },
+                        is_typst,
+                    );
+                });
+                active_tab_id.set(wb.with_untracked(|w| w.active_tab().map(|t| t.id)));
+                active_lang.set(SharedString::from(lang));
+                buffer_text.set(decoded.clone());
+                rope_state.set(Rope::from_text(&decoded));
+            }
+        }
+    } else if config.start_in_note {
+        let title = config
+            .note_title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or("CLI Quick Note");
+        let initial_body = format!("# {title}\n\n");
+        if let Some(note) =
+            services.with_mut(|mut s| s.create_persistent_note(title, &initial_body))
+        {
+            wb.update(|w| {
+                w.open_tab(
+                    note.title.clone(),
+                    "markdown",
+                    note.content.clone(),
+                    TabKind::BufferNote {
+                        note_id: note.id.clone(),
+                        global: true,
+                    },
+                    false,
+                );
+            });
+            active_tab_id.set(wb.with_untracked(|w| w.active_tab().map(|t| t.id)));
+            active_lang.set(SharedString::from("markdown"));
+            buffer_text.set(note.content.clone());
+            rope_state.set(Rope::from_text(&note.content));
+        }
+    }
+
+    let doc_metrics = computed(move || rope_state.with(|r| DocumentMetrics::from_rope(r, None)));
+    let prose_metrics = computed(move || {
+        let lang = active_lang.get();
+        rope_state.with(|r| analyze_prose(r, lang.as_str(), None))
+    });
+
+    let typst_studio_cx = TypstStudioContext {
+        buffer_text,
+        sym_query: typst_sym_query,
+        sym_category: typst_sym_category,
+        recent_symbols: typst_recent_symbols,
+        studio_tab: typst_studio_tab,
+        docs_query: typst_docs_query,
+        fonts_query: typst_fonts_query,
+        available_fonts: typst_available_fonts,
+        pinned_main: typst_pinned_main,
+        preview_dark: typst_preview_dark,
+        slide_mode: typst_slide_mode,
+        icon_size_px: typst_icon_size_px,
+        live_state: typst_live,
+    };
+
+    let panel_cx = PanelContext {
+        wb,
+        active_tab_id,
+        services,
+        active_panel,
+        workspace_root_rev,
+        expanded_dirs,
+        toast_status,
+        note_search_query,
+        notes_revision,
+        find_query,
+        commit_msg,
+        input_profile,
+        offline_mode,
+        workspace_trusted,
+        terminal_open,
+        home_open,
+        hex_mode,
+        buffer_text,
+        active_lang,
+        rope_state,
+        typst_studio: typst_studio_cx,
+    };
+
+    let apply_current_theme = move || {
+        let idx = family_idx.get_untracked() % FAMILIES.len();
+        let is_dark = dark_mode.get_untracked();
+        let appearance = if is_dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        apply_theme(ThemeChoice {
+            family_id: FAMILIES[idx].id,
+            appearance,
+            ..Default::default()
+        });
+        services.with_mut(|mut s| s.save_theme_preference(FAMILIES[idx].id, is_dark));
+    };
+    apply_current_theme();
+
+    // Instant incremental live preview backed by persistent warm `typst watch` (~20-40ms edits)
+    // with zero-CPU Condvar wakeup and automatic fallback to one-shot `compile_typst_preview_pages`.
+    let trigger_typst_compile = move || {
+        let source = buffer_text.get_untracked();
+        let watch_opt = services.with_mut(|mut s| s.push_typst_source(&source));
+        let next_seq = typst_compile_seq.get_untracked().wrapping_add(1);
+        typst_compile_seq.set(next_seq);
+
+        if let Some(watch_session) = watch_opt {
+            let after_rev = typst_watch_rev.get_untracked();
+            typst_live.update(|st| {
+                st.watch_active = true;
+                if st.pages.is_empty() {
+                    st.compiling = true;
+                }
+            });
+
+            spawn(async move {
+                let outcome = blocking(move || {
+                    watch_session.wait_for_update(after_rev, Duration::from_secs(4))
+                })
+                .await;
+
+                if typst_compile_seq.get_untracked() != next_seq {
+                    return;
+                }
+                if let Ok(Some((rev, res))) = outcome {
+                    typst_watch_rev.set(rev);
+                    let count = res.pages.len();
+                    let ms = res.compile_time_ms;
+                    typst_live.update(|st| {
+                        st.watch_active = true;
+                        st.apply_result(res);
+                    });
+                    if count > 0 {
+                        toast_status.set(SharedString::from(format!(
+                            "Typst live: {count}p in {ms}ms"
+                        )));
+                    }
+                } else {
+                    typst_live.update(|st| st.compiling = false);
+                }
+            });
+            return;
+        }
+
+        // Fallback when `typst watch` could not start (e.g. missing binary).
+        let Some(typst_bin) = services.with(|s| s.detected_typst.as_ref().map(|t| t.path.clone()))
+        else {
+            typst_live.update(|st| {
+                st.compiling = false;
+                st.watch_active = false;
+                st.detected_typst = None;
+            });
+            return;
+        };
+        let (work_dir, ppi, gate) = services.with(|s| {
+            (
+                s.workspace_root.clone(),
+                s.user_settings.typst_preview_ppi,
+                s.net_gate.clone(),
+            )
+        });
+        typst_live.update(|st| st.compiling = true);
+
+        spawn(async move {
+            let outcome = blocking(move || {
+                compile_typst_preview_pages(&typst_bin, &source, Some(&work_dir), ppi, &gate)
+            })
+            .await;
+
+            if typst_compile_seq.get_untracked() != next_seq {
+                return;
+            }
+            match outcome {
+                Ok(Ok(res)) => {
+                    let count = res.pages.len();
+                    let ms = res.compile_time_ms;
+                    typst_live.update(|st| st.apply_result(res));
+                    if count > 0 {
+                        toast_status.set(SharedString::from(format!(
+                            "Typst rendered {count} page(s) in {ms}ms"
+                        )));
+                    }
+                }
+                Ok(Err(err)) => {
+                    typst_live.update(|st| {
+                        st.compiling = false;
+                        st.error_text = Some(err.to_string());
+                    });
+                }
+                Err(_) => {
+                    typst_live.update(|st| {
+                        st.compiling = false;
+                    });
+                }
+            }
+        });
+    };
+
+    let refresh_typst_fonts = move || {
+        let svc = services;
+        toast_status.set(SharedString::from("Scanning Typst fonts..."));
+        spawn(async move {
+            let fonts = svc.with(|s| s.query_typst_fonts());
+            let count = fonts.len();
+            typst_available_fonts.set(fonts);
+            toast_status.set(SharedString::from(format!(
+                "Loaded {count} Typst font family(ies)"
+            )));
+        });
+    };
+
+    let open_or_refresh_typst_assist = move |force_open: bool| {
+        let source = buffer_text.get_untracked();
+        let prefix = extract_identifier_at_end(&source).unwrap_or_default();
+        if force_open {
+            typst_assist.update(|a| {
+                a.open = true;
+                a.query = prefix.clone();
+                a.selected_index = 0;
+            });
+        } else if typst_assist.with_untracked(|a| a.open) {
+            typst_assist.update(|a| {
+                a.query = prefix.clone();
+                a.selected_index = 0;
+            });
+        } else {
+            return;
+        }
+        if let Some((lsp, uri)) = services.with(|s| s.tinymist_lsp_handle()) {
+            spawn(async move {
+                let res =
+                    blocking(move || ShellServices::query_lsp_assist_sync(&lsp, &uri, &source))
+                        .await;
+                if let Ok((items, hover)) = res {
+                    typst_assist.update(|a| {
+                        a.lsp_items = items;
+                        a.lsp_hover = hover;
+                    });
+                }
+            });
+        }
+    };
+
+    let save_toolchain_paths = move || {
+        let typst_raw = typst_path_input.get_untracked();
+        let tinymist_raw = tinymist_path_input.get_untracked();
+        let (det_typst, det_tinymist, pid) =
+            services.with_mut(|mut s| s.update_typst_toolchain_paths(typst_raw, tinymist_raw));
+        let found_typst = det_typst.is_some();
+        typst_watch_rev.set(0);
+        typst_live.update(|st| {
+            st.detected_typst = det_typst;
+            st.detected_tinymist = det_tinymist;
+            st.tinymist_pid = pid;
+            st.watch_active = false;
+            st.error_text = None;
+        });
+        if found_typst && active_lang.get_untracked().as_str() == "typst" {
+            trigger_typst_compile();
+        }
+        toast_status.set(SharedString::from(if found_typst {
+            "Saved Typst / Tinymist paths"
+        } else {
+            "Saved paths (typst binary not found at path)"
+        }));
+    };
+
+    let auto_detect_toolchain_paths = move || {
+        typst_path_input.set(String::new());
+        tinymist_path_input.set(String::new());
+        save_toolchain_paths();
+    };
+
+    // Fast keystroke handler invoked directly by `editor().on_change(...)`:
+    // Avoids bouncing text back into `editor().value(...)` and avoids mutating `wb` on every
+    // keystroke (only flipping `dirty` on the clean->dirty transition) for instant 0ms typing!
+    let services_for_edit = services;
+    let on_editor_text_changed = move |next: String, status: &'static str| {
+        buffer_text.set(next.clone());
+        rope_state.set(Rope::from_text(&next));
+
+        let active_meta = wb.with_untracked(|w| {
+            w.active_tab().map(|tab| {
+                let note_id = match &tab.kind {
+                    TabKind::BufferNote { note_id, .. } => Some(note_id.clone()),
+                    _ => None,
+                };
+                (tab.dirty, note_id)
+            })
+        });
+        if let Some((was_dirty, note_id)) = active_meta {
+            if !was_dirty {
+                wb.update(|w| {
+                    if let Some(tab) = w.active_tab_mut() {
+                        tab.dirty = true;
+                        tab.content = next.clone();
+                    }
+                });
+            }
+            if let Some(nid) = note_id {
+                services_for_edit.with_mut(|mut s| s.save_persistent_note_content(&nid, &next));
+                notes_revision.update(|r| *r += 1);
+            }
+        }
+        if active_lang.get_untracked().as_str() == "typst"
+            && services_for_edit.with(|s| s.user_settings.typst_auto_compile)
+        {
+            trigger_typst_compile();
+            open_or_refresh_typst_assist(false);
+        }
+        toast_status.set(SharedString::from(status));
+    };
+
+    // Programmatic full-buffer replacement (Format, Line Ops, Template, Markdown Task Toggle):
+    // Updates BOTH the live `EditorApi` (preserving Undo!) and the reactive buffer state.
+    let apply_buffer_edit = move |next: String, status: &'static str| {
+        if let Some(api) = editor_ref.api::<EditorApi>() {
+            api.set_value(next.clone());
+        }
+        wb.update(|w| {
+            if let Some(tab) = w.active_tab_mut() {
+                tab.content = next.clone();
+                tab.dirty = true;
+            }
+        });
+        on_editor_text_changed(next, status);
+    };
+
+    // Inserts a Typst symbol, command snippet, `#import`, or font rule directly at the editor caret!
+    let insert_snippet_at_caret = move |snippet: String, status: &'static str| {
+        if let Some(api) = editor_ref.api::<EditorApi>() {
+            api.insert(snippet);
+            let updated = api.value();
+            on_editor_text_changed(updated, status);
+        } else {
+            let mut next = buffer_text.get_untracked();
+            if !next.is_empty() && !next.ends_with('\n') && !next.ends_with(' ') {
+                next.push(' ');
+            }
+            next.push_str(&snippet);
+            apply_buffer_edit(next, status);
+        }
+    };
+
+    let handle_typst_export = move |action: TypstExportAction| {
+        let source = buffer_text.get_untracked();
+        let title = wb.with_untracked(|w| {
+            w.active_tab()
+                .map_or_else(|| "paper.typ".to_owned(), |t| t.title.clone())
+        });
+        let svc = services;
+        toast_status.set(SharedString::from(format!(
+            "Exporting {}...",
+            action.label()
+        )));
+        let res = svc.with(|s| s.export_typst_document(&source, &title, action));
+        match res {
+            Ok(out_path) => {
+                toast_status.set(SharedString::from(format!(
+                    "Exported {} -> {}",
+                    action.label(),
+                    out_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("output")
+                )));
+            }
+            Err(err) => {
+                toast_status.set(SharedString::from(format!("Export failed: {err}")));
+            }
+        }
+    };
+
+    let cx_for_open_note = panel_cx;
+    let open_note_item = move |item: NoteSummaryItem| {
+        home_open.set(false);
+        hex_mode.set(false);
+        let existing_id = wb.with(|w| {
+            w.tabs.iter().find_map(|t| match &t.kind {
+                TabKind::BufferNote { note_id, .. } if *note_id == item.id => Some(t.id),
+                _ => None,
+            })
+        });
+        if let Some(tid) = existing_id {
+            activate_tab_in_context(&cx_for_open_note, tid);
+        } else {
+            wb.update(|w| {
+                w.open_tab(
+                    item.title.clone(),
+                    item.language.clone(),
+                    item.content.clone(),
+                    TabKind::BufferNote {
+                        note_id: item.id.clone(),
+                        global: item.scope_label == "Global",
+                    },
+                    false,
+                );
+            });
+            sync_active_tab_into_signals(&cx_for_open_note);
+        }
+        toast_status.set(SharedString::from(format!(
+            "Opened Buffer Note: {}",
+            item.title
+        )));
+    };
+
+    let services_for_drop = services;
+    let cx_for_drop = panel_cx;
+    let open_folder_in_sidebar = move |dir: PathBuf| {
+        let folder_name = services_for_drop.with_mut(|mut s| s.open_workspace_folder(dir));
+        expanded_dirs.set(HashSet::new());
+        workspace_root_rev.update(|r| *r += 1);
+        workspace_trusted.set(services_for_drop.with(|s| s.is_workspace_trusted()));
+        active_panel.set(Some(SidePanel::Explorer));
+        last_active_panel.set(SidePanel::Explorer);
+        toast_status.set(SharedString::from(format!("Opened folder: {folder_name}")));
+    };
+
+    let open_local_path = move |path: PathBuf| -> bool {
+        if path.is_dir() {
+            open_folder_in_sidebar(path);
+            return true;
+        }
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > MAX_DROPPED_FILE_BYTES
+        {
+            toast_status.set(SharedString::from(format!(
+                "Skipped large file (> 50 MiB): {title}"
+            )));
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            toast_status.set(SharedString::from(format!("Could not read file: {title}")));
+            return false;
+        };
+        match classify_dropped_file(&path, &bytes) {
+            DroppedFileKind::TypstImageAsset => {
+                if active_lang.get_untracked().as_str() == "typst" {
+                    let doc_dir = services_for_drop.with(|s| s.workspace_root.clone());
+                    let snippet = format_dropped_asset(&path, &doc_dir, InsertContext::Markup);
+                    insert_snippet_at_caret(snippet, "Inserted Typst image asset");
+                    return true;
+                }
+                toast_status.set(SharedString::from(format!(
+                    "Image drop inserts #image(...) in a .typ document: {title}"
+                )));
+                false
+            }
+            DroppedFileKind::UnsupportedBinary => {
+                toast_status.set(SharedString::from(format!(
+                    "Skipped unsupported binary: {title}"
+                )));
+                false
+            }
+            DroppedFileKind::EditableDocument => {
+                let path_str = path.to_string_lossy().into_owned();
+                let existing = wb.with_untracked(|w| {
+                    w.tabs.iter().find_map(|t| match &t.kind {
+                        TabKind::File { path: Some(p) } if *p == path_str => Some(t.id),
+                        _ => None,
+                    })
+                });
+                home_open.set(false);
+                hex_mode.set(false);
+                if let Some(tid) = existing {
+                    activate_tab_in_context(&cx_for_drop, tid);
+                    toast_status.set(SharedString::from(format!("Focused {title}")));
+                    return true;
+                }
+                let decoded = decode_bytes(&bytes).text;
+                let lang = ecclesia_editor::detect_language(Some(&title), &decoded)
+                    .unwrap_or("text")
+                    .to_owned();
+                let is_typst = lang == "typst";
+                let is_md = is_markdown_language(&lang);
+                flush_live_buffer_to_workbench(&cx_for_drop);
+                wb.update(|w| {
+                    w.open_tab(
+                        title.clone(),
+                        lang,
+                        decoded,
+                        TabKind::File {
+                            path: Some(path_str),
+                        },
+                        is_typst,
+                    );
+                    if is_typst {
+                        w.set_tile_layout(TileLayout::Vertical);
+                    }
+                });
+                if is_md {
+                    md_mode.set(MarkdownViewMode::Split);
+                }
+                sync_active_tab_into_signals(&cx_for_drop);
+                if is_typst {
+                    trigger_typst_compile();
+                }
+                toast_status.set(SharedString::from(format!("Opened {title}")));
+                true
+            }
+        }
+    };
+
+    let services_dispatch = services;
+    let cx_dispatch = panel_cx;
+    let dispatch = move |cmd: CommandId| match cmd {
+        CommandId::ToggleQuickCommands => {
+            quick_query.set(String::new());
+            quick_open.update(|v| *v = !*v);
+        }
+        CommandId::ToggleSidePanel => {
+            active_panel.update(|p| {
+                if let Some(current) = *p {
+                    last_active_panel.set(current);
+                    *p = None;
+                } else {
+                    *p = Some(last_active_panel.get_untracked());
+                }
+            });
+        }
+        CommandId::TogglePanelFloating => {
+            wb.update(|w| {
+                w.panel_behavior = match w.panel_behavior {
+                    PanelBehavior::Docked => PanelBehavior::Floating,
+                    PanelBehavior::Floating => PanelBehavior::Docked,
+                };
+            });
+        }
+        CommandId::ToggleAppearance => {
+            dark_mode.update(|d| *d = !*d);
+            apply_current_theme();
+        }
+        CommandId::CycleThemeFamily => {
+            family_idx.update(|i| *i = (*i + 1) % FAMILIES.len());
+            apply_current_theme();
+            let name = FAMILIES[family_idx.get_untracked() % FAMILIES.len()].label;
+            toast_status.set(SharedString::from(format!("Theme: {name}")));
+        }
+        CommandId::ToggleWordCountSummary => {
+            summary_open.update(|s| *s = !*s);
+        }
+        CommandId::ToggleBreakMode => {
+            break_mode.update(|b| *b = !*b);
+        }
+        CommandId::ToggleOfflineMode => {
+            let next = !offline_mode.get_untracked();
+            offline_mode.set(next);
+            services_dispatch.with(|s| {
+                s.net_gate.set_mode(if next {
+                    NetworkMode::Offline
+                } else {
+                    NetworkMode::Online
+                });
+            });
+            toast_status.set(SharedString::from(if next {
+                "Air-Gapped Offline Mode enabled"
+            } else {
+                "Local-First Mode active"
+            }));
+        }
+        CommandId::ToggleStartPage => {
+            home_open.update(|h| *h = !*h);
+        }
+        CommandId::ToggleTerminalDrawer => {
+            terminal_open.update(|t| *t = !*t);
+        }
+        CommandId::CycleInputProfile => {
+            let next = match input_profile.get_untracked() {
+                InputProfile::StandardVsCode => InputProfile::VimLazyVim,
+                InputProfile::VimLazyVim => InputProfile::Hybrid,
+                InputProfile::Hybrid => InputProfile::StandardVsCode,
+            };
+            input_profile.set(next);
+            toast_status.set(SharedString::from(format!("Input Mode: {next:?}")));
+        }
+        CommandId::CycleTileLayout => {
+            wb.update(|w| {
+                let current = w
+                    .current_workspace()
+                    .map(|ws| ws.tile_layout)
+                    .unwrap_or_default();
+                w.set_tile_layout(current.next());
+            });
+        }
+        CommandId::Untile => {
+            wb.update(|w| w.set_tile_layout(TileLayout::Single));
+            toast_status.set(SharedString::from("Untiled to single pane"));
+        }
+        CommandId::SaveActiveFile => {
+            flush_live_buffer_to_workbench(&cx_dispatch);
+            let active_info = wb.with(|w| {
+                w.active_tab()
+                    .map(|t| (t.id, t.kind.clone(), t.content.clone()))
+            });
+            match active_info {
+                Some((tid, TabKind::File { path: Some(path) }, content)) => {
+                    let path_ref = std::path::Path::new(&path);
+                    match write_file_atomically(path_ref, content.as_bytes()) {
+                        Ok(()) => {
+                            wb.update(|w| {
+                                if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tid) {
+                                    t.dirty = false;
+                                }
+                            });
+                            toast_status.set(SharedString::from(format!(
+                                "Saved {}",
+                                path_ref
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("file")
+                            )));
+                        }
+                        Err(err) => {
+                            toast_status.set(SharedString::from(format!("Save failed: {err}")));
+                        }
+                    }
+                }
+                Some((_, TabKind::BufferNote { .. }, _)) => {
+                    toast_status.set(SharedString::from("Buffer Note is auto-saved"));
+                }
+                Some(_) => {
+                    toast_status.set(SharedString::from("Untitled buffer has no disk path yet"));
+                }
+                None => {}
+            }
+        }
+        CommandId::OpenFileFromDisk => {
+            toast_status.set(SharedString::from("Opening file dialog..."));
+            spawn(async move {
+                if let Ok(Some(paths)) =
+                    pick_paths(nsh_core::file_dialog::OpenDialog::default()).await
+                {
+                    let mut opened_count = 0_usize;
+                    for path in paths {
+                        if open_local_path(path) {
+                            opened_count += 1;
+                        }
+                    }
+                    if opened_count > 1 {
+                        toast_status
+                            .set(SharedString::from(format!("Opened {opened_count} file(s)")));
+                    }
+                }
+            });
+        }
+        CommandId::OpenFolderFromDisk => {
+            toast_status.set(SharedString::from("Opening folder dialog..."));
+            spawn(async move {
+                if let Ok(Some(paths)) =
+                    pick_paths(nsh_core::file_dialog::OpenDialog::folders()).await
+                    && let Some(dir) = paths.into_iter().next()
+                {
+                    open_folder_in_sidebar(dir);
+                }
+            });
+        }
+        CommandId::NextTab => {
+            let next_id = wb.with_untracked(|w| {
+                let tabs = w.workspace_tabs(w.active_workspace);
+                if tabs.len() < 2 {
+                    return None;
+                }
+                let cur_id = w.active_tab().map(|t| t.id);
+                let pos = tabs.iter().position(|t| Some(t.id) == cur_id).unwrap_or(0);
+                Some(tabs[(pos + 1) % tabs.len()].id)
+            });
+            if let Some(tid) = next_id {
+                home_open.set(false);
+                activate_tab_in_context(&cx_dispatch, tid);
+            }
+        }
+        CommandId::PreviousTab => {
+            let prev_id = wb.with_untracked(|w| {
+                let tabs = w.workspace_tabs(w.active_workspace);
+                if tabs.len() < 2 {
+                    return None;
+                }
+                let cur_id = w.active_tab().map(|t| t.id);
+                let pos = tabs.iter().position(|t| Some(t.id) == cur_id).unwrap_or(0);
+                let prev = if pos == 0 { tabs.len() - 1 } else { pos - 1 };
+                Some(tabs[prev].id)
+            });
+            if let Some(tid) = prev_id {
+                home_open.set(false);
+                activate_tab_in_context(&cx_dispatch, tid);
+            }
+        }
+        CommandId::CycleStackDisplayMode => {
+            wb.update(|w| {
+                w.stack_display_mode = match w.stack_display_mode {
+                    StackDisplayMode::TwoLevel => StackDisplayMode::Accordion,
+                    StackDisplayMode::Accordion => StackDisplayMode::Compact,
+                    StackDisplayMode::Compact => StackDisplayMode::TwoLevel,
+                };
+            });
+        }
+        CommandId::ToggleTabVisualStyle => {
+            wb.update(|w| {
+                w.tab_style = match w.tab_style {
+                    TabVisualStyle::Vivaldi => TabVisualStyle::Chrome,
+                    TabVisualStyle::Chrome => TabVisualStyle::Vivaldi,
+                };
+            });
+        }
+        CommandId::NewBufferNote => {
+            home_open.set(false);
+            hex_mode.set(false);
+            let n = wb.with(|w| w.tabs.len()) + 1;
+            let title = format!("Note {n}");
+            let body = format!(
+                "# {title}\n\nPersistent scratch note — saved automatically with zero nagging.\n"
+            );
+            let note_id = services_dispatch
+                .with_mut(|mut s| s.create_persistent_note(&title, &body))
+                .map_or_else(|| format!("mem-note-{n}"), |item| item.id);
+            notes_revision.update(|r| *r += 1);
+            flush_live_buffer_to_workbench(&cx_dispatch);
+            wb.update(|w| {
+                w.open_tab(
+                    title.clone(),
+                    "markdown",
+                    body.clone(),
+                    TabKind::BufferNote {
+                        note_id,
+                        global: true,
+                    },
+                    false,
+                );
+            });
+            sync_active_tab_into_signals(&cx_dispatch);
+            toast_status.set(SharedString::from(format!("Created Buffer Note: {title}")));
+        }
+        CommandId::NewWorkspace => {
+            wb.update(|w| {
+                let n = w.workspaces.len() + 1;
+                let color = next_workspace_color(n);
+                w.create_workspace(format!("Workspace {n}"), color);
+            });
+            sync_active_tab_into_signals(&cx_dispatch);
+            ws_popover_open.set(false);
+            toast_status.set(SharedString::from("Created new Workspace"));
+        }
+        CommandId::HibernateWorkspaces => {
+            let mut slept = 0;
+            wb.update(|w| slept = w.hibernate_background_workspaces());
+            toast_status.set(SharedString::from(format!(
+                "Hibernated {slept} background tab(s)"
+            )));
+        }
+        CommandId::AutoStackByLanguage => {
+            let mut created = 0;
+            wb.update(|w| created = w.stack_active_workspace_by_language());
+            toast_status.set(SharedString::from(format!(
+                "Created {created} language stack(s)"
+            )));
+        }
+        CommandId::RestoreLastClosed => {
+            let mut restored = false;
+            wb.update(|w| restored = w.restore_last_closed());
+            if restored {
+                sync_active_tab_into_signals(&cx_dispatch);
+                toast_status.set(SharedString::from("Restored last closed tab/stack"));
+            }
+        }
+        CommandId::CloseActiveTab => {
+            if let Some(tid) = wb.with(|w| w.active_tab().map(|t| t.id)) {
+                wb.update(|w| {
+                    w.close_tab(tid);
+                });
+                sync_active_tab_into_signals(&cx_dispatch);
+            }
+        }
+        CommandId::TogglePinActiveTab => {
+            if let Some(tid) = wb.with(|w| w.active_tab().map(|t| t.id)) {
+                wb.update(|w| w.toggle_pin(tid));
+            }
+        }
+        CommandId::CloneActiveTab => {
+            if let Some(tid) = wb.with(|w| w.active_tab().map(|t| t.id)) {
+                wb.update(|w| {
+                    w.clone_tab(tid);
+                });
+                sync_active_tab_into_signals(&cx_dispatch);
+            }
+        }
+        CommandId::CycleMruTab => {
+            wb.update(|w| {
+                w.cycle_mru_tab();
+            });
+            sync_active_tab_into_signals(&cx_dispatch);
+        }
+        CommandId::SaveSessionSnapshot => {
+            wb.update(|w| {
+                let idx = w.saved_sessions.len() + 1;
+                w.save_session(format!("Session Snapshot {idx}"), "Local Session");
+            });
+            toast_status.set(SharedString::from("Saved Session Snapshot"));
+        }
+        CommandId::OpenRustSample => {
+            home_open.set(false);
+            hex_mode.set(false);
+            let existing = wb.with(|w| w.tabs.iter().find(|t| t.title == "main.rs").map(|t| t.id));
+            if let Some(id) = existing {
+                activate_tab_in_context(&cx_dispatch, id);
+            } else {
+                wb.update(|w| {
+                    w.open_tab(
+                        "main.rs",
+                        "rust",
+                        RUST_SAMPLE,
+                        TabKind::File { path: None },
+                        false,
+                    );
+                });
+                sync_active_tab_into_signals(&cx_dispatch);
+            }
+        }
+        CommandId::OpenTypstSample => {
+            home_open.set(false);
+            hex_mode.set(false);
+            let existing =
+                wb.with(|w| w.tabs.iter().find(|t| t.title == "paper.typ").map(|t| t.id));
+            if let Some(id) = existing {
+                activate_tab_in_context(&cx_dispatch, id);
+            } else {
+                wb.update(|w| {
+                    w.open_tab(
+                        "paper.typ",
+                        "typst",
+                        TYPST_SAMPLE,
+                        TabKind::File { path: None },
+                        true,
+                    );
+                });
+                sync_active_tab_into_signals(&cx_dispatch);
+            }
+            wb.update(|w| w.set_tile_layout(TileLayout::Vertical));
+            trigger_typst_compile();
+            toast_status.set(SharedString::from("Typst paper.typ + Live Preview tiled"));
+        }
+        CommandId::OpenMarkdownSample => {
+            home_open.set(false);
+            hex_mode.set(false);
+            let existing = wb.with(|w| w.tabs.iter().find(|t| t.title == "guide.md").map(|t| t.id));
+            if let Some(id) = existing {
+                activate_tab_in_context(&cx_dispatch, id);
+            } else {
+                wb.update(|w| {
+                    w.open_tab(
+                        "guide.md",
+                        "markdown",
+                        MARKDOWN_SAMPLE,
+                        TabKind::File { path: None },
+                        false,
+                    );
+                });
+                sync_active_tab_into_signals(&cx_dispatch);
+            }
+            md_mode.set(MarkdownViewMode::Split);
+            toast_status.set(SharedString::from(
+                "Opened Markdown guide with NSH TextView live preview",
+            ));
+        }
+        CommandId::CycleMarkdownViewMode => {
+            md_mode.update(|m| *m = m.next());
+            toast_status.set(SharedString::from(md_mode.get_untracked().label()));
+        }
+        CommandId::ToggleSettingsModal => {
+            settings_open.update(|v| *v = !*v);
+        }
+        CommandId::CompileTypstNow => {
+            wb.update(|w| w.set_tile_layout(TileLayout::Vertical));
+            trigger_typst_compile();
+        }
+        CommandId::ToggleTypstPreviewDarkMode => {
+            let next = !typst_preview_dark.get_untracked();
+            typst_preview_dark.set(next);
+            services_dispatch.with_mut(|mut s| s.save_typst_preview_dark_mode(next));
+            toast_status.set(SharedString::from(if next {
+                "Typst output preview: Dark Mode"
+            } else {
+                "Typst output preview: Light Mode"
+            }));
+        }
+        CommandId::ToggleTypstAssist => {
+            let currently_open = typst_assist.with_untracked(|a| a.open);
+            if currently_open {
+                typst_assist.update(|a| a.open = false);
+            } else {
+                open_or_refresh_typst_assist(true);
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    api.show_completions();
+                }
+            }
+        }
+        CommandId::FormatTypstDocument => {
+            let src = buffer_text.get_untracked();
+            match services_dispatch.with_mut(|mut s| s.format_typst_source(&src)) {
+                Ok(formatted) => {
+                    apply_buffer_edit(formatted, "Formatted Typst document (typstyle)")
+                }
+                Err(msg) => toast_status.set(SharedString::from(msg)),
+            }
+        }
+        CommandId::ToggleTypstPinMain => {
+            let title = wb.with_untracked(|w| {
+                w.active_tab()
+                    .map_or_else(|| "paper.typ".to_owned(), |t| t.title.clone())
+            });
+            let pinned = services_dispatch.with_mut(|mut s| s.toggle_pin_main(&title));
+            typst_pinned_main.set(pinned.clone());
+            toast_status.set(SharedString::from(match pinned {
+                Some(name) => format!("Pinned main Typst file: {name}"),
+                None => "Unpinned main Typst file".to_owned(),
+            }));
+        }
+        CommandId::ExportTypstPdf => handle_typst_export(TypstExportAction::Pdf17),
+        CommandId::ExportTypstSvg => handle_typst_export(TypstExportAction::Svg),
+        CommandId::ExportTypstPng => handle_typst_export(TypstExportAction::Png),
+        CommandId::ExportTypstHtml => handle_typst_export(TypstExportAction::Html),
+        CommandId::ClearTypstCache => {
+            typst_watch_rev.set(0);
+            match services_dispatch.with_mut(|mut s| s.clear_typst_cache()) {
+                Ok(()) => {
+                    typst_live.update(|st| st.watch_active = false);
+                    toast_status.set(SharedString::from("Cleared Tinymist compiler cache"));
+                    if active_lang.get_untracked().as_str() == "typst" {
+                        trigger_typst_compile();
+                    }
+                }
+                Err(err) => {
+                    toast_status.set(SharedString::from(format!("Cache clear failed: {err}")))
+                }
+            }
+        }
+        CommandId::IncreaseTypstIconSize => {
+            let next = typst_icon_size_px
+                .get_untracked()
+                .saturating_add(settings::TYPST_ICON_SIZE_STEP);
+            let saved = services_dispatch.with_mut(|mut s| s.save_typst_icon_size(next));
+            typst_icon_size_px.set(saved);
+            toast_status.set(SharedString::from(format!("Typst icon size: {saved}px")));
+        }
+        CommandId::DecreaseTypstIconSize => {
+            let next = typst_icon_size_px
+                .get_untracked()
+                .saturating_sub(settings::TYPST_ICON_SIZE_STEP);
+            let saved = services_dispatch.with_mut(|mut s| s.save_typst_icon_size(next));
+            typst_icon_size_px.set(saved);
+            toast_status.set(SharedString::from(format!("Typst icon size: {saved}px")));
+        }
+        CommandId::ResetTypstIconSize => {
+            let saved = services_dispatch
+                .with_mut(|mut s| s.save_typst_icon_size(settings::TYPST_ICON_SIZE_DEFAULT));
+            typst_icon_size_px.set(saved);
+            toast_status.set(SharedString::from(format!(
+                "Typst icon size reset: {saved}px"
+            )));
+        }
+        CommandId::TypstPreviewZoomIn => {
+            let next_zoom = (typst_zoom.get_untracked() + 15).min(250);
+            typst_zoom.set(next_zoom);
+            let next_pt = (editor_font_size.get_untracked() + 1.5).min(28.0);
+            editor_font_size.set(next_pt);
+            toast_status.set(SharedString::from(format!(
+                "Zoom: {next_zoom}% ({next_pt:.1}pt)"
+            )));
+        }
+        CommandId::TypstPreviewZoomOut => {
+            let next_zoom = typst_zoom.get_untracked().saturating_sub(15).max(50);
+            typst_zoom.set(next_zoom);
+            let next_pt = (editor_font_size.get_untracked() - 1.5).max(9.0);
+            editor_font_size.set(next_pt);
+            toast_status.set(SharedString::from(format!(
+                "Zoom: {next_zoom}% ({next_pt:.1}pt)"
+            )));
+        }
+        CommandId::TypstPreviewZoomReset => {
+            typst_zoom.set(100);
+            editor_font_size.set(13.0);
+            toast_status.set(SharedString::from("Zoom reset: 100% (13.0pt)"));
+        }
+        CommandId::OpenPythonSample => {
+            home_open.set(false);
+            hex_mode.set(false);
+            let existing =
+                wb.with(|w| w.tabs.iter().find(|t| t.title == "script.py").map(|t| t.id));
+            if let Some(id) = existing {
+                activate_tab_in_context(&cx_dispatch, id);
+            } else {
+                wb.update(|w| {
+                    w.open_tab(
+                        "script.py",
+                        "python",
+                        PYTHON_SAMPLE,
+                        TabKind::File { path: None },
+                        false,
+                    );
+                });
+                sync_active_tab_into_signals(&cx_dispatch);
+            }
+        }
+        CommandId::OpenOilDirectory => {
+            home_open.set(false);
+            hex_mode.set(false);
+            let listing = services_dispatch
+                .with(|s| s.list_workspace_files())
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, _, dir))| {
+                    let suffix = if dir { "/" } else { "" };
+                    format!("/{:03} {name}{suffix}", i + 1)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let content = format!("# oil.nvim editable directory buffer\n{listing}\n");
+            flush_live_buffer_to_workbench(&cx_dispatch);
+            wb.update(|w| {
+                w.open_tab(
+                    "oil://workspace",
+                    "text",
+                    content.clone(),
+                    TabKind::DirectoryBuffer {
+                        dir_path: ".".to_owned(),
+                    },
+                    false,
+                );
+            });
+            sync_active_tab_into_signals(&cx_dispatch);
+            toast_status.set(SharedString::from(
+                "Opened oil.nvim editable directory buffer",
+            ));
+        }
+        CommandId::SortLinesAscending => {
+            let next = sort_lines(
+                &buffer_text.get_untracked(),
+                SortKind::Natural,
+                SortOrder::Ascending,
+            );
+            apply_buffer_edit(next, "Sorted lines ascending");
+        }
+        CommandId::DeduplicateLines => {
+            let next = remove_duplicate_lines(
+                &buffer_text.get_untracked(),
+                DuplicateMode::AllPreservingOrder,
+            );
+            apply_buffer_edit(next, "Removed duplicate lines");
+        }
+        CommandId::TrimTrailingWhitespace => {
+            let next = trim_whitespace(&buffer_text.get_untracked(), TrimSide::Trailing);
+            apply_buffer_edit(next, "Trimmed trailing whitespace");
+        }
+        CommandId::FormatJsonBuffer => {
+            if let Ok(pretty) = format_json(&buffer_text.get_untracked(), 2) {
+                apply_buffer_edit(pretty, "Formatted JSON");
+            } else {
+                toast_status.set(SharedString::from("Active buffer is not valid JSON"));
+            }
+        }
+        CommandId::ToggleHexView => {
+            hex_mode.update(|h| *h = !*h);
+        }
+        CommandId::FocusExplorer => active_panel.set(Some(SidePanel::Explorer)),
+        CommandId::FocusSearch => active_panel.set(Some(SidePanel::Search)),
+        CommandId::FocusOutline => active_panel.set(Some(SidePanel::Outline)),
+        CommandId::FocusDiagnostics => active_panel.set(Some(SidePanel::Diagnostics)),
+        CommandId::FocusTypstStudio => active_panel.set(Some(SidePanel::TypstStudio)),
+        CommandId::FocusBufferNotes => active_panel.set(Some(SidePanel::BufferNotes)),
+        CommandId::FocusSourceControl => active_panel.set(Some(SidePanel::SourceControl)),
+        CommandId::RunChainTypstFocus => {
+            home_open.set(false);
+            hex_mode.set(false);
+            let existing =
+                wb.with(|w| w.tabs.iter().find(|t| t.title == "paper.typ").map(|t| t.id));
+            if let Some(id) = existing {
+                activate_tab_in_context(&cx_dispatch, id);
+            }
+            wb.update(|w| w.set_tile_layout(TileLayout::Vertical));
+            active_panel.set(Some(SidePanel::TypstStudio));
+            trigger_typst_compile();
+            toast_status.set(SharedString::from("Chain: Typst Studio Focus complete"));
+        }
+        CommandId::RunChainAirGapped => {
+            offline_mode.set(true);
+            services_dispatch.with(|s| s.net_gate.set_mode(NetworkMode::Offline));
+            active_panel.set(None);
+            toast_status.set(SharedString::from("Chain: Air-Gapped Deep Work active"));
+        }
+    };
+
+    // Global VS Code + Tinymist default keyboard shortcuts (`KeyScope::App`, `When::Always`,
+    // `OverFocused::Always`) plus reactive `Ctrl+K ...` chord engine.
+    let cx_for_tab_idx = panel_cx;
+    shortcuts::register_shell_shortcuts(
+        shortcuts::ShortcutHandles {
+            active_lang,
+            editor_ref,
+            quick_open,
+            settings_open,
+            summary_open,
+            ws_popover_open,
+            break_mode,
+            typst_assist,
+            chord_pending,
+            toast_status,
+        },
+        dispatch,
+        move |idx| {
+            let target =
+                wb.with_untracked(|w| w.workspace_tabs(w.active_workspace).get(idx).map(|t| t.id));
+            if let Some(tid) = target {
+                home_open.set(false);
+                activate_tab_in_context(&cx_for_tab_idx, tid);
+            }
+        },
+    );
+
+    // Remember the last active sidebar panel so `Ctrl+B` / `F4` / `Ctrl+K B` restore it accurately.
+    effect(move || {
+        if let Some(panel) = active_panel.get() {
+            last_active_panel.set(panel);
+        }
+    });
+
+    // Automatically recompile Typst live preview whenever switching tabs/workspaces onto a `.typ` buffer.
+    effect(move || {
+        let _tab = active_tab_id.get();
+        if active_lang.get().as_str() == "typst" {
+            trigger_typst_compile();
+        }
+    });
+
+    let services_for_term = services;
+    let services_for_whichkey = services;
+    let cx_for_tabs = panel_cx;
+    let cx_for_subrow = panel_cx;
+    let cx_for_ws_pop = panel_cx;
+
+    view()
+        .test_id("ecclesia-workbench")
+        .flex_1()
+        .flex_col()
+        .relative()
+        .bg(move || theme().background)
+        .on_file_drag_enter(move |_e: &FileDragEvent| {
+            file_drag_active.set(true);
+        })
+        .on_file_drag_leave(move || {
+            file_drag_active.set(false);
+        })
+        .on_file_drop(move |e: &FileDropEvent| {
+            file_drag_active.set(false);
+            let mut opened_files = 0_usize;
+            let mut opened_folder: Option<String> = None;
+            let mut last_single_status = false;
+            for uri in &e.uris {
+                if let Some(path) = parse_file_uri(uri) {
+                    if path.is_dir() {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map_or_else(|| path.display().to_string(), ToOwned::to_owned);
+                        open_folder_in_sidebar(path);
+                        opened_folder = Some(name);
+                    } else if open_local_path(path) {
+                        opened_files += 1;
+                        last_single_status = true;
+                    }
+                }
+            }
+            if opened_files > 1 {
+                if let Some(folder) = opened_folder {
+                    toast_status.set(SharedString::from(format!(
+                        "Opened folder {folder} + {opened_files} file(s)"
+                    )));
+                } else {
+                    toast_status.set(SharedString::from(format!(
+                        "Opened {opened_files} dropped file(s)"
+                    )));
+                }
+            } else if opened_files == 1 && !last_single_status {
+                toast_status.set(SharedString::from("Opened dropped file"));
+            }
+        })
+        .on_wheel(move |e: &WheelEvent| {
+            if e.modifiers.ctrl || e.modifiers.cmd {
+                let (_, dy) = e.delta.xy();
+                if dy < 0.0 {
+                    dispatch(CommandId::TypstPreviewZoomIn);
+                } else if dy > 0.0 {
+                    dispatch(CommandId::TypstPreviewZoomOut);
+                }
+            }
+        })
+        .text_color(move || theme().foreground)
+        // 1. Custom Frameless Vivaldi Title & O(1) Tab Bar
+        // NOTE: Do NOT call `.pl()` / `.pr()` directly on `title_bar()` because `nsh_base::title_bar`
+        // reserves native macOS traffic-light and Windows caption insets via its own horizontal padding.
+        .child(
+            title_bar()
+                .h(px(metrics.title_bar_height))
+                .bg(move || theme().sidebar)
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .px(px(8.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        // Home / Start Page button
+                        .child(
+                            view().window_drag(false).child(
+                                button()
+                                    .accessibility_label("Start Page")
+                                    .on_press(move || dispatch(CommandId::ToggleStartPage))
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(move || {
+                                        if home_open.get() {
+                                            theme().background
+                                        } else {
+                                            theme().sidebar
+                                        }
+                                    })
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(icon_view(Icon::Home, 15.0)),
+                            ),
+                        )
+                        // Workspace Switcher Pill
+                        .child(
+                            view().window_drag(false).child(
+                                button()
+                                    .accessibility_label("Switch Workspace")
+                                    .on_press(move || ws_popover_open.update(|o| *o = !*o))
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .bg(move || theme().secondary)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(
+                                        text(move || {
+                                            wb.with(|w| {
+                                                w.current_workspace().map_or_else(
+                                                    || "Default Workspace".to_owned(),
+                                                    |ws| ws.name.clone(),
+                                                )
+                                            })
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().secondary_foreground),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            wb.with(|w| {
+                                                format!(
+                                                    "({})",
+                                                    w.workspace_tab_count(w.active_workspace)
+                                                )
+                                            })
+                                        })
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(icon_view(Icon::ChevronDown, 12.0)),
+                            ),
+                        )
+                        // O(1) Bounded Colored Tab Strip (windowed around active tab, with per-tab close)
+                        .child(
+                            view()
+                                .window_drag(false)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(each(
+                                    move || {
+                                        wb.with(|w| {
+                                            const MAX_VISIBLE: usize = 12;
+                                            let all = w.workspace_tabs(w.active_workspace);
+                                            if all.len() <= MAX_VISIBLE {
+                                                return all.into_iter().cloned().collect::<Vec<_>>();
+                                            }
+                                            let active_idx = w
+                                                .active_tab()
+                                                .and_then(|at| {
+                                                    all.iter().position(|t| t.id == at.id)
+                                                })
+                                                .unwrap_or(0);
+                                            let half = MAX_VISIBLE / 2;
+                                            let start = active_idx
+                                                .saturating_sub(half)
+                                                .min(all.len().saturating_sub(MAX_VISIBLE));
+                                            all[start..start + MAX_VISIBLE]
+                                                .iter()
+                                                .copied()
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                        })
+                                    },
+                                    |t| t.id,
+                                    move |tab_sig, _idx| {
+                                        let tab_id = tab_sig.get_untracked().id;
+                                        let cx_click = cx_for_tabs;
+                                        let cx_close = cx_for_tabs;
+                                        let is_active = move || {
+                                            !home_open.get()
+                                                && wb.with(|w| {
+                                                    w.active_tab().map(|t| t.id) == Some(tab_id)
+                                                })
+                                        };
+                                        view()
+                                            .h(px(metrics.tab_height))
+                                            .flex_row()
+                                            .items_center()
+                                            .rounded(move || {
+                                                if wb.with(|w| {
+                                                    w.tab_style == TabVisualStyle::Vivaldi
+                                                }) {
+                                                    theme().radius * 0.85
+                                                } else {
+                                                    px(4.0)
+                                                }
+                                            })
+                                            .bg(move || {
+                                                if is_active() {
+                                                    theme().background
+                                                } else {
+                                                    theme().sidebar
+                                                }
+                                            })
+                                            .border_1()
+                                            .border_color(move || {
+                                                if is_active() {
+                                                    theme().border
+                                                } else {
+                                                    theme().sidebar
+                                                }
+                                            })
+                                            .child(
+                                                button()
+                                                    .on_press(move || {
+                                                        home_open.set(false);
+                                                        hex_mode.set(false);
+                                                        activate_tab_in_context(&cx_click, tab_id);
+                                                    })
+                                                    .h(px(metrics.tab_height))
+                                                    .pl(px(10.0))
+                                                    .pr(px(6.0))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .child(when(
+                                                        move || tab_sig.get().pinned,
+                                                        move || icon_view(Icon::Pin, 11.0),
+                                                    ))
+                                                    .child(
+                                                        text(move || {
+                                                            let t = tab_sig.get();
+                                                            if t.dirty {
+                                                                format!("● {}", t.title)
+                                                            } else {
+                                                                t.title
+                                                            }
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || theme().foreground),
+                                                    ),
+                                            )
+                                            .child(when(
+                                                move || !tab_sig.get().pinned,
+                                                move || {
+                                                    button()
+                                                        .accessibility_label(format!(
+                                                            "Close {}",
+                                                            tab_sig.get_untracked().title
+                                                        ))
+                                                        .on_press(move || {
+                                                            cx_close.wb.update(|w| {
+                                                                w.close_tab(tab_id);
+                                                            });
+                                                            sync_active_tab_into_signals(&cx_close);
+                                                        })
+                                                        .w(px(18.0))
+                                                        .h(px(18.0))
+                                                        .mr(px(4.0))
+                                                        .rounded(px(4.0))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .hover(|s| s.bg(move || theme().accent))
+                                                        .child(icon_view(Icon::Close, 10.0))
+                                                },
+                                            ))
+                                    },
+                                )),
+                        )
+                        // `+` Quick New Buffer Note button
+                        .child(
+                            view().window_drag(false).flex_shrink(0.0).child(
+                                button()
+                                    .accessibility_label("New Buffer Note")
+                                    .on_press(move || dispatch(CommandId::NewBufferNote))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(icon_view(Icon::Plus, 14.0)),
+                            ),
+                        )
+                        // Trash Restore pill (when items exist in Trash)
+                        .child(when(
+                            move || wb.with(|w| !w.closed_trash.is_empty()),
+                            move || {
+                                view().window_drag(false).flex_shrink(0.0).child(action_button(
+                                    move || format!("Trash ({})", wb.with(|w| w.closed_trash.len())),
+                                    ButtonVariant::Ghost,
+                                    move || dispatch(CommandId::RestoreLastClosed),
+                                ))
+                            },
+                        ))
+                        // Tile Layout toggle
+                        .child(view().window_drag(false).flex_shrink(0.0).child(
+                            action_button(
+                                move || {
+                                    wb.with(|w| {
+                                        w.current_workspace()
+                                            .map_or("Single", |ws| ws.tile_layout.label())
+                                    })
+                                },
+                                ButtonVariant::Ghost,
+                                move || dispatch(CommandId::CycleTileLayout),
+                            ),
+                        ))
+                        .child(view().window_drag(false).flex_shrink(0.0).child(
+                            action_button(
+                                "Quick Commands (F2)",
+                                ButtonVariant::Ghost,
+                                move || dispatch(CommandId::ToggleQuickCommands),
+                            ),
+                        ))
+                        .child(view().window_drag(false).flex_shrink(0.0).child(
+                            action_button(
+                                move || if dark_mode.get() { "Light" } else { "Dark" },
+                                ButtonVariant::Ghost,
+                                move || dispatch(CommandId::ToggleAppearance),
+                            ),
+                        ))
+                        .child(view().window_drag(false).flex_shrink(0.0).child(
+                            action_button(
+                                "Theme",
+                                ButtonVariant::Secondary,
+                                move || dispatch(CommandId::CycleThemeFamily),
+                            ),
+                        )),
+                ),
+        )
+        // 1b. Two-Level Colored Tab Stack Secondary Sub-Row (Vivaldi signature feature!)
+        .child(when(
+            move || {
+                wb.with(|w| {
+                    w.stack_display_mode == StackDisplayMode::TwoLevel
+                        && w.active_tab().and_then(|t| t.stack_id).is_some()
+                })
+            },
+            move || {
+                let cx_sub = cx_for_subrow;
+                view()
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .bg(move || theme().background)
+                    .border_b_1()
+                    .border_color(move || theme().border)
+                    .child(pill_badge(move || {
+                        wb.with(|w| {
+                            let sid = w.active_tab().and_then(|t| t.stack_id);
+                            sid.and_then(|id| w.stacks.iter().find(|s| s.id == id))
+                                .map_or_else(|| "Stack".to_owned(), |s| format!("Stack: {}", s.name))
+                        })
+                    }))
+                    .child(each(
+                        move || {
+                            wb.with(|w| {
+                                let Some(sid) = w.active_tab().and_then(|t| t.stack_id) else {
+                                    return Vec::new();
+                                };
+                                w.tabs
+                                    .iter()
+                                    .filter(|t| t.stack_id == Some(sid))
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            })
+                        },
+                        |t| t.id,
+                        move |sub_sig, _idx| {
+                            let tid = sub_sig.get_untracked().id;
+                            let cx_c = cx_sub;
+                            button()
+                                .on_press(move || {
+                                    home_open.set(false);
+                                    activate_tab_in_context(&cx_c, tid);
+                                })
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(move || {
+                                    if wb.with(|w| w.active_tab().map(|t| t.id) == Some(tid)) {
+                                        theme().accent
+                                    } else {
+                                        theme().sidebar
+                                    }
+                                })
+                                .child(
+                                    text(move || sub_sig.get().title)
+                                        .text_xs()
+                                        .text_color(move || theme().foreground),
+                                )
+                        },
+                    ))
+                    .child(view().flex_1())
+                    .child(
+                        text("Two-Level Stack")
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                    )
+            },
+        ))
+        // 2. Main Workbench Row: Thin 38px 10-Icon Rail + Collapsible Drawer + Editor / Start Page
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                // Left 38px Vivaldi Icon Rail (all 10 panels)
+                .child(
+                    view()
+                        .w(px(metrics.rail_width))
+                        .py(px(6.0))
+                        .gap_1()
+                        .items_center()
+                        .bg(move || theme().sidebar)
+                        .border_r_1()
+                        .border_color(move || theme().border)
+                        .child(rail_button(active_panel, SidePanel::Explorer, Icon::Folder))
+                        .child(rail_button(active_panel, SidePanel::Workspaces, Icon::Layers))
+                        .child(rail_button(active_panel, SidePanel::BufferNotes, Icon::FileText))
+                        .child(rail_button(active_panel, SidePanel::Search, Icon::Search))
+                        .child(rail_button(active_panel, SidePanel::SourceControl, Icon::GitBranch))
+                        .child(rail_button(active_panel, SidePanel::TypstStudio, Icon::BookOpen))
+                        .child(rail_button(active_panel, SidePanel::Outline, Icon::Bookmark))
+                        .child(rail_button(active_panel, SidePanel::Diagnostics, Icon::AlertTriangle))
+                        .child(rail_button(active_panel, SidePanel::Sessions, Icon::Archive))
+                        .child(rail_button(active_panel, SidePanel::Terminal, Icon::Terminal))
+                        .child(view().flex_1())
+                        .child(rail_icon_button(
+                            Icon::Settings,
+                            "Settings (Typst & Tinymist Paths)",
+                            move || settings_open.get(),
+                            move || dispatch(CommandId::ToggleSettingsModal),
+                        )),
+                )
+                // Active Side Panel Drawer
+                .child(when(
+                    move || active_panel.get().is_some(),
+                    {
+                        let cx_drawer = panel_cx;
+                        move || {
+                            side_panel_drawer(
+                                cx_drawer,
+                                metrics.drawer_default_width,
+                                dispatch,
+                                apply_buffer_edit,
+                                insert_snippet_at_caret,
+                                handle_typst_export,
+                                refresh_typst_fonts,
+                                open_note_item,
+                            )
+                        }
+                    },
+                ))
+                // Right Main Column: Start Page OR (Breadcrumbs + Tiled Canvas + Terminal Drawer)
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .bg(move || theme().background)
+                        .child(when(
+                            move || home_open.get(),
+                            {
+                                let cx_home = panel_cx;
+                                move || {
+                                    start_page_view(
+                                        wb,
+                                        move |ws_id: WorkspaceId| {
+                                            cx_home.wb.update(|w| w.switch_workspace(ws_id));
+                                            sync_active_tab_into_signals(&cx_home);
+                                        },
+                                        dispatch,
+                                        move || home_open.set(false),
+                                    )
+                                }
+                            },
+                        ))
+                        .child(when(
+                            move || !home_open.get(),
+                            move || {
+                                let svc_term = services_for_term;
+                                let svc_wk = services_for_whichkey;
+                                view()
+                                    .flex_1()
+                                    .flex_col()
+                                    // Breadcrumbs + Vim/Modal Status Strip
+                                    .child(
+                                        view()
+                                            .h(px(26.0))
+                                            .px(px(12.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .bg(move || theme().background)
+                                            .border_b_1()
+                                            .border_color(move || theme().border)
+                                            .child(
+                                                text(move || {
+                                                    let ws = wb.with(|w| {
+                                                        w.current_workspace()
+                                                            .map_or_else(|| "Workspace".to_owned(), |x| x.name.clone())
+                                                    });
+                                                    let title = wb.with(|w| {
+                                                        w.active_tab()
+                                                            .map_or_else(|| "Untitled".to_owned(), |t| t.title.clone())
+                                                    });
+                                                    let outline = extract_outline(
+                                                        &buffer_text.get(),
+                                                        active_lang.get().as_str(),
+                                                    );
+                                                    let crumbs = compute_breadcrumbs(&outline, 0);
+                                                    if let Some(first) = crumbs.first() {
+                                                        format!("{ws}  ›  {title}  ›  {}", first.label)
+                                                    } else {
+                                                        format!("{ws}  ›  {title}")
+                                                    }
+                                                })
+                                                .text_xs()
+                                                .text_color(move || theme().muted_foreground),
+                                            )
+                                            .child(view().flex_1())
+                                            .child(when(
+                                                move || hex_mode.get(),
+                                                move || pill_badge("HEX INSPECTOR"),
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    input_profile.get() != InputProfile::StandardVsCode
+                                                },
+                                                move || {
+                                                    let leader_count = svc_wk.with(|s| {
+                                                        s.which_key
+                                                            .lookup(&[])
+                                                            .map_or(0, |v| v.len())
+                                                    });
+                                                    pill_badge(format!(
+                                                        "LazyVim · <Space> ({leader_count} groups)"
+                                                    ))
+                                                },
+                                            )),
+                                    )
+                                    // Tiled Editor + Native NSH Markdown Preview + System Typst Live Preview
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .flex_row()
+                                            // Primary Buffer Editor (hidden when Markdown is in PreviewOnly mode)
+                                            .child(when(
+                                                move || {
+                                                    !(is_markdown_language(
+                                                        active_lang.get().as_str(),
+                                                    ) && md_mode.get()
+                                                        == MarkdownViewMode::PreviewOnly
+                                                        && !hex_mode.get())
+                                                },
+                                                move || {
+                                                    view()
+                                                        .flex_1()
+                                                        .flex_col()
+                                                        .child(when(
+                                                            move || !hex_mode.get(),
+                                                            move || {
+                                                                view()
+                                                                    .flex_1()
+                                                                    .flex_col()
+                                                                    // Key `editor()` strictly by `active_tab_id` so keystrokes
+                                                                    // never re-evaluate `each` and tab switches never leak undo.
+                                                                    .child(each(
+                                                                        move || {
+                                                                            active_tab_id
+                                                                                .get()
+                                                                                .into_iter()
+                                                                                .collect::<Vec<_>>()
+                                                                        },
+                                                                        |id| *id,
+                                                                        move |tid_sig, _idx| {
+                                                                            let initial_text =
+                                                                                buffer_text
+                                                                                    .get_untracked();
+                                                                            let svc_comp = services;
+                                                                            let ed_for_comp =
+                                                                                editor_ref;
+                                                                            let ed_for_sync =
+                                                                                editor_ref;
+                                                                            effect(move || {
+                                                                                let _tid =
+                                                                                    tid_sig.get();
+                                                                                let expected =
+                                                                                    buffer_text
+                                                                                        .get_untracked();
+                                                                                if let Some(api) =
+                                                                                    ed_for_sync
+                                                                                        .api::<EditorApi>()
+                                                                                    && api.value()
+                                                                                        != expected
+                                                                                {
+                                                                                    api.set_value(
+                                                                                        expected,
+                                                                                    );
+                                                                                }
+                                                                            });
+                                                                            editor()
+                                                                                .flex_1()
+                                                                                .auto_focus(true)
+                                                                                .font_size(move || {
+                                                                                    px(editor_font_size
+                                                                                        .get())
+                                                                                })
+                                                                                .line_height(
+                                                                                    move || {
+                                                                                        px((editor_font_size
+                                                                                            .get()
+                                                                                            * 1.54)
+                                                                                            .round(
+                                                                                            ))
+                                                                                    },
+                                                                                )
+                                                                                .component_ref(
+                                                                                    &editor_ref,
+                                                                                )
+                                                                                .default_value(
+                                                                                    initial_text,
+                                                                                )
+                                                                                .language(
+                                                                                    move || {
+                                                                                        Some(
+                                                                                            active_lang
+                                                                                                .get(),
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                                .line_numbers(true)
+                                                                                .folding(true)
+                                                                                .indent_guides(true)
+                                                                                .active_line(true)
+                                                                                .completion(move || {
+                                                                                    active_lang
+                                                                                        .get()
+                                                                                        .as_str()
+                                                                                        == "typst"
+                                                                                })
+                                                                                .completion_trigger_characters(
+                                                                                    vec![
+                                                                                        SharedString::from("#"),
+                                                                                        SharedString::from("."),
+                                                                                        SharedString::from("@"),
+                                                                                        SharedString::from("<"),
+                                                                                    ],
+                                                                                )
+                                                                                .diagnostics(move || {
+                                                                                    build_typst_editor_diagnostics(
+                                                                                        &typst_live.get(),
+                                                                                        active_lang.get().as_str(),
+                                                                                    )
+                                                                                })
+                                                                                .on_completion_request(
+                                                                                    move |req: &EditorCompletionRequest| {
+                                                                                        if active_lang.get_untracked().as_str() != "typst" {
+                                                                                            return;
+                                                                                        }
+                                                                                        let src = buffer_text.get_untracked();
+                                                                                        let trigger_ch = req.character.as_deref();
+                                                                                        let mut instant_items =
+                                                                                            build_typst_editor_completions(
+                                                                                                &req.query,
+                                                                                                trigger_ch,
+                                                                                                &src,
+                                                                                            );
+                                                                                        let req_id = req.id;
+                                                                                        let pos = req.position;
+                                                                                        let has_lsp = svc_comp.with(|s| s.tinymist_lsp_handle());
+                                                                                        if let Some(api) = ed_for_comp.api::<EditorApi>() {
+                                                                                            api.present_completions(
+                                                                                                req_id,
+                                                                                                instant_items.clone(),
+                                                                                                Some(has_lsp.is_some()),
+                                                                                            );
+                                                                                        }
+                                                                                        if let Some((lsp, uri)) = has_lsp {
+                                                                                            spawn(async move {
+                                                                                                let lsp_res = blocking(move || {
+                                                                                                    lsp.request_completions(
+                                                                                                        &uri,
+                                                                                                        pos.line,
+                                                                                                        pos.column,
+                                                                                                        Duration::from_millis(140),
+                                                                                                    )
+                                                                                                })
+                                                                                                .await;
+                                                                                                if let Ok(extra) = lsp_res
+                                                                                                    && !extra.is_empty()
+                                                                                                {
+                                                                                                    let mut seen: std::collections::HashSet<String> =
+                                                                                                        instant_items
+                                                                                                            .iter()
+                                                                                                            .map(|i| i.label.to_string())
+                                                                                                            .collect();
+                                                                                                    for item in extra.into_iter().take(24) {
+                                                                                                        if seen.insert(item.label.clone()) {
+                                                                                                            let mut ci = EditorCompletionItem::new(item.label.clone());
+                                                                                                            ci.kind = Some(map_lsp_completion_kind(&item.kind));
+                                                                                                            ci.detail = item.detail.map(SharedString::from);
+                                                                                                            ci.documentation = item.documentation.map(SharedString::from);
+                                                                                                            if item.insert_text != item.label {
+                                                                                                                ci.insert_text = Some(SharedString::from(item.insert_text));
+                                                                                                            }
+                                                                                                            instant_items.push(ci);
+                                                                                                        }
+                                                                                                    }
+                                                                                                    if let Some(api) = ed_for_comp.api::<EditorApi>() {
+                                                                                                        api.present_completions(req_id, instant_items, Some(false));
+                                                                                                    }
+                                                                                                }
+                                                                                            });
+                                                                                        }
+                                                                                    },
+                                                                                )
+                                                                                .on_change(
+                                                                                    move |next: &SharedString| {
+                                                                                        on_editor_text_changed(
+                                                                                            next.to_string(),
+                                                                                            "Edited",
+                                                                                        );
+                                                                                    },
+                                                                                )
+                                                                        },
+                                                                    ))
+                                                                    .child(when(
+                                                                        move || {
+                                                                            wb.with(|w| {
+                                                                                w.active_tab()
+                                                                                    .is_none()
+                                                                            })
+                                                                        },
+                                                                        move || {
+                                                                            view()
+                                                                                .flex_1()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .gap_3()
+                                                                                .child(
+                                                                                    text("No open tabs in this workspace")
+                                                                                        .text_sm()
+                                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                                        .text_color(move || theme().foreground),
+                                                                                )
+                                                                                .child(
+                                                                                    text("Create a zero-nagging persistent Buffer Note or open a file from Explorer.")
+                                                                                        .text_xs()
+                                                                                        .text_color(move || theme().muted_foreground),
+                                                                                )
+                                                                                .child(
+                                                                                    view()
+                                                                                        .flex_row()
+                                                                                        .gap_2()
+                                                                                        .child(action_button(
+                                                                                            "+ New Buffer Note",
+                                                                                            ButtonVariant::Primary,
+                                                                                            move || {
+                                                                                                dispatch(CommandId::NewBufferNote)
+                                                                                            },
+                                                                                        ))
+                                                                                        .child(action_button(
+                                                                                            "Open Start Page",
+                                                                                            ButtonVariant::Secondary,
+                                                                                            move || {
+                                                                                                dispatch(CommandId::ToggleStartPage)
+                                                                                            },
+                                                                                        )),
+                                                                                )
+                                                                        },
+                                                                    ))
+                                                            },
+                                                        ))
+                                                        .child(when(
+                                                            move || hex_mode.get(),
+                                                            move || {
+                                                                scroll().flex_1().child(
+                                                                    view().p_4().child(
+                                                                        text(move || {
+                                                                            format_hex_dump(
+                                                                                buffer_text
+                                                                                    .get()
+                                                                                    .as_bytes(),
+                                                                                0,
+                                                                                BytesPerRow::Sixteen,
+                                                                            )
+                                                                        })
+                                                                        .text_xs()
+                                                                        .font_family(DEFAULT_CODE_FONT_STACK)
+                                                                        .text_color(move || {
+                                                                            theme().foreground
+                                                                        }),
+                                                                    ),
+                                                                )
+                                                            },
+                                                        ))
+                                                },
+                                            ))
+                                            // Native NSH Markdown Preview Pane (Split or PreviewOnly)
+                                            .child(when(
+                                                move || {
+                                                    !hex_mode.get()
+                                                        && is_markdown_language(
+                                                            active_lang.get().as_str(),
+                                                        )
+                                                        && md_mode.get()
+                                                            != MarkdownViewMode::SourceOnly
+                                                },
+                                                move || {
+                                                    markdown_preview_pane(
+                                                        buffer_text,
+                                                        prose_metrics,
+                                                        md_mode,
+                                                        move |idx, checked| {
+                                                            let updated = toggle_markdown_task(
+                                                                &buffer_text.get_untracked(),
+                                                                idx,
+                                                                checked,
+                                                            );
+                                                            apply_buffer_edit(
+                                                                updated,
+                                                                "Toggled Markdown task",
+                                                            );
+                                                        },
+                                                    )
+                                                },
+                                            ))
+                                            // Right-Side System Typst Live Preview Pane (VS Code style)
+                                            .child(when(
+                                                move || {
+                                                    !hex_mode.get()
+                                                        && active_lang.get().as_str() == "typst"
+                                                        && wb.with(|w| {
+                                                            w.current_workspace().is_some_and(
+                                                                |ws| {
+                                                                    ws.tile_layout
+                                                                        != TileLayout::Single
+                                                                },
+                                                            )
+                                                        })
+                                                },
+                                                move || {
+                                                    let preview_sigs = TypstPreviewSignals {
+                                                        live_state: typst_live,
+                                                        zoom_percent: typst_zoom,
+                                                        preview_dark: typst_preview_dark,
+                                                        slide_mode: typst_slide_mode,
+                                                        icon_size_px: typst_icon_size_px,
+                                                        pinned_main: typst_pinned_main,
+                                                        typst_path_input,
+                                                        tinymist_path_input,
+                                                    };
+                                                    typst_live_preview_pane(
+                                                        preview_sigs,
+                                                        move || {
+                                                            dispatch(
+                                                                CommandId::ToggleTypstPreviewDarkMode,
+                                                            )
+                                                        },
+                                                        move || {
+                                                            dispatch(CommandId::ToggleTypstPinMain)
+                                                        },
+                                                        move || {
+                                                            dispatch(CommandId::FormatTypstDocument)
+                                                        },
+                                                        move || {
+                                                            dispatch(CommandId::ExportTypstPdf)
+                                                        },
+                                                        move || {
+                                                            dispatch(CommandId::ToggleTypstAssist)
+                                                        },
+                                                        trigger_typst_compile,
+                                                        save_toolchain_paths,
+                                                        move || {
+                                                            dispatch(CommandId::ToggleSettingsModal)
+                                                        },
+                                                        move || dispatch(CommandId::Untile),
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                    // Collapsible Integrated Terminal Bottom Drawer (`Ctrl+\``)
+                                    .child(when(
+                                        move || terminal_open.get(),
+                                        move || {
+                                            let term_lines: String = svc_term.with(|svc| {
+                                                (0..svc.terminal.rows())
+                                                    .filter_map(|r| svc.terminal.row(r))
+                                                    .map(|row| {
+                                                        row.cells
+                                                            .iter()
+                                                            .map(|c| c.ch)
+                                                            .collect::<String>()
+                                                            .trim_end()
+                                                            .to_owned()
+                                                    })
+                                                    .filter(|l| !l.is_empty())
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n")
+                                            });
+                                            view()
+                                                .h(px(150.0))
+                                                .flex_col()
+                                                .bg(move || theme().sidebar)
+                                                .border_t_1()
+                                                .border_color(move || theme().border)
+                                                .child(
+                                                    view()
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .border_b_1()
+                                                        .border_color(move || theme().border)
+                                                        .child(icon_view(Icon::Terminal, 13.0))
+                                                        .child(
+                                                            text("INTEGRATED TERMINAL (VT100 · OSC 133)")
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                        )
+                                                        .child(view().flex_1())
+                                                        .child(action_button(
+                                                            "Close",
+                                                            ButtonVariant::Ghost,
+                                                            move || terminal_open.set(false),
+                                                        )),
+                                                )
+                                                .child(
+                                                    scroll().flex_1().child(
+                                                        view().p_3().child(
+                                                            text(term_lines)
+                                                                .text_xs()
+                                                                .font_family(DEFAULT_CODE_FONT_STACK)
+                                                                .text_color(move || {
+                                                                    theme().foreground
+                                                                }),
+                                                        ),
+                                                    ),
+                                                )
+                                        },
+                                    ))
+                            },
+                        )),
+                ),
+        )
+        // 3. Bottom Status Bar (26px Regular density)
+        .child(
+            view()
+                .h(px(metrics.status_bar_height))
+                .px(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .bg(move || theme().sidebar)
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(status_pill("Break", "Toggle Break Mode (Ctrl+.)", move || {
+                    dispatch(CommandId::ToggleBreakMode);
+                }))
+                .child(status_pill(
+                    move || {
+                        if offline_mode.get() {
+                            "Offline"
+                        } else {
+                            "Local"
+                        }
+                    },
+                    "Toggle Air-Gapped Offline Mode",
+                    move || dispatch(CommandId::ToggleOfflineMode),
+                ))
+                .child(pill_badge(move || {
+                    if workspace_trusted.get() {
+                        "Trusted"
+                    } else {
+                        "Restricted"
+                    }
+                }))
+                .child(status_pill(
+                    move || match input_profile.get() {
+                        InputProfile::StandardVsCode => "VS Code",
+                        InputProfile::VimLazyVim => "Vim / LazyVim",
+                        InputProfile::Hybrid => "Hybrid",
+                    },
+                    "Switch Input Mode (VS Code / Vim-LazyVim / Hybrid)",
+                    move || dispatch(CommandId::CycleInputProfile),
+                ))
+                .child(status_pill(
+                    "Term",
+                    "Toggle Integrated Terminal (Ctrl+`)",
+                    move || dispatch(CommandId::ToggleTerminalDrawer),
+                ))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(
+                            text(move || toast_status.get())
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(status_pill(
+                    move || format!("{}%", typst_zoom.get()),
+                    "Zoom Level (Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+Wheel)",
+                    move || dispatch(CommandId::TypstPreviewZoomReset),
+                ))
+                .child(status_pill(
+                    move || doc_metrics.get().status_label(),
+                    "Document Word Count & Readability Summary",
+                    move || dispatch(CommandId::ToggleWordCountSummary),
+                ))
+                .child(pill_badge(move || active_lang.get()))
+                .child(pill_badge("UTF-8")),
+        )
+        // 4. Floating Workspace Switcher Popover
+        .child(when(
+            move || ws_popover_open.get(),
+            move || {
+                let cx_pop = cx_for_ws_pop;
+                view()
+                    .absolute()
+                    .left(px(40.0))
+                    .top(px(metrics.title_bar_height + 4.0))
+                    .w(px(260.0))
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(move || theme().popover)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .flex_col()
+                    .child(
+                        text("Switch Workspace")
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(each(
+                        move || wb.with(|w| w.workspaces.clone()),
+                        |ws| ws.id,
+                        move |ws_sig, _idx| {
+                            let id = ws_sig.get_untracked().id;
+                            let cx_s = cx_pop;
+                            button()
+                                .on_press(move || {
+                                    cx_s.wb.update(|w| w.switch_workspace(id));
+                                    sync_active_tab_into_signals(&cx_s);
+                                    ws_popover_open.set(false);
+                                })
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(pill_badge(move || ws_sig.get().badge))
+                                .child(
+                                    text(move || ws_sig.get().name)
+                                        .text_xs()
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .child(view().flex_1())
+                                .child(
+                                    text(move || wb.with(|w| w.workspace_tab_count(id).to_string()))
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                        },
+                    ))
+                    .child(action_button("+ New Workspace", ButtonVariant::Secondary, move || {
+                        dispatch(CommandId::NewWorkspace);
+                    }))
+            },
+        ))
+        // 5. Floating Document Word Count & Prose Readability Summary Popover
+        .child(when(
+            move || summary_open.get(),
+            move || {
+                view()
+                    .absolute()
+                    .right(px(12.0))
+                    .bottom(px(metrics.status_bar_height + 8.0))
+                    .w(px(280.0))
+                    .p_3()
+                    .gap_1()
+                    .rounded(px(12.0))
+                    .bg(move || theme().popover)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .child(
+                        text("Document & Prose Summary")
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().popover_foreground),
+                    )
+                    .child(summary_row("Raw Words", move || {
+                        doc_metrics.get().words.to_string()
+                    }))
+                    .child(summary_row("Prose Words (Syntax-Aware)", move || {
+                        prose_metrics.get().prose_words.to_string()
+                    }))
+                    .child(summary_row("Characters", move || {
+                        doc_metrics.get().chars.to_string()
+                    }))
+                    .child(summary_row("No Spaces", move || {
+                        doc_metrics.get().chars_no_ws.to_string()
+                    }))
+                    .child(summary_row("Graphemes", move || {
+                        doc_metrics.get().graphemes.to_string()
+                    }))
+                    .child(summary_row("Lines", move || {
+                        doc_metrics.get().lines.to_string()
+                    }))
+                    .child(summary_row("Paragraphs", move || {
+                        doc_metrics.get().paragraphs.to_string()
+                    }))
+                    .child(summary_row("Reading Time", move || {
+                        doc_metrics.get().reading_time_label()
+                    }))
+                    .child(summary_row("Flesch Readability", move || {
+                        prose_metrics
+                            .get()
+                            .flesch_reading_ease
+                            .map_or_else(|| "N/A".to_owned(), |s| format!("{s:.1}"))
+                    }))
+            },
+        ))
+        // 6. Centered 560px No-Scrim Quick Commands Modal (`F2` / `Ctrl+Shift+P`)
+        .child(when(
+            move || quick_open.get(),
+            move || {
+                view()
+                    .absolute()
+                    .top(px(72.0))
+                    .left_0()
+                    .right_0()
+                    .items_center()
+                    .child(
+                        view()
+                            .w(px(560.0))
+                            .rounded(px(12.0))
+                            .bg(move || theme().popover)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .flex_col()
+                            .child(
+                                view()
+                                    .h(px(48.0))
+                                    .px(px(12.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .border_b_1()
+                                    .border_color(move || theme().border)
+                                    .child(icon_view(Icon::Zap, 16.0))
+                                    .child(search_input_with_focus(
+                                        "Command, `= 1920*9/16`, `emmet: ul>li*3`, or `sym: alpha`...",
+                                        quick_query,
+                                        true,
+                                        move |q| {
+                                            if let Some(ev) = eval_quick_input(q) {
+                                                let mut next = buffer_text.get_untracked();
+                                                if !next.is_empty() && !next.ends_with('\n') {
+                                                    next.push('\n');
+                                                }
+                                                next.push_str(&ev.output);
+                                                quick_open.set(false);
+                                                apply_buffer_edit(next, "Inserted quick result");
+                                            } else if let Some(first) = filter_commands(q).first() {
+                                                quick_open.set(false);
+                                                dispatch(first.id);
+                                            }
+                                        },
+                                    )),
+                            )
+                            .child(when(
+                                move || eval_quick_input(&quick_query.get()).is_some(),
+                                move || {
+                                    view()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .bg(move || theme().accent)
+                                        .child(pill_badge(move || {
+                                            eval_quick_input(&quick_query.get())
+                                                .map_or("", |e| e.badge)
+                                        }))
+                                        .child(
+                                            text(move || {
+                                                eval_quick_input(&quick_query.get())
+                                                    .map_or_else(String::new, |e| e.output)
+                                            })
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().accent_foreground),
+                                        )
+                                },
+                            ))
+                            .child(view().p_2().gap_1().child(each(
+                                move || {
+                                    filter_commands(&quick_query.get())
+                                        .into_iter()
+                                        .take(9)
+                                        .collect::<Vec<_>>()
+                                },
+                                |cmd| cmd.title,
+                                move |cmd, _idx| {
+                                    let cmd_id = cmd.get_untracked().id;
+                                    button()
+                                        .on_press(move || {
+                                            quick_open.set(false);
+                                            dispatch(cmd_id);
+                                        })
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .child(
+                                            text(move || cmd.get().category)
+                                                .text_xs()
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child(
+                                            text(move || cmd.get().title)
+                                                .text_sm()
+                                                .text_color(move || theme().popover_foreground),
+                                        )
+                                        .child(view().flex_1())
+                                        .child(when(
+                                            move || !cmd.get().shortcut.is_empty(),
+                                            move || keycap(move || cmd.get().shortcut),
+                                        ))
+                                },
+                            ))),
+                    )
+            },
+        ))
+        // 7. Settings Modal (Appearance / Themes, Typst & Tinymist System Binary Paths)
+        .child(when(
+            move || settings_open.get(),
+            move || {
+                settings_modal(
+                    family_idx,
+                    dark_mode,
+                    move |idx| {
+                        family_idx.set(idx % FAMILIES.len());
+                        apply_current_theme();
+                        let label = FAMILIES[idx % FAMILIES.len()].label;
+                        toast_status.set(SharedString::from(format!("Theme: {label}")));
+                    },
+                    move || dispatch(CommandId::ToggleAppearance),
+                    typst_path_input,
+                    tinymist_path_input,
+                    typst_icon_size_px,
+                    typst_live,
+                    move || dispatch(CommandId::DecreaseTypstIconSize),
+                    move || dispatch(CommandId::ResetTypstIconSize),
+                    move || dispatch(CommandId::IncreaseTypstIconSize),
+                    save_toolchain_paths,
+                    auto_detect_toolchain_paths,
+                    move || settings_open.set(false),
+                )
+            },
+        ))
+        // 7a. Native Drag-and-Drop Overlay Banner (Files & Folders)
+        .child(when(
+            move || file_drag_active.get(),
+            move || {
+                view()
+                    .absolute()
+                    .top(px(48.0))
+                    .left_0()
+                    .right_0()
+                    .items_center()
+                    .child(
+                        view()
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(move || theme().popover)
+                            .border_2()
+                            .border_color(move || theme().primary)
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon_view(Icon::Folder, 16.0))
+                            .child(
+                                text("Drop files to open in tabs, or drop a folder to open in the Explorer sidebar")
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().popover_foreground),
+                            ),
+                    )
+            },
+        ))
+        // 7b. Typst Command Autocomplete & Live Documentation Popup (`Ctrl+Space`)
+        .child(when(
+            move || typst_assist.with(|a| a.open),
+            move || {
+                typst_assist_popup(
+                    typst_assist,
+                    move |snippet| {
+                        typst_assist.update(|a| a.open = false);
+                        insert_snippet_at_caret(snippet, "Inserted Typst command");
+                    },
+                    move || typst_assist.update(|a| a.open = false),
+                )
+            },
+        ))
+        // 8. Break Mode Pause Veil (`Ctrl+K Z`)
+        .child(when(
+            move || chord_pending.get(),
+            move || shortcuts::chord_key_bindings_view(chord_pending, active_lang, dispatch),
+        ))
+        .child(when(
+            move || break_mode.get(),
+            move || {
+                view()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .bg(move || theme().background)
+                    .child(icon_view(Icon::Pause, 32.0))
+                    .child(
+                        text("Break Mode — Take a breath")
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(action_button(
+                        "Resume Editing (Ctrl+.)",
+                        ButtonVariant::Primary,
+                        move || break_mode.set(false),
+                    ))
+            },
+        ))
+}
+
+fn rail_button(
+    active: Signal<Option<SidePanel>>,
+    panel: SidePanel,
+    icon: Icon,
+) -> impl IntoElement {
+    rail_icon_button(
+        icon,
+        panel.label(),
+        move || active.get() == Some(panel),
+        move || {
+            active.update(|cur| {
+                if *cur == Some(panel) {
+                    *cur = None;
+                } else {
+                    *cur = Some(panel);
+                }
+            });
+        },
+    )
+}
+
+fn summary_row(label: &'static str, value: impl IntoReactive<SharedString>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .child(
+            text(label)
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(view().flex_1())
+        .child(
+            text(value)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().popover_foreground),
+        )
+}
+
+fn write_file_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("buffer");
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(rename_err) = std::fs::rename(&tmp, path) {
+        let fallback = std::fs::write(path, bytes);
+        let _ = std::fs::remove_file(&tmp);
+        fallback.map_err(|_| rename_err)?;
+    }
+    Ok(())
+}
+
+fn map_lsp_completion_kind(kind: &str) -> EditorCompletionKind {
+    match kind {
+        "function" | "fn" | "math" => EditorCompletionKind::Function,
+        "keyword" | "kw" | "rule" => EditorCompletionKind::Keyword,
+        "snippet" | "snip" => EditorCompletionKind::Snippet,
+        "module" | "pkg" => EditorCompletionKind::Module,
+        "variable" | "var" => EditorCompletionKind::Variable,
+        "constant" | "sym" => EditorCompletionKind::Constant,
+        "property" | "field" => EditorCompletionKind::Property,
+        _ => EditorCompletionKind::Text,
+    }
+}
+
+fn build_typst_editor_completions(
+    query: &str,
+    trigger: Option<&str>,
+    source: &str,
+) -> Vec<EditorCompletionItem> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1. `@` reference completions from document `<label>` definitions
+    if trigger == Some("@") || query.starts_with('@') {
+        let q = query.trim_start_matches('@').to_ascii_lowercase();
+        let labels = extract_typst_labels(source);
+        for def in labels.definitions {
+            if q.is_empty() || def.name.to_ascii_lowercase().contains(&q) {
+                let label = format!("@{}", def.name);
+                if seen.insert(label.clone()) {
+                    let mut item = EditorCompletionItem::new(label);
+                    item.kind = Some(EditorCompletionKind::Reference);
+                    item.detail =
+                        Some(SharedString::from(format!("label (line {})", def.line + 1)));
+                    item.documentation = Some(SharedString::from(format!(
+                        "Cross-reference to `<{}>` defined on line {}.",
+                        def.name,
+                        def.line + 1
+                    )));
+                    item.insert_text = Some(SharedString::from(if trigger == Some("@") {
+                        def.name
+                    } else {
+                        format!("@{}", def.name)
+                    }));
+                    out.push(item);
+                }
+            }
+        }
+    }
+
+    // 2. Built-in 125-command Typst function/rule catalog with full signatures & popup docs
+    let trimmed = query.trim_start_matches('#');
+    for doc in complete_typst_prefix(trimmed, 24) {
+        if seen.insert(doc.name.to_owned()) {
+            let mut item = EditorCompletionItem::new(doc.name);
+            item.kind = Some(map_lsp_completion_kind(doc.kind));
+            item.detail = Some(SharedString::from(doc.signature));
+            item.documentation = Some(SharedString::from(format!(
+                "{}\n\n{}\n\nExample:\n{}",
+                doc.summary, doc.details, doc.example
+            )));
+            let insert = if trigger == Some("#") {
+                doc.insert_text
+                    .strip_prefix('#')
+                    .unwrap_or(doc.insert_text)
+                    .to_owned()
+            } else {
+                doc.insert_text.to_owned()
+            };
+            item.insert_text = Some(SharedString::from(insert));
+            item.filter_text = Some(SharedString::from(doc.name.trim_start_matches('#')));
+            out.push(item);
+        }
+    }
+
+    // 3. Math & Typst symbol catalog (340 symbols) when typing math identifiers or after `.`
+    if !trimmed.is_empty() || trigger == Some(".") {
+        for sym in search_symbols(trimmed, 16) {
+            if seen.insert(sym.typst_name.to_owned()) {
+                let mut item = EditorCompletionItem::new(sym.typst_name);
+                item.kind = Some(EditorCompletionKind::Constant);
+                item.detail = Some(SharedString::from(format!(
+                    "{}  ({})",
+                    sym.unicode,
+                    sym.category.ui_category()
+                )));
+                item.documentation = Some(SharedString::from(format!(
+                    "Symbol {} — {}\nCategory: {}\nTypst identifier: `{}`",
+                    sym.unicode,
+                    sym.description,
+                    sym.category.ui_category(),
+                    sym.typst_name
+                )));
+                out.push(item);
+            }
+        }
+    }
+
+    out
+}
+
+fn build_typst_editor_diagnostics(
+    live: &TypstLiveState,
+    active_lang: &str,
+) -> Vec<EditorDiagnostic> {
+    if active_lang != "typst" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line_str in &live.diagnostic_lines {
+        let severity = if line_str.starts_with("[Warning]") {
+            EditorDiagnosticSeverity::Warning
+        } else if line_str.starts_with("[Hint]") {
+            EditorDiagnosticSeverity::Hint
+        } else {
+            EditorDiagnosticSeverity::Error
+        };
+        let (line_idx, col_idx) = parse_diag_line_col(line_str).unwrap_or((0, 0));
+        let mut diag = EditorDiagnostic::default();
+        diag.range = EditorRange::new(
+            EditorPosition::new(line_idx, col_idx),
+            EditorPosition::new(line_idx, col_idx.saturating_add(1)),
+        );
+        diag.severity = severity;
+        diag.message = SharedString::from(line_str.clone());
+        diag.source = Some(SharedString::from("tinymist"));
+        out.push(diag);
+    }
+    out
+}
+
+fn parse_diag_line_col(line_str: &str) -> Option<(u32, u32)> {
+    let idx = line_str.find("] L")?;
+    let rest = &line_str[idx + 3..];
+    let token = rest.split_whitespace().next()?;
+    let (l, c) = token.split_once(':')?;
+    let line = l.parse::<u32>().ok()?.saturating_sub(1);
+    let col = c.parse::<u32>().ok()?.saturating_sub(1);
+    Some((line, col))
+}

@@ -1,0 +1,793 @@
+//! Unified Quick Commands registry, fuzzy scorer, inline math calculator, Emmet expander,
+//! and Typst symbol quick-lookup (`F2` / `Ctrl+Shift+P`).
+
+/// Command identifiers executable from Quick Commands, buttons, shortcuts, and Command Chains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommandId {
+    /// Open or close Quick Commands (`F2` / `Ctrl+Shift+P`).
+    ToggleQuickCommands,
+    /// Open or close the active Side Panel drawer (`F4`).
+    ToggleSidePanel,
+    /// Toggle Docked vs Floating auto-close side panel behavior.
+    TogglePanelFloating,
+    /// Toggle Light / Dark appearance.
+    ToggleAppearance,
+    /// Cycle through the 5 starter OKLCH theme families.
+    CycleThemeFamily,
+    /// Toggle the detailed Document Word Count & Readability Summary popover.
+    ToggleWordCountSummary,
+    /// Toggle Vivaldi Break Mode (instant calm pause veil, `Ctrl+.`).
+    ToggleBreakMode,
+    /// Toggle Air-Gapped Offline Mode (`NetGate`).
+    ToggleOfflineMode,
+    /// Toggle Unified Start Page / Dashboard.
+    ToggleStartPage,
+    /// Toggle Integrated Terminal bottom drawer (`Ctrl+\``).
+    ToggleTerminalDrawer,
+    /// Cycle 3-tier Input Mode (`VS Code` -> `Vim / LazyVim` -> `Hybrid`).
+    CycleInputProfile,
+    /// Cycle Tab Tiling (`Single` -> `Vertical` -> `Horizontal` -> `Grid`).
+    CycleTileLayout,
+    /// Untile immediately back to `Single` view.
+    Untile,
+    /// Save the active disk-backed file atomically (`Ctrl+S`).
+    SaveActiveFile,
+    /// Open a file from disk via the native OS file picker (`Ctrl+O`).
+    OpenFileFromDisk,
+    /// Open a folder in the Explorer sidebar via the native OS folder picker (`Ctrl+K O`).
+    OpenFolderFromDisk,
+    /// Switch to the next tab in the active Workspace (`Ctrl+PageDown`).
+    NextTab,
+    /// Switch to the previous tab in the active Workspace (`Ctrl+PageUp` / `Ctrl+Shift+Tab`).
+    PreviousTab,
+    /// Cycle Colored Tab Stack display mode (`Two-Level` -> `Accordion` -> `Compact`).
+    CycleStackDisplayMode,
+    /// Toggle Vivaldi vs Chrome tab bar visual style.
+    ToggleTabVisualStyle,
+    /// Create a new persistent Notepad++-style Buffer Note (never lost across restarts).
+    NewBufferNote,
+    /// Create a new named Workspace.
+    NewWorkspace,
+    /// Hibernate all background Workspaces to reclaim RAM.
+    HibernateWorkspaces,
+    /// Auto-stack unstacked tabs in the active Workspace by language.
+    AutoStackByLanguage,
+    /// Restore the most recently closed tab or stack from Trash.
+    RestoreLastClosed,
+    /// Close the active tab (if not pinned).
+    CloseActiveTab,
+    /// Pin or unpin the active tab.
+    TogglePinActiveTab,
+    /// Clone the active tab.
+    CloneActiveTab,
+    /// Cycle to the most recently used tab (MRU).
+    CycleMruTab,
+    /// Save a named snapshot of the current Session.
+    SaveSessionSnapshot,
+    /// Open Rust sample buffer.
+    OpenRustSample,
+    /// Open Typst sample buffer and auto-tile live preview.
+    OpenTypstSample,
+    /// Open Markdown sample guide with native NSH `TextView` live preview.
+    OpenMarkdownSample,
+    /// Cycle Markdown display mode (`Split` -> `Preview Only` -> `Source Only`).
+    CycleMarkdownViewMode,
+    /// Open Settings modal for `typst` and `tinymist` binary paths.
+    ToggleSettingsModal,
+    /// Recompile active Typst document using the system/configured `typst` binary.
+    CompileTypstNow,
+    /// Toggle Dark Mode / Light Mode for the Typst preview output document.
+    ToggleTypstPreviewDarkMode,
+    /// Open or close the Typst Autocomplete & Command Documentation popup (`Ctrl+Space`).
+    ToggleTypstAssist,
+    /// Format the active Typst document via Tinymist LSP (`typstyle`).
+    FormatTypstDocument,
+    /// Pin or unpin the active Typst document as Tinymist's main entry file (`tinymist.pinMain`).
+    ToggleTypstPinMain,
+    /// Export the active Typst document to PDF (`tinymist.exportPdf`).
+    ExportTypstPdf,
+    /// Export the active Typst document to SVG (`tinymist.exportSvg`).
+    ExportTypstSvg,
+    /// Export the active Typst document to PNG (`tinymist.exportPng`).
+    ExportTypstPng,
+    /// Export the active Typst document to HTML (`tinymist.exportHtml`).
+    ExportTypstHtml,
+    /// Clear Tinymist compiler caches (`tinymist.clearCache`).
+    ClearTypstCache,
+    /// Increase the size of Typst math symbol & toolbar icons.
+    IncreaseTypstIconSize,
+    /// Decrease the size of Typst math symbol & toolbar icons.
+    DecreaseTypstIconSize,
+    /// Reset Typst math symbol & toolbar icons to default size (18px).
+    ResetTypstIconSize,
+    /// Zoom in the Typst output preview (`Ctrl+=`).
+    TypstPreviewZoomIn,
+    /// Zoom out the Typst output preview (`Ctrl+-`).
+    TypstPreviewZoomOut,
+    /// Reset Typst output preview zoom to 100% (`Ctrl+0`).
+    TypstPreviewZoomReset,
+    /// Open Python sample buffer.
+    OpenPythonSample,
+    /// Toggle `oil.nvim` editable directory buffer.
+    OpenOilDirectory,
+    /// Sort lines ascending in the active buffer (Notepad++ Line Ops).
+    SortLinesAscending,
+    /// Remove duplicate lines in the active buffer (Notepad++ Line Ops).
+    DeduplicateLines,
+    /// Trim trailing whitespace across the active buffer.
+    TrimTrailingWhitespace,
+    /// Format active buffer as pretty JSON (zero-dep Notepad++ tool).
+    FormatJsonBuffer,
+    /// Inspect active buffer in Hex Inspector view.
+    ToggleHexView,
+    /// Focus Explorer panel (`Ctrl+Shift+E`).
+    FocusExplorer,
+    /// Focus Search & Notepad++ Tools panel (`Ctrl+Shift+F`).
+    FocusSearch,
+    /// Focus Outline & Prose panel (`Ctrl+Shift+O`).
+    FocusOutline,
+    /// Focus LSP, Mason & Debugger panel (`Ctrl+Shift+X`).
+    FocusDiagnostics,
+    /// Focus Typst Studio panel (`Ctrl+Shift+Y`).
+    FocusTypstStudio,
+    /// Focus Buffer Notes panel (`Ctrl+Shift+N`).
+    FocusBufferNotes,
+    /// Focus Source Control & Multi-Forge panel (`Ctrl+Shift+G`).
+    FocusSourceControl,
+    /// Run built-in Command Chain: Typst Studio Focus.
+    RunChainTypstFocus,
+    /// Run built-in Command Chain: Air-Gapped Deep Work.
+    RunChainAirGapped,
+}
+
+/// Static descriptor for a Quick Command entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// Identifier dispatched when selected.
+    pub id: CommandId,
+    /// User-facing command title.
+    pub title: &'static str,
+    /// Category badge shown in Quick Commands.
+    pub category: &'static str,
+    /// Human-readable default shortcut (VS Code mode).
+    pub shortcut: &'static str,
+}
+
+/// Complete built-in command catalog exposed through Quick Commands (`F2`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: CommandId::NewBufferNote,
+        title: "New Persistent Buffer Note",
+        category: "Notes",
+        shortcut: "Ctrl+N",
+    },
+    CommandSpec {
+        id: CommandId::ToggleStartPage,
+        title: "Toggle Start Page / Dashboard",
+        category: "Workbench",
+        shortcut: "Ctrl+Shift+H",
+    },
+    CommandSpec {
+        id: CommandId::NewWorkspace,
+        title: "Create New Workspace",
+        category: "Workspaces",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::HibernateWorkspaces,
+        title: "Hibernate Background Workspaces",
+        category: "Workspaces",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::AutoStackByLanguage,
+        title: "Auto-Stack Tabs by Language",
+        category: "Tabs",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::CycleStackDisplayMode,
+        title: "Cycle Tab Stack Mode (Two-Level / Accordion / Compact)",
+        category: "Tabs",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleTabVisualStyle,
+        title: "Toggle Tab Style (Pill / Attached)",
+        category: "Tabs",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::CycleTileLayout,
+        title: "Cycle Tab Tiling (Single / Vertical / Horizontal / Grid)",
+        category: "Tiling",
+        shortcut: "Ctrl+\\",
+    },
+    CommandSpec {
+        id: CommandId::Untile,
+        title: "Untile Active Workspace (Single Pane)",
+        category: "Tiling",
+        shortcut: "Ctrl+K U",
+    },
+    CommandSpec {
+        id: CommandId::SaveActiveFile,
+        title: "Save Active File to Disk",
+        category: "File",
+        shortcut: "Ctrl+S",
+    },
+    CommandSpec {
+        id: CommandId::OpenFileFromDisk,
+        title: "Open File from Disk...",
+        category: "File",
+        shortcut: "Ctrl+O",
+    },
+    CommandSpec {
+        id: CommandId::OpenFolderFromDisk,
+        title: "Open Folder in Sidebar...",
+        category: "File",
+        shortcut: "Ctrl+K O",
+    },
+    CommandSpec {
+        id: CommandId::NextTab,
+        title: "Switch to Next Tab",
+        category: "Tabs",
+        shortcut: "Ctrl+PageDown",
+    },
+    CommandSpec {
+        id: CommandId::PreviousTab,
+        title: "Switch to Previous Tab",
+        category: "Tabs",
+        shortcut: "Ctrl+PageUp",
+    },
+    CommandSpec {
+        id: CommandId::TogglePinActiveTab,
+        title: "Pin / Unpin Active Tab",
+        category: "Tabs",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::CloneActiveTab,
+        title: "Clone Active Tab",
+        category: "Tabs",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::CloseActiveTab,
+        title: "Close Active Tab",
+        category: "Tabs",
+        shortcut: "Ctrl+W",
+    },
+    CommandSpec {
+        id: CommandId::RestoreLastClosed,
+        title: "Restore Last Closed Tab or Stack",
+        category: "Trash",
+        shortcut: "Ctrl+Shift+T",
+    },
+    CommandSpec {
+        id: CommandId::CycleMruTab,
+        title: "Switch to Most Recently Used Tab",
+        category: "Tabs",
+        shortcut: "Ctrl+Tab",
+    },
+    CommandSpec {
+        id: CommandId::CycleInputProfile,
+        title: "Switch Input Mode (VS Code / Vim-LazyVim / Hybrid)",
+        category: "Modal",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleTerminalDrawer,
+        title: "Toggle Integrated Terminal Drawer",
+        category: "Terminal",
+        shortcut: "Ctrl+`",
+    },
+    CommandSpec {
+        id: CommandId::ToggleSidePanel,
+        title: "Toggle Primary Side Bar",
+        category: "View",
+        shortcut: "Ctrl+B",
+    },
+    CommandSpec {
+        id: CommandId::TogglePanelFloating,
+        title: "Toggle Floating / Docked Side Panel",
+        category: "View",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleWordCountSummary,
+        title: "Document Word Count & Readability Summary",
+        category: "Document",
+        shortcut: "Ctrl+Shift+C",
+    },
+    CommandSpec {
+        id: CommandId::ToggleBreakMode,
+        title: "Break / Zen Mode (Pause Everything)",
+        category: "Focus",
+        shortcut: "Ctrl+K Z",
+    },
+    CommandSpec {
+        id: CommandId::ToggleOfflineMode,
+        title: "Toggle Air-Gapped Offline Mode",
+        category: "Privacy",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleAppearance,
+        title: "Toggle Light / Dark Appearance",
+        category: "Theme",
+        shortcut: "Ctrl+Alt+D",
+    },
+    CommandSpec {
+        id: CommandId::CycleThemeFamily,
+        title: "Cycle OKLCH Theme Family",
+        category: "Theme",
+        shortcut: "Ctrl+K Ctrl+T",
+    },
+    CommandSpec {
+        id: CommandId::SaveSessionSnapshot,
+        title: "Save Current Session Snapshot",
+        category: "Sessions",
+        shortcut: "Ctrl+K S",
+    },
+    CommandSpec {
+        id: CommandId::OpenTypstSample,
+        title: "Open Typst Paper & Live Preview (paper.typ)",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::CompileTypstNow,
+        title: "Typst: Open / Recompile Live Preview to Side",
+        category: "Typst",
+        shortcut: "Ctrl+K V",
+    },
+    CommandSpec {
+        id: CommandId::ToggleTypstPreviewDarkMode,
+        title: "Typst: Toggle Preview Dark Mode",
+        category: "Typst",
+        shortcut: "Ctrl+K D",
+    },
+    CommandSpec {
+        id: CommandId::ToggleTypstAssist,
+        title: "Typst: Autocomplete & Command Documentation",
+        category: "Typst",
+        shortcut: "Ctrl+Space",
+    },
+    CommandSpec {
+        id: CommandId::FormatTypstDocument,
+        title: "Typst: Format Document (Tinymist / typstyle)",
+        category: "Typst",
+        shortcut: "Alt+Shift+F",
+    },
+    CommandSpec {
+        id: CommandId::ToggleTypstPinMain,
+        title: "Typst: Pin / Unpin Main File (tinymist.pinMain)",
+        category: "Typst",
+        shortcut: "Ctrl+K P",
+    },
+    CommandSpec {
+        id: CommandId::ExportTypstPdf,
+        title: "Typst: Export PDF (tinymist.exportPdf)",
+        category: "Typst",
+        shortcut: "Ctrl+K E",
+    },
+    CommandSpec {
+        id: CommandId::ExportTypstSvg,
+        title: "Typst: Export SVG (tinymist.exportSvg)",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ExportTypstPng,
+        title: "Typst: Export PNG (tinymist.exportPng)",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ExportTypstHtml,
+        title: "Typst: Export HTML (tinymist.exportHtml)",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ClearTypstCache,
+        title: "Typst: Clear Compiler Cache (tinymist.clearCache)",
+        category: "Typst",
+        shortcut: "Ctrl+K C",
+    },
+    CommandSpec {
+        id: CommandId::IncreaseTypstIconSize,
+        title: "Typst: Increase Icon & Math Symbol Size",
+        category: "Typst",
+        shortcut: "Ctrl+Alt+]",
+    },
+    CommandSpec {
+        id: CommandId::DecreaseTypstIconSize,
+        title: "Typst: Decrease Icon & Math Symbol Size",
+        category: "Typst",
+        shortcut: "Ctrl+Alt+[",
+    },
+    CommandSpec {
+        id: CommandId::ResetTypstIconSize,
+        title: "Typst: Reset Icon & Math Symbol Size (18px)",
+        category: "Typst",
+        shortcut: "Ctrl+Alt+0",
+    },
+    CommandSpec {
+        id: CommandId::TypstPreviewZoomIn,
+        title: "Typst: Zoom In Preview",
+        category: "Typst",
+        shortcut: "Ctrl+=",
+    },
+    CommandSpec {
+        id: CommandId::TypstPreviewZoomOut,
+        title: "Typst: Zoom Out Preview",
+        category: "Typst",
+        shortcut: "Ctrl+-",
+    },
+    CommandSpec {
+        id: CommandId::TypstPreviewZoomReset,
+        title: "Typst: Reset Preview Zoom (100%)",
+        category: "Typst",
+        shortcut: "Ctrl+0",
+    },
+    CommandSpec {
+        id: CommandId::OpenMarkdownSample,
+        title: "Open Markdown Guide & NSH Live Preview (guide.md)",
+        category: "Markdown",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::CycleMarkdownViewMode,
+        title: "Cycle Markdown View (Split / Preview Only / Source)",
+        category: "Markdown",
+        shortcut: "Ctrl+Shift+M",
+    },
+    CommandSpec {
+        id: CommandId::ToggleSettingsModal,
+        title: "Open Settings (Typst & Tinymist Binary Paths)",
+        category: "Settings",
+        shortcut: "Ctrl+,",
+    },
+    CommandSpec {
+        id: CommandId::FocusExplorer,
+        title: "Focus Explorer Panel",
+        category: "Panels",
+        shortcut: "Ctrl+Shift+E",
+    },
+    CommandSpec {
+        id: CommandId::FocusSearch,
+        title: "Focus Search & Tools Panel",
+        category: "Panels",
+        shortcut: "Ctrl+Shift+F",
+    },
+    CommandSpec {
+        id: CommandId::FocusOutline,
+        title: "Focus Outline & Prose Panel",
+        category: "Panels",
+        shortcut: "Ctrl+Shift+O",
+    },
+    CommandSpec {
+        id: CommandId::FocusDiagnostics,
+        title: "Focus Run, LSP & Debugger Panel",
+        category: "Panels",
+        shortcut: "Ctrl+Shift+D",
+    },
+    CommandSpec {
+        id: CommandId::FocusTypstStudio,
+        title: "Focus Typst Studio (Tinymist)",
+        category: "Typst",
+        shortcut: "Ctrl+Shift+X",
+    },
+    CommandSpec {
+        id: CommandId::FocusBufferNotes,
+        title: "Focus Buffer Notes Panel",
+        category: "Notes",
+        shortcut: "Ctrl+Shift+N",
+    },
+    CommandSpec {
+        id: CommandId::FocusSourceControl,
+        title: "Focus Source Control & Forges",
+        category: "Git",
+        shortcut: "Ctrl+Shift+G",
+    },
+    CommandSpec {
+        id: CommandId::OpenRustSample,
+        title: "Open Sample: Rust (main.rs)",
+        category: "Sample",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::OpenPythonSample,
+        title: "Open Sample: Python (script.py)",
+        category: "Sample",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::OpenOilDirectory,
+        title: "Edit Workspace Directory as Buffer (oil.nvim)",
+        category: "Explorer",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::SortLinesAscending,
+        title: "Sort Lines Ascending (Notepad++)",
+        category: "Line Ops",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::DeduplicateLines,
+        title: "Remove Duplicate Lines (Notepad++)",
+        category: "Line Ops",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TrimTrailingWhitespace,
+        title: "Trim Trailing Whitespace",
+        category: "Line Ops",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::FormatJsonBuffer,
+        title: "Format Buffer as Pretty JSON",
+        category: "Transform",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleHexView,
+        title: "Toggle Hex Inspector View",
+        category: "Inspector",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::RunChainTypstFocus,
+        title: "Command Chain: Typst Studio Focus",
+        category: "Chain",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::RunChainAirGapped,
+        title: "Command Chain: Air-Gapped Deep Work",
+        category: "Chain",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleQuickCommands,
+        title: "Quick Commands",
+        category: "Workbench",
+        shortcut: "F2",
+    },
+];
+
+/// Inline evaluation result for Quick Commands (`=` math, `emmet:` expansion, `sym:` Typst symbol).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickEval {
+    /// Short badge label (`Math`, `Emmet`, `Typst Symbol`).
+    pub badge: &'static str,
+    /// Computed result string.
+    pub output: String,
+}
+
+/// Evaluates Quick Commands special prefixes:
+/// - `= <expr>` -> inline arithmetic calculator
+/// - `emmet: <abbr>` -> native pure-Rust Emmet HTML expander
+/// - `sym: <query>` -> Typst 103-symbol catalog search
+#[must_use]
+pub fn eval_quick_input(input: &str) -> Option<QuickEval> {
+    let trimmed = input.trim();
+    if let Some(res) = eval_inline_calc(trimmed) {
+        return Some(QuickEval {
+            badge: "Math",
+            output: res,
+        });
+    }
+    if let Some(abbr) = trimmed.strip_prefix("emmet:").map(str::trim)
+        && !abbr.is_empty()
+        && let Some(html) = ecclesia_ext::expand_emmet(abbr)
+    {
+        return Some(QuickEval {
+            badge: "Emmet",
+            output: html,
+        });
+    }
+    if let Some(sym_q) = trimmed.strip_prefix("sym:").map(str::trim)
+        && !sym_q.is_empty()
+    {
+        let hits = ecclesia_typst::search_symbols(sym_q, 1);
+        if let Some(first) = hits.first() {
+            return Some(QuickEval {
+                badge: "Typst Symbol",
+                output: format!(
+                    "{}  →  {}  ({})",
+                    first.unicode, first.typst_name, first.description
+                ),
+            });
+        }
+    }
+    None
+}
+
+const MAX_CALC_DEPTH: usize = 64;
+
+/// Evaluates an inline calculator expression prefixed with `=` (e.g., `= 1920 * 9 / 16`).
+#[must_use]
+pub fn eval_inline_calc(input: &str) -> Option<String> {
+    let expr = input.trim().strip_prefix('=')?.trim();
+    if expr.is_empty() {
+        return None;
+    }
+    let mut rest = expr.as_bytes();
+    let val = parse_add_sub(&mut rest, 0)?;
+    skip_ws(&mut rest);
+    if !rest.is_empty() || !val.is_finite() {
+        return None;
+    }
+    const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
+    if (val - val.round()).abs() < 1e-9 && val.abs() <= MAX_SAFE_INT {
+        Some(format!("{}", val.round() as i64))
+    } else if val.abs() >= 1e15 {
+        Some(format!("{val:.4e}"))
+    } else {
+        Some(
+            format!("{val:.4}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned(),
+        )
+    }
+}
+
+fn skip_ws(s: &mut &[u8]) {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            *s = &s[1..];
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_add_sub(s: &mut &[u8], depth: usize) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH {
+        return None;
+    }
+    let mut lhs = parse_mul_div(s, depth + 1)?;
+    loop {
+        skip_ws(s);
+        match s.first().copied() {
+            Some(b'+') => {
+                *s = &s[1..];
+                lhs += parse_mul_div(s, depth + 1)?;
+            }
+            Some(b'-') => {
+                *s = &s[1..];
+                lhs -= parse_mul_div(s, depth + 1)?;
+            }
+            _ => break,
+        }
+    }
+    Some(lhs)
+}
+
+fn parse_mul_div(s: &mut &[u8], depth: usize) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH {
+        return None;
+    }
+    let mut lhs = parse_atom(s, depth + 1)?;
+    loop {
+        skip_ws(s);
+        match s.first().copied() {
+            Some(b'*') => {
+                *s = &s[1..];
+                lhs *= parse_atom(s, depth + 1)?;
+            }
+            Some(b'/') => {
+                *s = &s[1..];
+                let rhs = parse_atom(s, depth + 1)?;
+                if rhs == 0.0 {
+                    return None;
+                }
+                lhs /= rhs;
+            }
+            _ => break,
+        }
+    }
+    Some(lhs)
+}
+
+fn parse_atom(s: &mut &[u8], depth: usize) -> Option<f64> {
+    if depth > MAX_CALC_DEPTH {
+        return None;
+    }
+    skip_ws(s);
+    if s.first() == Some(&b'(') {
+        *s = &s[1..];
+        let val = parse_add_sub(s, depth + 1)?;
+        skip_ws(s);
+        if s.first() == Some(&b')') {
+            *s = &s[1..];
+            return Some(val);
+        }
+        return None;
+    }
+    if s.first() == Some(&b'-') {
+        *s = &s[1..];
+        return Some(-parse_atom(s, depth + 1)?);
+    }
+    let start = *s;
+    let mut len = 0;
+    while len < start.len() && (start[len].is_ascii_digit() || start[len] == b'.') {
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let num_str = std::str::from_utf8(&start[..len]).ok()?;
+    *s = &start[len..];
+    num_str.parse::<f64>().ok()
+}
+
+/// Subsequence fuzzy filter for Quick Commands, returning matches sorted by relevance.
+#[must_use]
+pub fn filter_commands(query: &str) -> Vec<CommandSpec> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return COMMANDS.to_vec();
+    }
+    let mut scored: Vec<(i32, CommandSpec)> = COMMANDS
+        .iter()
+        .copied()
+        .filter_map(|cmd| {
+            let hay = format!("{} {}", cmd.category, cmd.title).to_ascii_lowercase();
+            fuzzy_score(&hay, &q).map(|score| (score, cmd))
+        })
+        .collect();
+    scored.sort_by_key(|b| std::cmp::Reverse(b.0));
+    scored.into_iter().map(|(_, c)| c).collect()
+}
+
+fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+    let mut score = 0_i32;
+    let mut hay_iter = haystack.chars().enumerate();
+    let mut last_idx: Option<usize> = None;
+    for nc in needle.chars() {
+        let (idx, _) = hay_iter.find(|&(_, hc)| hc == nc)?;
+        score += 10;
+        if let Some(prev) = last_idx
+            && idx == prev + 1
+        {
+            score += 15;
+        }
+        last_idx = Some(idx);
+    }
+    Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_calculator_evaluates_expressions() {
+        assert_eq!(eval_inline_calc("= 1920 * 9 / 16").as_deref(), Some("1080"));
+        assert_eq!(eval_inline_calc("= (2 + 3) * 4").as_deref(), Some("20"));
+        assert_eq!(eval_inline_calc("= 1 / 0"), None);
+    }
+
+    #[test]
+    fn quick_eval_handles_emmet_and_typst_symbols() {
+        let emmet = eval_quick_input("emmet: ul>li*2").expect("emmet");
+        assert_eq!(emmet.badge, "Emmet");
+        assert!(emmet.output.contains("<li></li>"));
+
+        let sym = eval_quick_input("sym: alpha").expect("typst sym");
+        assert_eq!(sym.badge, "Typst Symbol");
+        assert!(sym.output.contains("alpha"));
+    }
+
+    #[test]
+    fn fuzzy_filter_ranks_matching_commands() {
+        let matches = filter_commands("break");
+        assert_eq!(matches[0].id, CommandId::ToggleBreakMode);
+    }
+}

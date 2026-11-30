@@ -1,0 +1,16 @@
+[package]
+name = "ecclesia-git"
+description = "Local Git diffing, granular staging patches, 3-way merge resolution, commit graph layout, interactive rebase, and hardened Git CLI runner for Ecclesia Editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+imara-diff = "0.2"
+serde.workspace = true
+thiserror.workspace = true
+log.workspace = true

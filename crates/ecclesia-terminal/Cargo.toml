@@ -1,0 +1,16 @@
+[package]
+name = "ecclesia-terminal"
+description = "Integrated GPU terminal engine for Ecclesia Editor: VT100/xterm screen grid on vte, searchable ring-buffer scrollback, OSC 133/633 shell integration, OSC 8 and file-path link detection, Kitty Graphics APC parsing, and cross-platform shell profile auto-detection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vte = { version = "0.15", default-features = false }
+serde.workspace = true
+regex = "1"
+thiserror.workspace = true

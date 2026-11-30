@@ -1,0 +1,15 @@
+[package]
+name = "ecclesia-syntax"
+description = "Unified syntax compositor, rainbow brackets, code folding, outline/sticky-scroll structure, and syntax-aware prose word count for Ecclesia Editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ecclesia-text.workspace = true
+serde.workspace = true
+unicode-segmentation.workspace = true

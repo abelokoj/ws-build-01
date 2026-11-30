@@ -1,0 +1,17 @@
+[package]
+name = "ecclesia-lsp"
+description = "LSP 3.17/3.18 client protocol, multi-server multiplexer, :Mason toolchain registry, and formatter pipeline for Ecclesia Editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ecclesia-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true

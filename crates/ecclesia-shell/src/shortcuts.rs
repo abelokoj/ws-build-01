@@ -1,0 +1,414 @@
+//! Native NSH keyboard shortcut engine aligned 1:1 to standard **VS Code** & **VS Code Tinymist**
+//! default keybindings, including two-key chords (`Ctrl+K V`, `Ctrl+K Ctrl+T`, `Ctrl+K Z`,
+//! `Ctrl+K P`, `Ctrl+K D`, `Ctrl+K E`, `Ctrl+K C`, `Ctrl+K U`, `Ctrl+K S`), plus Typst
+//! `EditorLanguage` registration (`//` line comments, `/* */` block comments, `$ $` auto-close).
+//!
+//! All bindings use NSH's native [`on_key_with`] keymap with [`KeyScope::App`], [`When::Always`],
+//! and [`OverFocused::Always`] so shortcuts work reliably whether focus is inside `editor()`,
+//! a sidebar filter input, or the workbench chrome — while preserving every built-in VS Code
+//! editing shortcut of `nsh_base::editor` (`Ctrl+C/X/V/A/Z/Y/D/L`, `Ctrl+/`, `Shift+Alt+A`,
+//! `Alt+Up/Down`, `Shift+Alt+Up/Down`, `Ctrl+Shift+K/L`, `Ctrl+.` Quick Fix, `F3`, `F12`, etc.).
+
+use nsh_base::editor::{EditorLanguage, register_language};
+use nsh_base::{Editor, EditorApi};
+use nsh_core::keymap::{OverFocused, When};
+use nsh_core::prelude::*;
+
+use crate::commands::CommandId;
+use crate::markdown::is_markdown_language;
+use crate::typst_assist::TypstAssistState;
+
+/// First-class Typst language configuration registered with `nsh_base::editor` so `Ctrl+/`
+/// toggles `//` line comments, `Alt+Shift+A` toggles `/* */` block comments, `$` / `[` / `{` / `(`
+/// auto-close cleanly, and hyphenated identifiers (`line-height`) select as whole words.
+static TYPST_EDITOR_LANGUAGE: EditorLanguage = EditorLanguage::new("Typst")
+    .aliases(&["typst", "typ"])
+    .extensions(&["typ"])
+    .line_comment("//")
+    .block_comment("/*", "*/")
+    .brackets(&[('(', ')'), ('[', ']'), ('{', '}'), ('$', '$')])
+    .auto_close(&[
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('"', '"'),
+        ('$', '$'),
+        ('`', '`'),
+    ])
+    .word_chars("-")
+    .tab_size(2);
+
+/// Registers Ecclesia's native Typst language rules (`//`, `/* */`, `$ $`, 2-space indent) with
+/// the current NSH editor engine. Safe to call on every shell mount.
+pub(crate) fn register_typst_editor_language() {
+    register_language(&TYPST_EDITOR_LANGUAGE);
+}
+
+/// Shared reactive handles used by global VS Code keyboard shortcuts and overlays.
+#[derive(Clone, Copy)]
+pub(crate) struct ShortcutHandles {
+    pub active_lang: Signal<SharedString>,
+    pub editor_ref: ComponentRef<Editor>,
+    pub quick_open: Signal<bool>,
+    pub settings_open: Signal<bool>,
+    pub summary_open: Signal<bool>,
+    pub ws_popover_open: Signal<bool>,
+    pub break_mode: Signal<bool>,
+    pub typst_assist: Signal<TypstAssistState>,
+    pub chord_pending: Signal<bool>,
+    pub toast_status: Signal<SharedString>,
+}
+
+const ALWAYS_OVERRIDE: KeyOptions = KeyOptions {
+    scope: KeyScope::App,
+    when: When::Always,
+    repeat: false,
+    pass_through: false,
+    for_focus: false,
+    over_focused: OverFocused::Always,
+};
+
+const ESCAPE_PASS_THROUGH: KeyOptions = KeyOptions {
+    scope: KeyScope::App,
+    when: When::Always,
+    repeat: false,
+    pass_through: true,
+    for_focus: false,
+    over_focused: OverFocused::Always,
+};
+
+/// Canonical list of all single-stroke VS Code / Tinymist global shortcuts validated by unit
+/// tests for Windows, macOS, and Linux compatibility (none may ever be platform-reserved).
+#[cfg(test)]
+const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
+    "f1",
+    "f2",
+    "mod+shift+p",
+    "mod+p",
+    "mod+b",
+    "f4",
+    "mod+,",
+    "mod+`",
+    "mod+s",
+    "mod+o",
+    "mod+n",
+    "mod+alt+n",
+    "mod+w",
+    "mod+shift+t",
+    "ctrl+tab",
+    "ctrl+shift+tab",
+    "ctrl+pagedown",
+    "ctrl+pageup",
+    "mod+\\",
+    "mod+f9",
+    "mod+f",
+    "alt+mod+f",
+    "mod+1",
+    "mod+2",
+    "mod+3",
+    "mod+4",
+    "mod+5",
+    "mod+6",
+    "mod+7",
+    "mod+8",
+    "mod+9",
+    "mod+shift+e",
+    "mod+shift+f",
+    "mod+shift+g",
+    "mod+shift+d",
+    "mod+shift+x",
+    "mod+shift+o",
+    "mod+shift+y",
+    "mod+shift+n",
+    "mod+shift+h",
+    "mod+shift+c",
+    "mod+shift+v",
+    "mod+shift+m",
+    "ctrl+space",
+    "alt+shift+f",
+    "mod+alt+d",
+    "mod+alt+p",
+    "mod+alt+e",
+    "mod+shift+b",
+    "f5",
+    "mod+=",
+    "mod+shift+=",
+    "mod+-",
+    "mod+shift+-",
+    "mod+0",
+    "mod+alt+]",
+    "mod+alt+[",
+    "mod+alt+0",
+    "mod+k",
+    "escape",
+];
+
+/// Canonical list of second-stroke keys mounted transiently while a `Ctrl+K` chord is pending.
+#[cfg(test)]
+const CHORD_SECOND_KEYS: &[&str] = &[
+    "v", "mod+v", "d", "mod+d", "p", "mod+p", "e", "mod+e", "c", "mod+c", "t", "mod+t", "u",
+    "mod+u", "z", "mod+z", "s", "mod+s", "w", "mod+w", "b", "mod+b", "o", "mod+o",
+];
+
+/// Registers standard VS Code + Tinymist default shortcuts on the active NSH app via
+/// [`on_key_with`].
+pub(crate) fn register_shell_shortcuts(
+    handles: ShortcutHandles,
+    dispatch: impl Fn(CommandId) + Copy + 'static,
+    on_select_tab_index: impl Fn(usize) + Copy + 'static,
+) {
+    let bind = move |key: &'static str, cmd: CommandId| {
+        on_key_with(key, ALWAYS_OVERRIDE, move |_| {
+            handles.chord_pending.set(false);
+            dispatch(cmd);
+        });
+    };
+
+    // --- 1. Standard VS Code Command Palette, Quick Open, Sidebar, Settings & Terminal ---
+    bind("f1", CommandId::ToggleQuickCommands);
+    bind("f2", CommandId::ToggleQuickCommands);
+    bind("mod+shift+p", CommandId::ToggleQuickCommands);
+    bind("mod+p", CommandId::ToggleQuickCommands);
+    bind("mod+b", CommandId::ToggleSidePanel);
+    bind("f4", CommandId::ToggleSidePanel);
+    bind("mod+,", CommandId::ToggleSettingsModal);
+    bind("mod+`", CommandId::ToggleTerminalDrawer);
+    bind("mod+shift+h", CommandId::ToggleStartPage);
+    bind("mod+shift+c", CommandId::ToggleWordCountSummary);
+
+    // --- 2. Standard VS Code File, Tab & Editor Split Management ---
+    bind("mod+s", CommandId::SaveActiveFile);
+    bind("mod+o", CommandId::OpenFileFromDisk);
+    bind("mod+n", CommandId::NewBufferNote);
+    bind("mod+alt+n", CommandId::NewBufferNote);
+    bind("mod+w", CommandId::CloseActiveTab);
+    bind("mod+shift+t", CommandId::RestoreLastClosed);
+    bind("ctrl+tab", CommandId::CycleMruTab);
+    bind("ctrl+shift+tab", CommandId::PreviousTab);
+    bind("ctrl+pagedown", CommandId::NextTab);
+    bind("ctrl+pageup", CommandId::PreviousTab);
+    bind("mod+\\", CommandId::CycleTileLayout);
+    bind("mod+f9", CommandId::CycleTileLayout);
+
+    // Standard VS Code Find (`Ctrl+F`) & Find/Replace (`Ctrl+H` on Windows/Linux, `Alt+Cmd+F` on macOS).
+    bind("mod+f", CommandId::FocusSearch);
+    bind("alt+mod+f", CommandId::FocusSearch);
+    if !apple_keys() {
+        bind("ctrl+h", CommandId::FocusSearch);
+    }
+
+    // `Ctrl+1`..`Ctrl+9`: Switch directly to tab 1..9 in the active Workspace (VS Code default).
+    for (idx, key) in [
+        "mod+1", "mod+2", "mod+3", "mod+4", "mod+5", "mod+6", "mod+7", "mod+8", "mod+9",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        on_key_with(key, ALWAYS_OVERRIDE, move |_| {
+            handles.chord_pending.set(false);
+            on_select_tab_index(idx);
+        });
+    }
+
+    // --- 3. Standard VS Code Activity Bar / Sidebar View Shortcuts ---
+    bind("mod+shift+e", CommandId::FocusExplorer);
+    bind("mod+shift+f", CommandId::FocusSearch);
+    bind("mod+shift+g", CommandId::FocusSourceControl);
+    bind("mod+shift+d", CommandId::FocusDiagnostics);
+    bind("mod+shift+x", CommandId::FocusTypstStudio);
+    bind("mod+shift+y", CommandId::FocusTypstStudio);
+    bind("mod+shift+o", CommandId::FocusOutline);
+    bind("mod+shift+n", CommandId::FocusBufferNotes);
+
+    // --- 4. Standard VS Code & Tinymist Editing / Preview / Format / Suggest Shortcuts ---
+    bind("ctrl+space", CommandId::ToggleTypstAssist);
+    bind("alt+shift+f", CommandId::FormatTypstDocument);
+    bind("mod+alt+d", CommandId::ToggleTypstPreviewDarkMode);
+    bind("mod+alt+p", CommandId::ToggleTypstPinMain);
+    bind("mod+alt+e", CommandId::ExportTypstPdf);
+    bind("mod+shift+b", CommandId::CompileTypstNow);
+    bind("f5", CommandId::CompileTypstNow);
+    bind("mod+shift+m", CommandId::CycleMarkdownViewMode);
+
+    // `Ctrl+Shift+V`: Standard VS Code "Open Preview" (works for both Typst & Markdown!).
+    on_key_with("mod+shift+v", ALWAYS_OVERRIDE, move |_| {
+        handles.chord_pending.set(false);
+        let lang = handles.active_lang.get_untracked();
+        if lang.as_str() == "typst" {
+            dispatch(CommandId::CompileTypstNow);
+        } else if is_markdown_language(lang.as_str()) {
+            dispatch(CommandId::CycleMarkdownViewMode);
+        } else {
+            dispatch(CommandId::CycleTileLayout);
+        }
+    });
+
+    // --- 5. Standard VS Code Zoom (`Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0`) & Typst Icon Size ---
+    bind("mod+=", CommandId::TypstPreviewZoomIn);
+    bind("mod+shift+=", CommandId::TypstPreviewZoomIn);
+    bind("mod+-", CommandId::TypstPreviewZoomOut);
+    bind("mod+shift+-", CommandId::TypstPreviewZoomOut);
+    bind("mod+0", CommandId::TypstPreviewZoomReset);
+    bind("mod+alt+]", CommandId::IncreaseTypstIconSize);
+    bind("mod+alt+[", CommandId::DecreaseTypstIconSize);
+    bind("mod+alt+0", CommandId::ResetTypstIconSize);
+
+    // --- 6. Standard VS Code Two-Key Chord Prefix (`Ctrl+K ...`) ---
+    on_key_with("mod+k", ALWAYS_OVERRIDE, move |_| {
+        handles.chord_pending.set(true);
+        handles.toast_status.set(SharedString::from(
+            "(Ctrl+K) was pressed. Waiting for second key: O Folder · V Preview · D Dark · P Pin · E PDF · C Cache · T Theme · Z Zen · B Sidebar · U Untile",
+        ));
+    });
+
+    // --- 7. Universal `Escape` Dismissal (restores editor focus + pass-through for carets) ---
+    on_key_with("escape", ESCAPE_PASS_THROUGH, move |_| {
+        let focus_editor = || {
+            if let Some(api) = handles.editor_ref.api::<EditorApi>() {
+                api.focus();
+            }
+        };
+        if handles.chord_pending.get_untracked() {
+            handles.chord_pending.set(false);
+            handles
+                .toast_status
+                .set(SharedString::from("Cancelled Ctrl+K chord"));
+            focus_editor();
+            return;
+        }
+        if handles.quick_open.get_untracked() {
+            handles.quick_open.set(false);
+            focus_editor();
+            return;
+        }
+        if handles.settings_open.get_untracked() {
+            handles.settings_open.set(false);
+            focus_editor();
+            return;
+        }
+        if handles.typst_assist.with_untracked(|a| a.open) {
+            handles.typst_assist.update(|a| a.open = false);
+            focus_editor();
+            return;
+        }
+        if handles.summary_open.get_untracked() {
+            handles.summary_open.set(false);
+            focus_editor();
+            return;
+        }
+        if handles.ws_popover_open.get_untracked() {
+            handles.ws_popover_open.set(false);
+            focus_editor();
+            return;
+        }
+        if handles.break_mode.get_untracked() {
+            handles.break_mode.set(false);
+            focus_editor();
+        }
+    });
+}
+
+/// Transient reactive overlay mounted ONLY while `chord_pending` is `true` (`Ctrl+K` pressed).
+///
+/// Because NSH automatically unregisters [`on_key_with`] handlers on component cleanup, binding
+/// the second chord keys here guarantees ZERO interference with normal typing once the chord
+/// finishes or is cancelled.
+pub(crate) fn chord_key_bindings_view(
+    chord_pending: Signal<bool>,
+    active_lang: Signal<SharedString>,
+    dispatch: impl Fn(CommandId) + Copy + 'static,
+) -> impl IntoElement {
+    let bind_chord = move |plain: &'static str, modded: &'static str, cmd: CommandId| {
+        on_key_with(plain, ALWAYS_OVERRIDE, move |_| {
+            chord_pending.set(false);
+            dispatch(cmd);
+        });
+        on_key_with(modded, ALWAYS_OVERRIDE, move |_| {
+            chord_pending.set(false);
+            dispatch(cmd);
+        });
+    };
+
+    // Standard VS Code / Tinymist: `Ctrl+K V` -> Open Preview to the Side (Typst & Markdown)!
+    for key in ["v", "mod+v"] {
+        on_key_with(key, ALWAYS_OVERRIDE, move |_| {
+            chord_pending.set(false);
+            let lang = active_lang.get_untracked();
+            if is_markdown_language(lang.as_str()) {
+                dispatch(CommandId::CycleMarkdownViewMode);
+            } else {
+                dispatch(CommandId::CompileTypstNow);
+            }
+        });
+    }
+
+    // `Ctrl+K D` -> Toggle Typst Output Document Dark Mode
+    bind_chord("d", "mod+d", CommandId::ToggleTypstPreviewDarkMode);
+    // `Ctrl+K P` -> Pin / Unpin Main Typst File (`tinymist.pinMain`)
+    bind_chord("p", "mod+p", CommandId::ToggleTypstPinMain);
+    // `Ctrl+K E` -> Export Typst Document to PDF (`tinymist.exportPdf`)
+    bind_chord("e", "mod+e", CommandId::ExportTypstPdf);
+    // `Ctrl+K C` -> Clear Tinymist Compiler Cache (`tinymist.clearCache`)
+    bind_chord("c", "mod+c", CommandId::ClearTypstCache);
+    // Standard VS Code: `Ctrl+K Ctrl+T` / `Ctrl+K T` -> Color Theme
+    bind_chord("t", "mod+t", CommandId::CycleThemeFamily);
+    // `Ctrl+K U` -> Untile to Single Editor Group
+    bind_chord("u", "mod+u", CommandId::Untile);
+    // Standard VS Code Zen Mode: `Ctrl+K Z` -> Toggle Break Mode / Zen Veil
+    bind_chord("z", "mod+z", CommandId::ToggleBreakMode);
+    // `Ctrl+K S` -> Save Session Snapshot
+    bind_chord("s", "mod+s", CommandId::SaveSessionSnapshot);
+    // `Ctrl+K W` -> Close Active Tab
+    bind_chord("w", "mod+w", CommandId::CloseActiveTab);
+    // `Ctrl+K B` -> Toggle Primary Side Bar
+    bind_chord("b", "mod+b", CommandId::ToggleSidePanel);
+    // Standard VS Code: `Ctrl+K Ctrl+O` / `Ctrl+K O` -> Open Folder in Sidebar
+    bind_chord("o", "mod+o", CommandId::OpenFolderFromDisk);
+
+    // Zero-size invisible anchor keeping the chord owner alive while `chord_pending == true`.
+    view().w(px(0.0)).h(px(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use nsh_core::keymap::Keystroke;
+    use nsh_core::platform::Os;
+
+    use super::*;
+
+    #[test]
+    fn every_shortcut_keystroke_parses_is_unique_and_never_reserved() {
+        for (os, apple) in [(Os::Windows, false), (Os::Linux, false), (Os::MacOs, true)] {
+            let mut seen = HashSet::new();
+            for &spec in GLOBAL_SHORTCUT_KEYS {
+                let parsed = Keystroke::parse_with(spec, apple)
+                    .unwrap_or_else(|err| panic!("invalid shortcut {spec:?} on {os:?}: {err}"));
+                assert!(
+                    parsed.reserved(os).is_none(),
+                    "shortcut {spec:?} is platform-reserved on {os:?}: {:?}",
+                    parsed.reserved(os)
+                );
+                assert!(
+                    seen.insert(parsed),
+                    "duplicate global shortcut {spec:?} on {os:?}"
+                );
+            }
+
+            let mut chord_seen = HashSet::new();
+            for &spec in CHORD_SECOND_KEYS {
+                let parsed = Keystroke::parse_with(spec, apple)
+                    .unwrap_or_else(|err| panic!("invalid chord key {spec:?} on {os:?}: {err}"));
+                assert!(
+                    parsed.reserved(os).is_none(),
+                    "chord key {spec:?} is platform-reserved on {os:?}"
+                );
+                assert!(
+                    chord_seen.insert(parsed),
+                    "duplicate chord key {spec:?} on {os:?}"
+                );
+            }
+        }
+    }
+}

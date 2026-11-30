@@ -1,0 +1,11 @@
+/target/
+/dist/
+/exports/
+.nsh/
+/platforms/windows/dist/
+**/*.rs.bk
+*.pdb
+__pycache__/
+**/.cargo-ok
+.DS_Store
+Thumbs.db

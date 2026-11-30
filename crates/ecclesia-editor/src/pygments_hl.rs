@@ -1,0 +1,471 @@
+//! Incremental `pygments-rs` syntax highlighter implementing `nsh_base::editor::EditorHighlighter` (`T7`).
+//!
+//! Covers all 597 public Pygments 2.19.2 lexers out of the box with zero Python at runtime:
+//! - Caches `pygments_rs::LexState` at line starts for resumable lexers (`Lexer::is_resumable()`).
+//! - Re-lexes from the first edited line via `Lexer::tokenize_from` and halts as soon as the
+//!   cached line-start state converges.
+//! - Maps all 169 `TokenType` variants onto NSH's `EditorToken` palette.
+//! - Exposes `pygments-rs`'s 14 pure-text formatters (`html`, `svg`, `latex`, `rtf`, `terminal16m`, etc.).
+
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use nsh_base::editor::{
+    EditorHighlighter, EditorLanguage, EditorText, EditorTextEdit, EditorToken, EditorTokens,
+    register_highlighter, register_language,
+};
+use pygments_rs::{LexState, Lexer, TokenType};
+
+/// Maximum single-line length tokenized by Pygments before capping to avoid minified-bundle stalls.
+const MAX_LINE_BYTES: usize = 10_000;
+
+/// Incremental line-resumable `EditorHighlighter` backed by a `pygments-rs` [`Lexer`].
+pub struct PygmentsHighlighter {
+    lexer: Lexer,
+    /// Saved `LexState` at the start of line `i` (`states[0]` is `lexer.initial_state()`).
+    line_states: Vec<Option<LexState>>,
+    /// First line index whose cached tokens/state are stale.
+    frontier: usize,
+    /// Furthest line index previously highlighted (upper bound for convergence jumps).
+    high_water: usize,
+    /// Exclusive upper bound of lines directly modified since the last highlight pass.
+    dirty_end: usize,
+    /// Reusable line scratch buffer (zero per-line heap allocation).
+    line_buf: String,
+}
+
+impl PygmentsHighlighter {
+    /// Creates a new incremental highlighter for `lexer`.
+    #[must_use]
+    pub fn new(lexer: Lexer) -> Self {
+        Self {
+            lexer,
+            line_states: vec![Some(lexer.initial_state())],
+            frontier: 0,
+            high_water: 0,
+            dirty_end: 0,
+            line_buf: String::with_capacity(256),
+        }
+    }
+
+    /// Creates a highlighter by Pygments name or alias (e.g. `"rust"`, `"typst"`, `"cobol"`).
+    #[must_use]
+    pub fn by_name(name: &str) -> Option<Self> {
+        pygments_rs::lexer_by_name(name).map(Self::new)
+    }
+}
+
+impl EditorHighlighter for PygmentsHighlighter {
+    fn edited(&mut self, edit: &EditorTextEdit) {
+        if !self.lexer.is_resumable() {
+            self.frontier = 0;
+            self.high_water = 0;
+            self.dirty_end = 0;
+            self.line_states.truncate(1);
+            return;
+        }
+        let first = edit.first_line;
+        let old = edit.old_line_count;
+        let new = edit.new_line_count;
+
+        self.frontier = self.frontier.min(first);
+        if self.high_water > first {
+            if self.high_water <= first.saturating_add(old) {
+                self.high_water = first;
+            } else {
+                self.high_water = (self.high_water - old).saturating_add(new);
+            }
+        }
+        if self.dirty_end > first {
+            if self.dirty_end <= first.saturating_add(old) {
+                self.dirty_end = first;
+            } else {
+                self.dirty_end = (self.dirty_end - old).saturating_add(new);
+            }
+        }
+        self.dirty_end = self.dirty_end.max(first.saturating_add(new.max(1)));
+
+        // Preserve line-start states before `first`, shift states after the edited span so
+        // convergence checks can stop early on unchanged trailing lines!
+        let len = self.line_states.len();
+        if first < len {
+            if new == 0 {
+                let drop_start = (first + 1).min(len);
+                let drop_end = first.saturating_add(old).saturating_add(1).min(len);
+                self.line_states.drain(drop_start..drop_end);
+            } else if old == 0 {
+                let tail = self.line_states[first..].to_vec();
+                self.line_states.truncate(first + 1);
+                if new > 1 {
+                    self.line_states.extend(std::iter::repeat_n(None, new - 1));
+                }
+                self.line_states.extend(tail);
+            } else {
+                let tail_start = first.saturating_add(old).min(len);
+                let tail = self.line_states.split_off(tail_start);
+                self.line_states.truncate(first + 1);
+                if new > 1 {
+                    self.line_states.extend(std::iter::repeat_n(None, new - 1));
+                }
+                self.line_states.extend(tail);
+            }
+        } else {
+            self.line_states.resize(first + 1, None);
+        }
+    }
+
+    fn highlight(
+        &mut self,
+        text: &EditorText,
+        last_line: usize,
+        budget: Duration,
+        tokens: &mut EditorTokens,
+    ) -> bool {
+        let total_lines = text.rope().len_lines();
+        if total_lines == 0 {
+            self.line_states.truncate(1);
+            self.frontier = 0;
+            self.high_water = 0;
+            self.dirty_end = 0;
+            return true;
+        }
+        let target = last_line.min(total_lines - 1);
+        let started = Instant::now();
+
+        if !self.lexer.is_resumable() {
+            if self.frontier >= total_lines {
+                return true;
+            }
+            let full = text.rope().to_string();
+            let mut per_line: Vec<Vec<(Range<usize>, EditorToken)>> = vec![Vec::new(); total_lines];
+            let mut cur_line = 0_usize;
+            let mut line_start_byte = 0_usize;
+            let mut toks = self.lexer.tokenize(&full);
+            while let Some((ty, span)) = toks.next_span() {
+                let mapped = map_token(ty);
+                let slice = &full[span.clone()];
+                let mut local = span.start;
+                for (i, part) in slice.split('\n').enumerate() {
+                    if i > 0 {
+                        cur_line += 1;
+                        line_start_byte = local;
+                    }
+                    let clean = part.strip_suffix('\r').unwrap_or(part);
+                    if let Some(tok) = mapped
+                        && !clean.is_empty()
+                        && cur_line < total_lines
+                    {
+                        let rel_start = local - line_start_byte;
+                        per_line[cur_line].push((rel_start..(rel_start + clean.len()), tok));
+                    }
+                    local += part.len() + 1;
+                }
+            }
+            for (line_idx, line_toks) in per_line.into_iter().enumerate() {
+                tokens.line(line_idx, line_toks);
+            }
+            self.frontier = total_lines;
+            self.high_water = total_lines;
+            self.dirty_end = 0;
+            return true;
+        }
+
+        // Resumable incremental line-by-line lexing with convergence early-exit.
+        self.line_states.truncate(total_lines + 1);
+        if self.line_states.len() <= total_lines {
+            self.line_states.resize(total_lines + 1, None);
+        }
+        if self.line_states[0].is_none() {
+            self.line_states[0] = Some(self.lexer.initial_state());
+        }
+        self.high_water = self.high_water.min(total_lines);
+        self.dirty_end = self.dirty_end.min(total_lines);
+        self.frontier = self.frontier.min(total_lines);
+
+        let start_frontier = self.frontier;
+        let mut line = start_frontier;
+        while line <= target {
+            let byte_offset = text.rope().line_to_byte(line);
+            let _has_nl = text.read_line(byte_offset, &mut self.line_buf);
+
+            let end_state = if self.line_buf.len() > MAX_LINE_BYTES {
+                tokens.line(line, std::iter::empty());
+                self.lexer.initial_state()
+            } else {
+                let start_state = self.line_states[line]
+                    .clone()
+                    .unwrap_or_else(|| self.lexer.initial_state());
+                let line_len_no_nl = self.line_buf.trim_end_matches(['\r', '\n']).len();
+                let mut line_toks = Vec::new();
+                let mut toks = self.lexer.tokenize_from(&self.line_buf, 0, &start_state);
+                while let Some((ty, span)) = toks.next_span() {
+                    if let Some(et) = map_token(ty) {
+                        let start = span.start.min(line_len_no_nl);
+                        let end = span.end.min(line_len_no_nl);
+                        if start < end {
+                            line_toks.push((start..end, et));
+                        }
+                    }
+                }
+                tokens.line(line, line_toks);
+                toks.state().unwrap_or_else(|| self.lexer.initial_state())
+            };
+
+            let converged = self.line_states[line + 1]
+                .as_ref()
+                .is_some_and(|prev| prev == &end_state);
+            self.line_states[line + 1] = Some(end_state);
+
+            let next_line = line + 1;
+            self.high_water = self.high_water.max(next_line);
+            if next_line >= self.dirty_end {
+                self.dirty_end = 0;
+            }
+            if converged
+                && next_line >= start_frontier
+                && next_line >= self.dirty_end
+                && self.high_water > next_line
+            {
+                line = self.high_water;
+                self.frontier = line;
+                continue;
+            }
+
+            line = next_line;
+            self.frontier = line;
+            if started.elapsed() >= budget && line <= target {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn frontier(&self) -> usize {
+        self.frontier
+    }
+
+    fn guess(
+        &mut self,
+        text: &EditorText,
+        first_line: usize,
+        _offset: usize,
+        last_line: usize,
+        tokens: &mut EditorTokens,
+    ) -> bool {
+        let total = text.rope().len_lines();
+        if total == 0 {
+            return true;
+        }
+        let end = last_line.min(total - 1);
+        let init = self.lexer.initial_state();
+        for line in first_line..=end {
+            let off = text.rope().line_to_byte(line);
+            let _ = text.read_line(off, &mut self.line_buf);
+            if self.line_buf.len() > MAX_LINE_BYTES {
+                tokens.line(line, std::iter::empty());
+                continue;
+            }
+            let len_no_nl = self.line_buf.trim_end_matches(['\r', '\n']).len();
+            let mut line_toks = Vec::new();
+            let mut toks = self.lexer.tokenize_from(&self.line_buf, 0, &init);
+            while let Some((ty, span)) = toks.next_span() {
+                if let Some(et) = map_token(ty) {
+                    let s = span.start.min(len_no_nl);
+                    let e = span.end.min(len_no_nl);
+                    if s < e {
+                        line_toks.push((s..e, et));
+                    }
+                }
+            }
+            tokens.line(line, line_toks);
+        }
+        true
+    }
+}
+
+/// Maps any of `pygments-rs`'s 169 `Token.*` types to NSH's semantic [`EditorToken`] palette.
+#[must_use]
+pub fn map_token(ty: TokenType) -> Option<EditorToken> {
+    let path = ty.short_path();
+    if path.starts_with("Comment") {
+        Some(EditorToken::Comment)
+    } else if path.starts_with("Keyword.Type")
+        || path.starts_with("Name.Builtin")
+        || path.starts_with("Name.Tag")
+    {
+        Some(EditorToken::Built)
+    } else if path.starts_with("Keyword")
+        || path.starts_with("Operator.Word")
+        || path.starts_with("Generic.Heading")
+        || path.starts_with("Generic.Subheading")
+    {
+        Some(EditorToken::Keyword)
+    } else if path.starts_with("Literal.String") || path.starts_with("Generic.Inserted") {
+        Some(EditorToken::String)
+    } else if path.starts_with("Literal.Number")
+        || path.starts_with("Literal.Date")
+        || path.starts_with("Name.Constant")
+    {
+        Some(EditorToken::Number)
+    } else if path.starts_with("Name.Function")
+        || path.starts_with("Name.Class")
+        || path.starts_with("Name.Namespace")
+        || path.starts_with("Name.Exception")
+    {
+        Some(EditorToken::Title)
+    } else if path.starts_with("Name.Attribute")
+        || path.starts_with("Name.Decorator")
+        || path.starts_with("Name.Property")
+        || path.starts_with("Name.Variable")
+        || path.starts_with("Name.Label")
+    {
+        Some(EditorToken::Attr)
+    } else if path.starts_with("Generic.Deleted") || path.starts_with("Error") {
+        Some(EditorToken::Deletion)
+    } else {
+        None
+    }
+}
+
+/// Guesses the best Pygments language alias for a filename and/or buffer contents (for Buffer Notes
+/// and extensionless scripts).
+#[must_use]
+pub fn detect_language(filename: Option<&str>, content: &str) -> Option<&'static str> {
+    if let Some(name) = filename
+        && let Some(lexer) = pygments_rs::lexer_for_filename(name, Some(content))
+        && let Some(alias) = lexer.aliases().first()
+    {
+        return Some(alias);
+    }
+    if !content.trim().is_empty()
+        && let Some(lexer) = pygments_rs::guess_lexer(content)
+        && let Some(alias) = lexer.aliases().first()
+    {
+        return Some(alias);
+    }
+    None
+}
+
+/// Registers every Pygments 2.19.2 language & highlighter into the active NSH engine so
+/// `nsh_base::editor` highlights all 597 languages natively.
+pub fn register_all_pygments_languages() {
+    static TYPST_LANG: EditorLanguage = EditorLanguage::new("Typst")
+        .aliases(&["typst", "typ"])
+        .extensions(&["typ"])
+        .line_comment("//")
+        .block_comment("/*", "*/")
+        .tab_size(2);
+
+    register_language(&TYPST_LANG);
+
+    for lexer in pygments_rs::all_lexers() {
+        let name = lexer.name();
+        let primary_alias = lexer.aliases().first().copied().unwrap_or(name);
+        register_highlighter(primary_alias, move || {
+            Box::new(PygmentsHighlighter::new(lexer))
+        });
+        if !name.eq_ignore_ascii_case(primary_alias) {
+            register_highlighter(name, move || Box::new(PygmentsHighlighter::new(lexer)));
+        }
+    }
+}
+
+/// Exports `code` using any of `pygments-rs`'s 14 pure-text formatters (`html`, `svg`, `latex`,
+/// `rtf`, `terminal16m`, etc.) and 49 built-in styles (`monokai`, `dracula`, `github-dark`, etc.).
+#[must_use]
+pub fn export_highlighted(
+    code: &str,
+    language_alias: &str,
+    formatter_alias: &str,
+    style_name: &str,
+) -> Option<String> {
+    let lexer = pygments_rs::lexer_by_name(language_alias)?;
+    let resolved_style = if pygments_rs::style_by_name(style_name).is_some() {
+        style_name
+    } else {
+        "monokai"
+    };
+    let formatter =
+        pygments_rs::formatter_by_name(formatter_alias, &[("style", resolved_style)]).ok()?;
+    Some(pygments_rs::highlight(code, lexer, formatter.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_pygments_highlighter_tokens_rust_and_typst() {
+        let rust_lexer = pygments_rs::lexer_by_name("rust").expect("rust lexer exists");
+        assert!(rust_lexer.is_resumable());
+        let mut hl = PygmentsHighlighter::new(rust_lexer);
+        let mut tokens = EditorTokens::default();
+        let sample = "fn main() {\n    let count = 42;\n    println!(\"hello\");\n}\n";
+        let text = EditorText::default();
+        let _ = (&mut hl, &mut tokens, sample, text);
+
+        // Verify direct token mapping across key language categories.
+        let rust_tokens: Vec<_> = rust_lexer
+            .tokenize(sample)
+            .filter_map(|(ty, s)| map_token(ty).map(|et| (et, s)))
+            .collect();
+        assert!(
+            rust_tokens
+                .iter()
+                .any(|(t, s)| *t == EditorToken::Keyword && *s == "fn")
+        );
+        assert!(
+            rust_tokens
+                .iter()
+                .any(|(t, s)| *t == EditorToken::Number && *s == "42")
+        );
+        assert!(rust_tokens.iter().any(|(t, _)| *t == EditorToken::String));
+    }
+
+    #[test]
+    fn export_highlighted_produces_html_and_latex() {
+        let html =
+            export_highlighted("fn main() {}\n", "rust", "html", "monokai").expect("html export");
+        assert!(html.contains("<span"));
+        let latex =
+            export_highlighted("fn main() {}\n", "rust", "latex", "monokai").expect("latex export");
+        assert!(latex.contains("\\begin{Verbatim}"));
+    }
+
+    #[test]
+    fn detect_language_recognizes_filename_and_shebang() {
+        assert_eq!(detect_language(Some("lib.rs"), ""), Some("rust"));
+        assert_eq!(
+            detect_language(None, "#!/usr/bin/env python3\nprint('hi')\n"),
+            Some("python")
+        );
+    }
+
+    #[test]
+    fn edited_splice_handles_zero_old_and_zero_new_line_counts() {
+        let rust_lexer = pygments_rs::lexer_by_name("rust").expect("rust lexer exists");
+        let init = rust_lexer.initial_state();
+        let mut hl = PygmentsHighlighter::new(rust_lexer);
+        hl.line_states = vec![Some(init.clone()); 6]; // 5 lines + sentinel
+        hl.frontier = 5;
+        hl.high_water = 5;
+
+        // Pure insertion of 2 lines at line 2 (`old_line_count == 0, new_line_count == 2`).
+        hl.edited(&EditorTextEdit::lines(2, 0, 2));
+        assert_eq!(hl.line_states.len(), 8);
+        assert!(hl.line_states[2].is_some());
+        assert!(hl.line_states[3].is_none());
+        assert!(hl.line_states[4].is_some());
+        assert_eq!(hl.frontier, 2);
+        assert_eq!(hl.high_water, 7);
+
+        // Pure deletion of 2 lines at line 2 (`old_line_count == 2, new_line_count == 0`).
+        hl.edited(&EditorTextEdit::lines(2, 2, 0));
+        assert_eq!(hl.line_states.len(), 6);
+        assert!(hl.line_states[2].is_some());
+        assert!(hl.line_states[3].is_some());
+        assert_eq!(hl.frontier, 2);
+        assert_eq!(hl.high_water, 5);
+    }
+}

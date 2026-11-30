@@ -1,0 +1,50 @@
+{
+  "version": "0.1.0",
+  "description": "Native, high-performance Windows-first code, prose, and Typst editor.",
+  "homepage": "https://ecclesia.dev",
+  "license": "MIT OR Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/ecclesia-editor/ecclesia/releases/download/v0.1.0/ecclesia-0.1.0-x86_64-pc-windows-msvc.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "arm64": {
+      "url": "https://github.com/ecclesia-editor/ecclesia/releases/download/v0.1.0/ecclesia-0.1.0-aarch64-pc-windows-msvc.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "bin": [
+    [
+      "bin\\ecclesia.exe",
+      "ecclesia"
+    ]
+  ],
+  "shortcuts": [
+    [
+      "ecclesia-editor.exe",
+      "Ecclesia Editor"
+    ]
+  ],
+  "persist": [
+    "portable"
+  ],
+  "notes": [
+    "Run `ecclesia --portable` to keep configuration, extensions, and cache inside Scoop's persisted `portable` directory."
+  ],
+  "checkver": {
+    "github": "https://github.com/ecclesia-editor/ecclesia"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/ecclesia-editor/ecclesia/releases/download/v$version/ecclesia-$version-x86_64-pc-windows-msvc.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/ecclesia-editor/ecclesia/releases/download/v$version/ecclesia-$version-aarch64-pc-windows-msvc.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt"
+    }
+  }
+}

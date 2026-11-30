@@ -1,0 +1,21 @@
+[package]
+name = "ecclesia-security"
+description = "Workspace Trust (Restricted Mode), portable Argon2id + AES-256-GCM credential vault, and enterprise privacy policy enforcement for Ecclesia Editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ecclesia-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+argon2 = "0.5"
+zeroize = { version = "1.8", features = ["derive"] }
+getrandom = "0.3"
+blake3.workspace = true

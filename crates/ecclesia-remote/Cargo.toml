@@ -1,0 +1,16 @@
+[package]
+name = "ecclesia-remote"
+description = "SSH, WSL2, and DevContainer remote workspace engine and multiplexed RPC protocol for Ecclesia Editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ecclesia-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

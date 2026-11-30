@@ -1,0 +1,9 @@
+Maple Mono NF — Bundled Code Font Attribution
+Upstream: https://github.com/subframe7536/maple-font
+License: SIL Open Font License 1.1 (OFL-1.1)
+
+Copyright (c) 2020-2026 subframe7536 (https://github.com/subframe7536/maple-font)
+Nerd Fonts glyphs patched under the MIT License (https://www.nerdfonts.com).
+
+These font files are bundled unmodified under the terms of the SIL Open Font
+License, Version 1.1 (https://openfontlicense.org/open-font-license-official-text/).
