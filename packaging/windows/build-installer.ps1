@@ -4,7 +4,7 @@ Builds a versioned, non-overwriting Windows installer for Ecclesia Editor in `di
 
 .DESCRIPTION
 Follows the EcclesiaPDF release-archival naming convention:
-    dist\EcclesiaEditor-v<yy-MM-dd>.<N>-v<version>-windows-x64.exe
+    dist\EcclesiaEditor-v<yy-MM-dd>.<N>-v<version>-win-x64.exe
 
 Every build increments the monotonic release number `<N>` (based on existing installers in
 `dist/`) and refuses to overwrite an existing installer file, preserving every historical
@@ -51,7 +51,7 @@ try {
 
     if ($Release -le 0) {
         $maxExisting = 0
-        Get-ChildItem -Path $outAbs -File -Filter 'EcclesiaEditor-v*-windows-x64.*' -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-ChildItem -Path $outAbs -File -Filter 'EcclesiaEditor-v*-win*-x64.*' -ErrorAction SilentlyContinue | ForEach-Object {
             if ($_.Name -match '^EcclesiaEditor-v\d{2}-\d{2}-\d{2}\.(\d+)-v') {
                 $n = [int]$Matches[1]
                 if ($n -gt $maxExisting) { $maxExisting = $n }
@@ -60,7 +60,7 @@ try {
         $Release = $maxExisting + 1
     }
 
-    $outputBase = "EcclesiaEditor-v$Date.$Release-v$version-windows-x64"
+    $outputBase = "EcclesiaEditor-v$Date.$Release-v$version-win-x64"
     $targetPath = Join-Path $outAbs "$outputBase.exe"
     if (Test-Path -LiteralPath $targetPath) {
         throw "Refusing to overwrite existing installer: $targetPath (pass a higher -Release number)"

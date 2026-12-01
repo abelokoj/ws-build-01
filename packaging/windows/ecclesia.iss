@@ -10,7 +10,7 @@
   #define OutDir "..\..\dist"
 #endif
 #ifndef OutputBase
-  #define OutputBase "EcclesiaEditor-v00-00-00.0-v" + AppVersion + "-windows-x64"
+  #define OutputBase "EcclesiaEditor-v00-00-00.0-v" + AppVersion + "-win-x64"
 #endif
 #define AppPublisher "Ecclesia Editor Contributors"
 #define AppURL "https://ecclesia.dev"
