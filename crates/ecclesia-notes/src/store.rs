@@ -1653,7 +1653,10 @@ fn configure_connection(conn: &Connection) -> Result<(), NotesError> {
         "PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
+         PRAGMA foreign_keys = ON;
+         PRAGMA cache_size = -256;
+         PRAGMA mmap_size = 0;
+         PRAGMA journal_size_limit = 524288;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
     Ok(())

@@ -57,23 +57,13 @@ fn register_bundled_code_fonts() {
     let Some(fonts_dir) = find_bundled_fonts_dir() else {
         return;
     };
+    // Load only the primary Regular face (~2.3 MB) instead of all 4 faces (~9.3 MB × 3 DirectWrite/GDI
+    // session copies ≈ 28 MB RAM). DirectWrite synthesizes crisp bold/italic weights automatically.
+    let regular_path = fonts_dir.join(BUNDLED_CODE_FONT_FILES[0]);
     spawn(async move {
-        let loaded = blocking(move || {
-            let mut faces = Vec::with_capacity(BUNDLED_CODE_FONT_FILES.len());
-            for file in BUNDLED_CODE_FONT_FILES {
-                let path = fonts_dir.join(file);
-                if let Ok(bytes) = std::fs::read(&path) {
-                    faces.push(bytes);
-                }
-            }
-            faces
-        })
-        .await;
-
-        if let Ok(faces) = loaded {
-            for bytes in faces {
-                let _ = register_font(bytes).await;
-            }
+        let loaded = blocking(move || std::fs::read(&regular_path).ok()).await;
+        if let Ok(Some(bytes)) = loaded {
+            let _ = register_font(bytes).await;
         }
     });
 }
@@ -412,7 +402,7 @@ mod tests {
 
         h.press_key("ctrl+shift+c")
             .expect("Ctrl+Shift+C opens Word Summary");
-        h.wait_for("Reading Time")
+        h.wait_for("Reading Time (~238 wpm)")
             .expect("word summary popover via Ctrl+Shift+C");
         h.press_key("escape").expect("Escape closes Word Summary");
 
@@ -769,6 +759,250 @@ mod tests {
             .expect("nested thesis.typ opened in editor");
         h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
             .expect("Typst live preview auto-tiled for nested .typ");
+    }
+
+    #[test]
+    fn all_missing_vscode_keybindings_and_native_editor_keys_work_end_to_end() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("vscode_keys_e2e");
+        let sample_file = tmp.0.join("notes.txt");
+        std::fs::write(
+            &sample_file,
+            "alpha line one   \nbeta line two\ngamma line three\ndelta line four\n",
+        )
+        .expect("write sample text file");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![sample_file],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("notes.txt").expect("initial notes.txt tab");
+
+        // 1. Alt+Z -> Toggle Word Wrap
+        h.wait_for("Wrap: OFF").expect("initial Wrap: OFF pill");
+        h.press_key("alt+z").expect("Alt+Z enables word wrap");
+        h.wait_for("Wrap: ON").expect("Wrap: ON after Alt+Z");
+        h.wait_for("Word Wrap: ON (Alt+Z)")
+            .expect("word wrap toast");
+        h.press_key("alt+z").expect("Alt+Z disables word wrap");
+        h.wait_for("Wrap: OFF")
+            .expect("Wrap: OFF after second Alt+Z");
+
+        // 2. Ctrl+G -> Go to Line modal + Escape dismissal
+        h.press_key("ctrl+g").expect("Ctrl+G opens Go to Line");
+        h.wait_for("Go to Line / Column (Ctrl+G)")
+            .expect("Go to Line modal visible");
+        h.press_key("escape").expect("Escape closes Go to Line");
+
+        // 3. Ctrl+J -> Standard VS Code Toggle Bottom Terminal Panel
+        h.press_key("ctrl+j").expect("Ctrl+J opens bottom panel");
+        h.wait_for("INTEGRATED TERMINAL (VT100 · OSC 133)")
+            .expect("terminal drawer visible via Ctrl+J");
+        h.press_key("ctrl+j").expect("Ctrl+J closes bottom panel");
+
+        // 4. Ctrl+Alt+W (Render Whitespace), Ctrl+Alt+L (Line Numbers), Ctrl+Alt+J (Join Lines)
+        h.press_key("ctrl+alt+w")
+            .expect("Ctrl+Alt+W toggles render whitespace");
+        h.wait_for("Render Whitespace: ON")
+            .expect("whitespace on toast");
+        h.press_key("ctrl+alt+w")
+            .expect("Ctrl+Alt+W disables render whitespace");
+        h.wait_for("Render Whitespace: OFF")
+            .expect("whitespace off toast");
+
+        h.press_key("ctrl+alt+l")
+            .expect("Ctrl+Alt+L toggles line numbers");
+        h.wait_for("Line Numbers: OFF")
+            .expect("line numbers off toast");
+        h.press_key("ctrl+alt+l")
+            .expect("Ctrl+Alt+L restores line numbers");
+        h.wait_for("Line Numbers: ON")
+            .expect("line numbers on toast");
+
+        h.press_key("ctrl+alt+j").expect("Ctrl+Alt+J joins lines");
+        h.wait_for("Joined lines").expect("join lines toast");
+
+        // 5. F7 (Toggle Spell Check), Shift+F7 (Next Spell Issue), F8 / Shift+F8 (Next/Prev Problem)
+        h.press_key("f7").expect("F7 disables spell check");
+        h.wait_for("Spell: OFF").expect("Spell: OFF status pill");
+        h.press_key("f7").expect("F7 re-enables spell check");
+        h.wait_for("Offline Spell Check: ON (F7)")
+            .expect("spell check re-enabled toast");
+        h.press_key("shift+f7")
+            .expect("Shift+F7 checks next spelling issue");
+        h.press_key("f8").expect("F8 checks next diagnostic");
+        h.press_key("shift+f8")
+            .expect("Shift+F8 checks previous diagnostic");
+
+        // 6. Shift+F10 -> Open Editor Right-Click Context Menu + Escape
+        h.press_key("shift+f10")
+            .expect("Shift+F10 opens context menu");
+        h.wait_for("Convert to Title Case")
+            .expect("Title Case action inside context menu");
+        h.press_key("escape").expect("Escape closes context menu");
+
+        // 7. Direct Case Conversion Shortcuts (`Ctrl+Shift+Alt+T/U/L`)
+        h.press_key("ctrl+shift+alt+u")
+            .expect("Ctrl+Shift+Alt+U converts to UPPERCASE");
+        h.wait_for("Converted to UPPERCASE")
+            .expect("uppercase toast");
+        h.press_key("ctrl+shift+alt+l")
+            .expect("Ctrl+Shift+Alt+L converts to lowercase");
+        h.wait_for("Converted to lowercase")
+            .expect("lowercase toast");
+        h.press_key("ctrl+shift+alt+t")
+            .expect("Ctrl+Shift+Alt+T converts to Title Case");
+        h.wait_for("Converted to Title Case")
+            .expect("title case toast");
+
+        // 8. Native `nsh_base::editor` VS Code Editing Shortcuts (`Ctrl+A`, `Ctrl+L`, `Ctrl+/`, `Alt+Shift+Down`, `Ctrl+Shift+K`, `Ctrl+Z`, `Ctrl+Y`)
+        h.press("Alpha Line One Beta Line Two")
+            .expect("focus editor before native editor keybindings");
+        h.press_key("ctrl+a").expect("Ctrl+A Select All");
+        h.wait_for("Sel: 12w · 62ch")
+            .expect("live selection count after Ctrl+A");
+        h.press_key("escape").expect("Escape collapses selection");
+        h.press_key("ctrl+l").expect("Ctrl+L Select Line");
+        h.press_key("alt+shift+down")
+            .expect("Alt+Shift+Down Duplicate Line Down");
+        h.press_key("alt+down").expect("Alt+Down Move Line Down");
+        h.press_key("alt+up").expect("Alt+Up Move Line Up");
+        h.press_key("ctrl+shift+k")
+            .expect("Ctrl+Shift+K Delete Line");
+        h.press_key("ctrl+z").expect("Ctrl+Z Undo");
+        h.press_key("ctrl+y").expect("Ctrl+Y Redo");
+
+        // 9. All new VS Code `Ctrl+K` Two-Key Chords (`0`, `J`, `[`, `]`, `X`, `M`, `L`, `A`, `R`, `I`, `N`, `F`)
+        for (chord_key, expected_toast) in [
+            ("0", "Folded all regions (Ctrl+K 0)"),
+            ("j", "Unfolded all regions (Ctrl+K J)"),
+            ("[", "Folded recursively (Ctrl+K [)"),
+            ("]", "Unfolded recursively (Ctrl+K ])"),
+            ("x", "Trimmed trailing whitespace"),
+            ("m", "Language mode: rust"),
+            ("a", "Saved 1 modified file(s)"),
+            ("r", "Render Whitespace: ON"),
+            ("r", "Render Whitespace: OFF"),
+            ("i", "Line Numbers: OFF"),
+            ("i", "Line Numbers: ON"),
+            ("n", "Word Wrap: ON (Alt+Z)"),
+            ("n", "Word Wrap: OFF (Alt+Z)"),
+        ] {
+            h.press_key("ctrl+k").expect("Ctrl+K chord prefix");
+            h.press_key(chord_key)
+                .unwrap_or_else(|e| panic!("Ctrl+K {chord_key} failed: {e}"));
+            h.wait_for(expected_toast).unwrap_or_else(|e| {
+                panic!("Ctrl+K {chord_key} expected toast {expected_toast:?}: {e}")
+            });
+        }
+        // Also test Ctrl+K L (Copy File Path) and Ctrl+K F (Close Folder)
+        h.press_key("ctrl+k").expect("Ctrl+K prefix for Copy Path");
+        h.press_key("l").expect("Ctrl+K L copies active file path");
+        h.press_key("ctrl+k")
+            .expect("Ctrl+K prefix for Close Folder");
+        h.press_key("f").expect("Ctrl+K F closes workspace folder");
+
+        // 10. Tab Navigation History (`Alt+Left` / `Alt+Right`) & Close All Tabs (`Ctrl+Shift+W`) + Restore (`Ctrl+Shift+T`)
+        h.press_key("ctrl+n").expect("Ctrl+N opens new tab");
+        h.wait_for("Note 5").expect("new buffer note tab created");
+        h.press_key("alt+left").expect("Alt+Left navigates back");
+        h.wait_for("Navigated back").expect("navigated back toast");
+        h.press_key("alt+right")
+            .expect("Alt+Right navigates forward");
+        h.wait_for("Navigated forward")
+            .expect("navigated forward toast");
+
+        h.press_key("ctrl+shift+w")
+            .expect("Ctrl+Shift+W closes all tabs in workspace");
+        h.wait_for("No open tabs in this workspace")
+            .expect("empty state after Close All Tabs");
+        h.press_key("ctrl+shift+t")
+            .expect("Ctrl+Shift+T restores closed tab from Trash");
+        h.wait_for("Restored last closed tab/stack")
+            .expect("restored tab after Close All Tabs");
+    }
+
+    #[test]
+    fn context_menu_selection_transforms_word_count_and_spell_check_work_end_to_end() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("text_tools_spell_e2e");
+        let prose_file = tmp.0.join("article.md");
+        std::fs::write(
+            &prose_file,
+            "the quick brown fox jumps over the lazy dog\nplease review teh documnet carefully.\n",
+        )
+        .expect("write prose markdown file");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![prose_file],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("article.md").expect("article.md tab opened");
+
+        // 1. Offline spell checker automatically flags `teh` and `documnet` (2 issues).
+        h.wait_for("Spell: 2")
+            .expect("live offline spell checker detects 2 typos");
+
+        // 2. Focus editor & select first line via Ctrl+L -> live selection word count appears in status bar!
+        h.press("the quick brown fox jumps over the lazy dog")
+            .expect("focus editor on line 1");
+        h.press_key("ctrl+l").expect("select first line");
+        h.wait_for("Sel: 9w · 44ch")
+            .expect("live selection word count pill for 9 selected words");
+
+        // 3. Open Word Count & Selection Summary (`Ctrl+Shift+C`) -> shows Selection + Document metrics!
+        h.press_key("ctrl+shift+c")
+            .expect("open word count summary");
+        h.wait_for("Selected Words").expect("selected words metric");
+        h.wait_for("Unique Words").expect("unique words metric");
+        h.wait_for("Speaking Time (~150 wpm)")
+            .expect("speaking time metric");
+        h.wait_for("Spelling Issues (F7)")
+            .expect("spelling issues metric");
+        h.press_key("escape").expect("close word count summary");
+
+        // 4. Open Editor Context Menu (`Shift+F10`) -> click `Convert to Title Case` on the selected line ONLY!
+        h.press_key("shift+f10").expect("open context menu");
+        h.wait_for("Selection · 9w / 44ch")
+            .expect("context menu shows active selection word count");
+        h.press("Convert to Title Case")
+            .expect("click Convert to Title Case in context menu");
+        h.wait_for("Converted to Title Case")
+            .expect("title case toast");
+        h.wait_for("The Quick Brown Fox Jumps Over the Lazy Dog")
+            .expect("selected line converted to Smart AP/Chicago Title Case");
+        // Verify second line was NOT modified by the selection-scoped Title Case transform!
+        h.wait_for("please review teh documnet carefully.")
+            .expect("unselected second line remained untouched");
+
+        // 5. Open Search & Text Tools sidebar (`Ctrl+Shift+F`), fix `teh` -> `the` in-place,
+        //    and add `documnet` to the custom dictionary!
+        h.press_key("ctrl+shift+f")
+            .expect("open Search & Text Tools panel");
+        h.wait_for("OFFLINE SPELL CHECK (F7)")
+            .expect("offline spell check sidebar section");
+        h.press("→ the")
+            .expect("apply top spelling suggestion for teh");
+        h.wait_for("Spell: 1")
+            .expect("spell issue count dropped from 2 to 1 after fix");
+        h.press("+ Dict")
+            .expect("add remaining word to custom dictionary");
+        h.wait_for("Spell: OK")
+            .expect("zero spelling issues after adding word to dictionary");
     }
 
     #[test]

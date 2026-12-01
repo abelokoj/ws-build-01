@@ -42,6 +42,14 @@ pub struct UserSettings {
     pub theme_family_id: String,
     /// `true` for Dark appearance, `false` for Light appearance.
     pub dark_mode: bool,
+    /// Soft-wrap long lines at the editor viewport width (`Alt+Z`).
+    pub word_wrap: bool,
+    /// Enable offline live spell checking with editor squiggles (`F7`).
+    pub spell_check_enabled: bool,
+    /// Render visible whitespace glyphs (`·` and `→`).
+    pub show_whitespaces: bool,
+    /// Show gutter line numbers.
+    pub show_line_numbers: bool,
 }
 
 impl Default for UserSettings {
@@ -49,13 +57,17 @@ impl Default for UserSettings {
         Self {
             typst_binary_path: String::new(),
             tinymist_binary_path: String::new(),
-            typst_preview_ppi: 144,
+            typst_preview_ppi: 110,
             typst_auto_compile: true,
             typst_preview_dark_mode: false,
             typst_icon_size_px: TYPST_ICON_SIZE_DEFAULT,
             markdown_auto_preview: true,
             theme_family_id: "ecclesia-neutral".to_owned(),
             dark_mode: true,
+            word_wrap: false,
+            spell_check_enabled: true,
+            show_whitespaces: false,
+            show_line_numbers: true,
         }
     }
 }
@@ -141,6 +153,10 @@ mod tests {
             markdown_auto_preview: true,
             theme_family_id: "material".to_owned(),
             dark_mode: true,
+            word_wrap: true,
+            spell_check_enabled: true,
+            show_whitespaces: true,
+            show_line_numbers: true,
         };
         settings.save(&dir).expect("save settings");
         let loaded = UserSettings::load(&dir);

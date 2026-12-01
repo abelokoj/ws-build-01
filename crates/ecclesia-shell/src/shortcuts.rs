@@ -15,6 +15,7 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::commands::CommandId;
+use crate::context_menu::EditorContextMenuState;
 use crate::markdown::is_markdown_language;
 use crate::typst_assist::TypstAssistState;
 
@@ -50,6 +51,8 @@ pub(crate) struct ShortcutHandles {
     pub active_lang: Signal<SharedString>,
     pub editor_ref: ComponentRef<Editor>,
     pub quick_open: Signal<bool>,
+    pub go_to_line_open: Signal<bool>,
+    pub context_menu: Signal<EditorContextMenuState>,
     pub settings_open: Signal<bool>,
     pub summary_open: Signal<bool>,
     pub ws_popover_open: Signal<bool>,
@@ -89,11 +92,14 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "f4",
     "mod+,",
     "mod+`",
+    "mod+j",
     "mod+s",
+    "mod+shift+s",
     "mod+o",
     "mod+n",
     "mod+alt+n",
     "mod+w",
+    "mod+shift+w",
     "mod+shift+t",
     "ctrl+tab",
     "ctrl+shift+tab",
@@ -103,6 +109,19 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "mod+f9",
     "mod+f",
     "alt+mod+f",
+    "ctrl+g",
+    "alt+z",
+    "mod+alt+w",
+    "mod+alt+l",
+    "mod+alt+j",
+    "f7",
+    "shift+f7",
+    "f8",
+    "shift+f8",
+    "shift+f10",
+    "mod+shift+alt+t",
+    "mod+shift+alt+u",
+    "mod+shift+alt+l",
     "mod+1",
     "mod+2",
     "mod+3",
@@ -147,7 +166,9 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
 #[cfg(test)]
 const CHORD_SECOND_KEYS: &[&str] = &[
     "v", "mod+v", "d", "mod+d", "p", "mod+p", "e", "mod+e", "c", "mod+c", "t", "mod+t", "u",
-    "mod+u", "z", "mod+z", "s", "mod+s", "w", "mod+w", "b", "mod+b", "o", "mod+o",
+    "mod+u", "z", "mod+z", "s", "mod+s", "w", "mod+w", "b", "mod+b", "o", "mod+o", "0", "mod+0",
+    "j", "mod+j", "[", "mod+[", "]", "mod+]", "x", "mod+x", "m", "f", "mod+f", "l", "mod+l", "a",
+    "mod+a", "r", "mod+r", "i", "mod+i", "n", "mod+n",
 ];
 
 /// Registers standard VS Code + Tinymist default shortcuts on the active NSH app via
@@ -173,15 +194,18 @@ pub(crate) fn register_shell_shortcuts(
     bind("f4", CommandId::ToggleSidePanel);
     bind("mod+,", CommandId::ToggleSettingsModal);
     bind("mod+`", CommandId::ToggleTerminalDrawer);
+    bind("mod+j", CommandId::ToggleTerminalDrawer);
     bind("mod+shift+h", CommandId::ToggleStartPage);
     bind("mod+shift+c", CommandId::ToggleWordCountSummary);
 
-    // --- 2. Standard VS Code File, Tab & Editor Split Management ---
+    // --- 2. Standard VS Code File, Tab, Navigation & View Management ---
     bind("mod+s", CommandId::SaveActiveFile);
+    bind("mod+shift+s", CommandId::SaveFileAs);
     bind("mod+o", CommandId::OpenFileFromDisk);
     bind("mod+n", CommandId::NewBufferNote);
     bind("mod+alt+n", CommandId::NewBufferNote);
     bind("mod+w", CommandId::CloseActiveTab);
+    bind("mod+shift+w", CommandId::CloseAllTabs);
     bind("mod+shift+t", CommandId::RestoreLastClosed);
     bind("ctrl+tab", CommandId::CycleMruTab);
     bind("ctrl+shift+tab", CommandId::PreviousTab);
@@ -190,11 +214,29 @@ pub(crate) fn register_shell_shortcuts(
     bind("mod+\\", CommandId::CycleTileLayout);
     bind("mod+f9", CommandId::CycleTileLayout);
 
-    // Standard VS Code Find (`Ctrl+F`) & Find/Replace (`Ctrl+H` on Windows/Linux, `Alt+Cmd+F` on macOS).
+    // Standard VS Code Go to Line (`Ctrl+G`), Word Wrap (`Alt+Z`), View & Writing tools.
+    bind("ctrl+g", CommandId::OpenGoToLine);
+    bind("alt+z", CommandId::ToggleWordWrap);
+    bind("mod+alt+w", CommandId::ToggleRenderWhitespace);
+    bind("mod+alt+l", CommandId::ToggleLineNumbers);
+    bind("mod+alt+j", CommandId::JoinLines);
+    bind("f7", CommandId::ToggleSpellCheck);
+    bind("shift+f7", CommandId::NextSpellIssue);
+    bind("f8", CommandId::NextDiagnostic);
+    bind("shift+f8", CommandId::PrevDiagnostic);
+    bind("shift+f10", CommandId::OpenContextMenu);
+    bind("mod+shift+alt+t", CommandId::TransformTitleCase);
+    bind("mod+shift+alt+u", CommandId::TransformUppercase);
+    bind("mod+shift+alt+l", CommandId::TransformLowercase);
+
+    // Standard VS Code Find (`Ctrl+F`) & Find/Replace (`Ctrl+H` on Windows/Linux, `Alt+Cmd+F` on macOS),
+    // plus Windows/Linux Navigate Back/Forward (`Alt+Left` / `Alt+Right`).
     bind("mod+f", CommandId::FocusSearch);
     bind("alt+mod+f", CommandId::FocusSearch);
     if !apple_keys() {
         bind("ctrl+h", CommandId::FocusSearch);
+        bind("alt+left", CommandId::NavigateBack);
+        bind("alt+right", CommandId::NavigateForward);
     }
 
     // `Ctrl+1`..`Ctrl+9`: Switch directly to tab 1..9 in the active Workspace (VS Code default).
@@ -257,7 +299,7 @@ pub(crate) fn register_shell_shortcuts(
     on_key_with("mod+k", ALWAYS_OVERRIDE, move |_| {
         handles.chord_pending.set(true);
         handles.toast_status.set(SharedString::from(
-            "(Ctrl+K) was pressed. Waiting for second key: O Folder · V Preview · D Dark · P Pin · E PDF · C Cache · T Theme · Z Zen · B Sidebar · U Untile",
+            "(Ctrl+K) waiting: O Folder · F Close · 0/J Fold/Unfold · X Trim · M Lang · L Path · A SaveAll · V Preview · T Theme · Z Zen",
         ));
     });
 
@@ -273,6 +315,16 @@ pub(crate) fn register_shell_shortcuts(
             handles
                 .toast_status
                 .set(SharedString::from("Cancelled Ctrl+K chord"));
+            focus_editor();
+            return;
+        }
+        if handles.context_menu.with_untracked(|m| m.open) {
+            handles.context_menu.update(|m| m.open = false);
+            focus_editor();
+            return;
+        }
+        if handles.go_to_line_open.get_untracked() {
+            handles.go_to_line_open.set(false);
             focus_editor();
             return;
         }
@@ -364,6 +416,33 @@ pub(crate) fn chord_key_bindings_view(
     bind_chord("b", "mod+b", CommandId::ToggleSidePanel);
     // Standard VS Code: `Ctrl+K Ctrl+O` / `Ctrl+K O` -> Open Folder in Sidebar
     bind_chord("o", "mod+o", CommandId::OpenFolderFromDisk);
+    // Standard VS Code: `Ctrl+K Ctrl+0` / `Ctrl+K 0` -> Fold All
+    bind_chord("0", "mod+0", CommandId::FoldAll);
+    // Standard VS Code: `Ctrl+K Ctrl+J` / `Ctrl+K J` -> Unfold All
+    bind_chord("j", "mod+j", CommandId::UnfoldAll);
+    // Standard VS Code: `Ctrl+K Ctrl+[` / `Ctrl+K [` -> Fold Recursive
+    bind_chord("[", "mod+[", CommandId::FoldRecursive);
+    // Standard VS Code: `Ctrl+K Ctrl+]` / `Ctrl+K ]` -> Unfold Recursive
+    bind_chord("]", "mod+]", CommandId::UnfoldRecursive);
+    // Standard VS Code: `Ctrl+K Ctrl+X` / `Ctrl+K X` -> Trim Trailing Whitespace
+    bind_chord("x", "mod+x", CommandId::TrimTrailingWhitespace);
+    // Standard VS Code: `Ctrl+K M` / `Cmd+K M` -> Change Language Mode (plain `m` avoids macOS `Cmd+M` minimize)
+    on_key_with("m", ALWAYS_OVERRIDE, move |_| {
+        chord_pending.set(false);
+        dispatch(CommandId::ChangeLanguageMode);
+    });
+    // Standard VS Code: `Ctrl+K F` -> Close Workspace Folder
+    bind_chord("f", "mod+f", CommandId::CloseFolder);
+    // Standard VS Code: `Ctrl+K L` -> Copy Active File Path
+    bind_chord("l", "mod+l", CommandId::CopyFilePath);
+    // Standard VS Code: `Ctrl+K A` -> Save All Modified Files
+    bind_chord("a", "mod+a", CommandId::SaveAllFiles);
+    // `Ctrl+K R` -> Toggle Render Whitespace
+    bind_chord("r", "mod+r", CommandId::ToggleRenderWhitespace);
+    // `Ctrl+K I` -> Toggle Line Numbers
+    bind_chord("i", "mod+i", CommandId::ToggleLineNumbers);
+    // `Ctrl+K N` -> Toggle Word Wrap
+    bind_chord("n", "mod+n", CommandId::ToggleWordWrap);
 
     // Zero-size invisible anchor keeping the chord owner alive while `chord_pending == true`.
     view().w(px(0.0)).h(px(0.0))

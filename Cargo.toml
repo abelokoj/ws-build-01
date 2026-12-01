@@ -37,7 +37,7 @@ private_interfaces = "deny"
 [workspace.dependencies]
 # Native Shell (NSH 0.7.2, local source checkout aligned with C:\dev\nsh)
 nsh-core = { path = "../nsh-src/crates/nsh-core", features = ["svg"] }
-nsh-base = { path = "../nsh-src/crates/nsh-base", default-features = false, features = ["editor", "term", "math"] }
+nsh-base = { path = "../nsh-src/crates/nsh-base", default-features = false, features = ["editor", "math"] }
 nsh-engine = { path = "../nsh-src/crates/nsh-engine", default-features = false }
 nsh-testing = { path = "../nsh-src/crates/nsh-testing", default-features = false }
 nsh-platform-windows = { path = "../nsh-src/crates/nsh-platform-windows", default-features = false, features = ["svg"] }

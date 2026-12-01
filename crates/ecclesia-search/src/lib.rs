@@ -11,6 +11,8 @@ pub mod hex_inspector;
 pub mod line_ops;
 pub mod macro_rec;
 pub mod mark_style;
+pub mod spellcheck;
+pub mod text_tools;
 pub mod transforms;
 
 pub use column_editor::{ColumnSpec, Padding, Radix, apply_column_edit, preview_column_values};
@@ -33,6 +35,12 @@ pub use macro_rec::{
     MacroPlayCount, MacroRecorder, MacroStep, RecordedMacro, RecorderState, replay_steps,
 };
 pub use mark_style::{BookmarkSet, StyleSlot, StyleTokenManager, StyleTokenRule, StyleTokenSpan};
+pub use spellcheck::{SpellChecker, SpellIssue, WordSpanAtCursor};
+pub use text_tools::{
+    TextStats, collapse_whitespace, compute_text_stats, extract_emails, extract_urls, number_lines,
+    reverse_characters, rot13, slugify, smart_quotes, smart_title_case, straighten_quotes,
+    toggle_bullet_lines, toggle_quote_lines,
+};
 pub use transforms::{
     Base64Variant, CaseKind, HashAlgo, HexCase, JwtInspection, TransformError, base64_decode,
     base64_encode, compute_hash, format_json, hex_decode, hex_encode, html_escape, html_unescape,

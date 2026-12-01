@@ -7,7 +7,9 @@
 //! - Maps all 169 `TokenType` variants onto NSH's `EditorToken` palette.
 //! - Exposes `pygments-rs`'s 14 pure-text formatters (`html`, `svg`, `latex`, `rtf`, `terminal16m`, etc.).
 
+use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use nsh_base::editor::{
@@ -347,8 +349,37 @@ pub fn detect_language(filename: Option<&str>, content: &str) -> Option<&'static
     None
 }
 
-/// Registers every Pygments 2.19.2 language & highlighter into the active NSH engine so
-/// `nsh_base::editor` highlights all 597 languages natively.
+/// Tracks language aliases already registered with NSH so we register Pygments lexers lazily on
+/// demand instead of allocating 1,200 closures and faulting in all 609 lexer tables on startup.
+static REGISTERED_HIGHLIGHTERS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Registers the Pygments highlighter for `language_alias` on demand (O(1) no-op if already
+/// registered). Preserves full support for all 597+ Pygments languages with near-zero startup RAM.
+pub fn ensure_pygments_highlighter(language_alias: &str) {
+    let key = language_alias.trim().to_ascii_lowercase();
+    if key.is_empty() || key == "text" || key == "plaintext" {
+        return;
+    }
+    if let Ok(mut guard) = REGISTERED_HIGHLIGHTERS.lock() {
+        if guard.contains(&key) {
+            return;
+        }
+        if let Some(lexer) = pygments_rs::lexer_by_name(&key) {
+            let primary = lexer.aliases().first().copied().unwrap_or(lexer.name());
+            register_highlighter(&key, move || Box::new(PygmentsHighlighter::new(lexer)));
+            guard.insert(key.clone());
+            let primary_lower = primary.to_ascii_lowercase();
+            if primary_lower != key && guard.insert(primary_lower) {
+                register_highlighter(primary, move || Box::new(PygmentsHighlighter::new(lexer)));
+            }
+        }
+    }
+}
+
+/// Registers Ecclesia's native Typst language metadata and starter `"rust"` highlighter without
+/// eagerly allocating closures for all 609 Pygments languages on startup. Additional languages are
+/// registered lazily via [`ensure_pygments_highlighter`] the instant a buffer uses them.
 pub fn register_all_pygments_languages() {
     static TYPST_LANG: EditorLanguage = EditorLanguage::new("Typst")
         .aliases(&["typst", "typ"])
@@ -358,17 +389,7 @@ pub fn register_all_pygments_languages() {
         .tab_size(2);
 
     register_language(&TYPST_LANG);
-
-    for lexer in pygments_rs::all_lexers() {
-        let name = lexer.name();
-        let primary_alias = lexer.aliases().first().copied().unwrap_or(name);
-        register_highlighter(primary_alias, move || {
-            Box::new(PygmentsHighlighter::new(lexer))
-        });
-        if !name.eq_ignore_ascii_case(primary_alias) {
-            register_highlighter(name, move || Box::new(PygmentsHighlighter::new(lexer)));
-        }
-    }
+    ensure_pygments_highlighter("rust");
 }
 
 /// Exports `code` using any of `pygments-rs`'s 14 pure-text formatters (`html`, `svg`, `latex`,

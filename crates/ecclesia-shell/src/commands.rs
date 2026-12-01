@@ -110,16 +110,120 @@ pub enum CommandId {
     OpenPythonSample,
     /// Toggle `oil.nvim` editable directory buffer.
     OpenOilDirectory,
-    /// Sort lines ascending in the active buffer (Notepad++ Line Ops).
+    /// Sort lines ascending in the active buffer or selection (Notepad++ Line Ops).
     SortLinesAscending,
-    /// Remove duplicate lines in the active buffer (Notepad++ Line Ops).
+    /// Sort lines descending in the active buffer or selection.
+    SortLinesDescending,
+    /// Sort lines numerically ascending in the active buffer or selection.
+    SortLinesNumeric,
+    /// Remove duplicate lines in the active buffer or selection.
     DeduplicateLines,
-    /// Trim trailing whitespace across the active buffer.
+    /// Remove empty lines in the active buffer or selection.
+    RemoveEmptyLines,
+    /// Reverse line order in the active buffer or selection.
+    ReverseLines,
+    /// Join selected lines (or current + next line) into a single line (`Ctrl+Alt+J`).
+    JoinLines,
+    /// Word-wrap lines to 80 columns in the active buffer or selection.
+    WrapLines80,
+    /// Trim trailing whitespace across the active buffer or selection (`Ctrl+K X`).
     TrimTrailingWhitespace,
-    /// Format active buffer as pretty JSON (zero-dep Notepad++ tool).
+    /// Collapse consecutive spaces/tabs into a single space.
+    CollapseWhitespace,
+    /// Prepend sequential line numbers (`1. `, `2. `, ...).
+    NumberLines,
+    /// Toggle Markdown bullet prefix (`- `) on lines.
+    ToggleBulletLines,
+    /// Toggle Markdown blockquote prefix (`> `) on lines.
+    ToggleQuoteLines,
+    /// Convert straight quotes to typographic smart curly quotes.
+    SmartQuotes,
+    /// Convert typographic curly quotes back to straight ASCII quotes.
+    StraightenQuotes,
+    /// Convert text to a URL-friendly slug (`hello-world`).
+    SlugifyText,
+    /// Convert selection or buffer to Smart AP/Chicago Title Case (`Ctrl+Shift+Alt+T`).
+    TransformTitleCase,
+    /// Convert selection or buffer to UPPERCASE (`Ctrl+Shift+Alt+U`).
+    TransformUppercase,
+    /// Convert selection or buffer to lowercase (`Ctrl+Shift+Alt+L`).
+    TransformLowercase,
+    /// Convert selection or buffer to Sentence case.
+    TransformSentenceCase,
+    /// Convert selection or buffer to camelCase.
+    TransformCamelCase,
+    /// Convert selection or buffer to PascalCase.
+    TransformPascalCase,
+    /// Convert selection or buffer to snake_case.
+    TransformSnakeCase,
+    /// Convert selection or buffer to kebab-case.
+    TransformKebabCase,
+    /// Convert selection or buffer to CONSTANT_CASE.
+    TransformConstantCase,
+    /// Invert character case in selection or buffer.
+    TransformInvertCase,
+    /// Format active buffer or selection as pretty JSON (zero-dep Notepad++ tool).
     FormatJsonBuffer,
+    /// Minify active buffer or selection JSON.
+    MinifyJsonBuffer,
+    /// Base64-encode selection or buffer.
+    Base64EncodeText,
+    /// Base64-decode selection or buffer.
+    Base64DecodeText,
+    /// URL percent-encode selection or buffer.
+    UrlEncodeText,
+    /// URL percent-decode selection or buffer.
+    UrlDecodeText,
+    /// HTML-escape selection or buffer (`<`, `>`, `&`, `"`).
+    HtmlEscapeText,
+    /// HTML-unescape selection or buffer.
+    HtmlUnescapeText,
+    /// Compute SHA-256 hash of selection or buffer.
+    Sha256HashText,
     /// Inspect active buffer in Hex Inspector view.
     ToggleHexView,
+    /// Toggle editor Soft Word Wrap (`Alt+Z`).
+    ToggleWordWrap,
+    /// Toggle rendering visible whitespace characters (`Ctrl+Alt+W` / `Ctrl+K R`).
+    ToggleRenderWhitespace,
+    /// Toggle gutter line numbers (`Ctrl+Alt+L` / `Ctrl+K I`).
+    ToggleLineNumbers,
+    /// Toggle offline live spell checking (`F7`).
+    ToggleSpellCheck,
+    /// Jump to and select the next spelling issue (`Shift+F7`).
+    NextSpellIssue,
+    /// Jump to the next editor diagnostic (Typst or Spell Check, `F8`).
+    NextDiagnostic,
+    /// Jump to the previous editor diagnostic (`Shift+F8`).
+    PrevDiagnostic,
+    /// Open Go to Line / Column modal (`Ctrl+G`).
+    OpenGoToLine,
+    /// Open the editor right-click context menu at the caret (`Shift+F10`).
+    OpenContextMenu,
+    /// Save the active buffer to a new disk path via Save As dialog (`Ctrl+Shift+S`).
+    SaveFileAs,
+    /// Save all modified disk-backed tabs atomically (`Ctrl+K A`).
+    SaveAllFiles,
+    /// Close all non-pinned tabs in the active Workspace (`Ctrl+Shift+W`).
+    CloseAllTabs,
+    /// Fold all collapsible blocks in the active editor (`Ctrl+K 0`).
+    FoldAll,
+    /// Unfold all folded blocks in the active editor (`Ctrl+K J`).
+    UnfoldAll,
+    /// Fold recursively at the caret (`Ctrl+K [`).
+    FoldRecursive,
+    /// Unfold recursively at the caret (`Ctrl+K ]`).
+    UnfoldRecursive,
+    /// Copy the active file's full path (or tab title) to the clipboard (`Ctrl+K L`).
+    CopyFilePath,
+    /// Close the opened folder and reset the Explorer sidebar (`Ctrl+K F`).
+    CloseFolder,
+    /// Cycle active tab syntax highlighting language mode (`Ctrl+K M`).
+    ChangeLanguageMode,
+    /// Navigate back in tab history (`Alt+Left`).
+    NavigateBack,
+    /// Navigate forward in tab history (`Alt+Right`).
+    NavigateForward,
     /// Focus Explorer panel (`Ctrl+Shift+E`).
     FocusExplorer,
     /// Focus Search & Notepad++ Tools panel (`Ctrl+Shift+F`).
@@ -511,27 +615,339 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: CommandId::SortLinesAscending,
-        title: "Sort Lines Ascending (Notepad++)",
+        title: "Sort Lines Ascending (A → Z)",
+        category: "Line Ops",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::SortLinesDescending,
+        title: "Sort Lines Descending (Z → A)",
+        category: "Line Ops",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::SortLinesNumeric,
+        title: "Sort Lines Numerically",
         category: "Line Ops",
         shortcut: "",
     },
     CommandSpec {
         id: CommandId::DeduplicateLines,
-        title: "Remove Duplicate Lines (Notepad++)",
+        title: "Remove Duplicate Lines",
         category: "Line Ops",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::RemoveEmptyLines,
+        title: "Remove Empty Lines",
+        category: "Line Ops",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ReverseLines,
+        title: "Reverse Line Order",
+        category: "Line Ops",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::JoinLines,
+        title: "Join Lines",
+        category: "Line Ops",
+        shortcut: "Ctrl+Alt+J",
+    },
+    CommandSpec {
+        id: CommandId::WrapLines80,
+        title: "Wrap Lines at 80 Columns",
+        category: "Writing",
         shortcut: "",
     },
     CommandSpec {
         id: CommandId::TrimTrailingWhitespace,
         title: "Trim Trailing Whitespace",
         category: "Line Ops",
+        shortcut: "Ctrl+K X",
+    },
+    CommandSpec {
+        id: CommandId::CollapseWhitespace,
+        title: "Collapse Multiple Spaces",
+        category: "Writing",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::NumberLines,
+        title: "Number Lines (1. 2. 3.)",
+        category: "Writing",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleBulletLines,
+        title: "Toggle Bullet List (- )",
+        category: "Writing",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleQuoteLines,
+        title: "Toggle Blockquote (> )",
+        category: "Writing",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::SmartQuotes,
+        title: "Convert to Smart Curly Quotes",
+        category: "Writing",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::StraightenQuotes,
+        title: "Straighten Curly Quotes",
+        category: "Writing",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::SlugifyText,
+        title: "Slugify Text (url-friendly)",
+        category: "Transform",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TransformTitleCase,
+        title: "Transform to Title Case (Smart AP/Chicago)",
+        category: "Case",
+        shortcut: "Ctrl+Shift+Alt+T",
+    },
+    CommandSpec {
+        id: CommandId::TransformUppercase,
+        title: "Transform to UPPERCASE",
+        category: "Case",
+        shortcut: "Ctrl+Shift+Alt+U",
+    },
+    CommandSpec {
+        id: CommandId::TransformLowercase,
+        title: "Transform to lowercase",
+        category: "Case",
+        shortcut: "Ctrl+Shift+Alt+L",
+    },
+    CommandSpec {
+        id: CommandId::TransformSentenceCase,
+        title: "Transform to Sentence case",
+        category: "Case",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TransformCamelCase,
+        title: "Transform to camelCase",
+        category: "Case",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TransformPascalCase,
+        title: "Transform to PascalCase",
+        category: "Case",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TransformSnakeCase,
+        title: "Transform to snake_case",
+        category: "Case",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TransformKebabCase,
+        title: "Transform to kebab-case",
+        category: "Case",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TransformConstantCase,
+        title: "Transform to CONSTANT_CASE",
+        category: "Case",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TransformInvertCase,
+        title: "Invert Case",
+        category: "Case",
         shortcut: "",
     },
     CommandSpec {
         id: CommandId::FormatJsonBuffer,
-        title: "Format Buffer as Pretty JSON",
+        title: "Format JSON (Pretty)",
         category: "Transform",
         shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::MinifyJsonBuffer,
+        title: "Minify JSON",
+        category: "Transform",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::Base64EncodeText,
+        title: "Base64 Encode",
+        category: "Encode",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::Base64DecodeText,
+        title: "Base64 Decode",
+        category: "Encode",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::UrlEncodeText,
+        title: "URL Encode",
+        category: "Encode",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::UrlDecodeText,
+        title: "URL Decode",
+        category: "Encode",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::HtmlEscapeText,
+        title: "HTML Escape",
+        category: "Encode",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::HtmlUnescapeText,
+        title: "HTML Unescape",
+        category: "Encode",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::Sha256HashText,
+        title: "Compute SHA-256 Hash",
+        category: "Hash",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleWordWrap,
+        title: "View: Toggle Word Wrap",
+        category: "View",
+        shortcut: "Alt+Z",
+    },
+    CommandSpec {
+        id: CommandId::ToggleRenderWhitespace,
+        title: "View: Toggle Render Whitespace",
+        category: "View",
+        shortcut: "Ctrl+Alt+W",
+    },
+    CommandSpec {
+        id: CommandId::ToggleLineNumbers,
+        title: "View: Toggle Line Numbers",
+        category: "View",
+        shortcut: "Ctrl+Alt+L",
+    },
+    CommandSpec {
+        id: CommandId::ToggleSpellCheck,
+        title: "Writing: Toggle Offline Spell Check",
+        category: "Writing",
+        shortcut: "F7",
+    },
+    CommandSpec {
+        id: CommandId::NextSpellIssue,
+        title: "Writing: Jump to Next Spelling Issue",
+        category: "Writing",
+        shortcut: "Shift+F7",
+    },
+    CommandSpec {
+        id: CommandId::NextDiagnostic,
+        title: "Go to Next Problem / Diagnostic",
+        category: "Navigation",
+        shortcut: "F8",
+    },
+    CommandSpec {
+        id: CommandId::PrevDiagnostic,
+        title: "Go to Previous Problem / Diagnostic",
+        category: "Navigation",
+        shortcut: "Shift+F8",
+    },
+    CommandSpec {
+        id: CommandId::OpenGoToLine,
+        title: "Go to Line / Column...",
+        category: "Navigation",
+        shortcut: "Ctrl+G",
+    },
+    CommandSpec {
+        id: CommandId::OpenContextMenu,
+        title: "Open Editor Context Menu",
+        category: "Edit",
+        shortcut: "Shift+F10",
+    },
+    CommandSpec {
+        id: CommandId::SaveFileAs,
+        title: "File: Save As...",
+        category: "File",
+        shortcut: "Ctrl+Shift+S",
+    },
+    CommandSpec {
+        id: CommandId::SaveAllFiles,
+        title: "File: Save All Modified Files",
+        category: "File",
+        shortcut: "Ctrl+K A",
+    },
+    CommandSpec {
+        id: CommandId::CloseAllTabs,
+        title: "Close All Tabs in Workspace",
+        category: "Tabs",
+        shortcut: "Ctrl+Shift+W",
+    },
+    CommandSpec {
+        id: CommandId::FoldAll,
+        title: "Fold All Regions",
+        category: "Folding",
+        shortcut: "Ctrl+K 0",
+    },
+    CommandSpec {
+        id: CommandId::UnfoldAll,
+        title: "Unfold All Regions",
+        category: "Folding",
+        shortcut: "Ctrl+K J",
+    },
+    CommandSpec {
+        id: CommandId::FoldRecursive,
+        title: "Fold Recursively at Cursor",
+        category: "Folding",
+        shortcut: "Ctrl+K [",
+    },
+    CommandSpec {
+        id: CommandId::UnfoldRecursive,
+        title: "Unfold Recursively at Cursor",
+        category: "Folding",
+        shortcut: "Ctrl+K ]",
+    },
+    CommandSpec {
+        id: CommandId::CopyFilePath,
+        title: "Copy Path of Active File",
+        category: "File",
+        shortcut: "Ctrl+K L",
+    },
+    CommandSpec {
+        id: CommandId::CloseFolder,
+        title: "Close Workspace Folder",
+        category: "File",
+        shortcut: "Ctrl+K F",
+    },
+    CommandSpec {
+        id: CommandId::ChangeLanguageMode,
+        title: "Change Language Mode",
+        category: "Editor",
+        shortcut: "Ctrl+K M",
+    },
+    CommandSpec {
+        id: CommandId::NavigateBack,
+        title: "Navigate Back in Tab History",
+        category: "Navigation",
+        shortcut: "Alt+Left",
+    },
+    CommandSpec {
+        id: CommandId::NavigateForward,
+        title: "Navigate Forward in Tab History",
+        category: "Navigation",
+        shortcut: "Alt+Right",
     },
     CommandSpec {
         id: CommandId::ToggleHexView,
@@ -605,6 +1021,25 @@ pub fn eval_quick_input(input: &str) -> Option<QuickEval> {
         }
     }
     None
+}
+
+/// Parses a VS Code-style Go-to-Line query (`"42"`, `":42"`, `"42:10"`, `"42,10"`) into
+/// zero-based `(line, column)` coordinates.
+#[must_use]
+pub fn parse_go_to_line_query(input: &str) -> Option<(u32, u32)> {
+    let trimmed = input.trim().trim_start_matches(':').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((line_part, col_part)) = trimmed.split_once(':').or_else(|| trimmed.split_once(','))
+    {
+        let line_1 = line_part.trim().parse::<u32>().ok()?;
+        let col_1 = col_part.trim().parse::<u32>().unwrap_or(1);
+        Some((line_1.saturating_sub(1), col_1.saturating_sub(1)))
+    } else {
+        let line_1 = trimmed.parse::<u32>().ok()?;
+        Some((line_1.saturating_sub(1), 0))
+    }
 }
 
 const MAX_CALC_DEPTH: usize = 64;

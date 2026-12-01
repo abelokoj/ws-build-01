@@ -5,9 +5,7 @@ use std::path::PathBuf;
 
 use ecclesia_modal::InputProfile;
 use ecclesia_search::{
-    CaseKind, DuplicateMode, HashAlgo, SearchMode, SearchOptions, SortKind, SortOrder, TrimSide,
-    base64_encode, compute_hash, find_matches, format_json, remove_duplicate_lines, sort_lines,
-    transform_case, trim_whitespace,
+    HashAlgo, SearchMode, SearchOptions, SpellIssue, compute_hash, find_matches,
 };
 use ecclesia_syntax::{
     WordGoal, analyze_prose, compute_fold_ranges, extract_outline, find_rainbow_brackets,
@@ -50,6 +48,8 @@ pub(crate) struct PanelContext {
     pub buffer_text: Signal<String>,
     pub active_lang: Signal<SharedString>,
     pub rope_state: Signal<Rope>,
+    pub spell_check_enabled: Signal<bool>,
+    pub spell_rev: Signal<u64>,
     pub typst_studio: TypstStudioContext,
 }
 
@@ -61,6 +61,8 @@ pub(crate) fn side_panel_drawer(
     dispatch: impl Fn(CommandId) + Copy + 'static,
     on_apply_buffer: impl Fn(String, &'static str) + Copy + 'static,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
+    on_fix_spelling: impl Fn(SpellIssue, String) + Copy + 'static,
+    on_add_dict_word: impl Fn(String) + Copy + 'static,
     on_typst_export: impl Fn(TypstExportAction) + Copy + 'static,
     on_refresh_fonts: impl Fn() + Copy + 'static,
     on_open_note: impl Fn(NoteSummaryItem) + Copy + 'static,
@@ -136,7 +138,9 @@ pub(crate) fn side_panel_drawer(
                         move || cx_body.active_panel.get() == Some(SidePanel::Search),
                         {
                             let cx = cx_body;
-                            move || search_tools_panel(cx, dispatch, on_apply_buffer)
+                            move || {
+                                search_tools_panel(cx, dispatch, on_fix_spelling, on_add_dict_word)
+                            }
                         },
                     ))
                     .child(when(
@@ -585,10 +589,14 @@ fn buffer_notes_panel(
 fn search_tools_panel(
     cx: PanelContext,
     dispatch: impl Fn(CommandId) + Copy + 'static,
-    on_apply_buffer: impl Fn(String, &'static str) + Copy + 'static,
+    on_fix_spelling: impl Fn(SpellIssue, String) + Copy + 'static,
+    on_add_dict_word: impl Fn(String) + Copy + 'static,
 ) -> impl IntoElement {
     let find_q = cx.find_query;
     let buf = cx.buffer_text;
+    let services = cx.services;
+    let spell_enabled = cx.spell_check_enabled;
+    let spell_rev = cx.spell_rev;
 
     view()
         .flex_col()
@@ -620,64 +628,163 @@ fn search_tools_panel(
                 |m| format!("{} regex hit(s)", m.len()),
             )
         }))
-        .child(section_label("NOTEPAD++ LINE OPERATIONS"))
+        .child(section_label("OFFLINE SPELL CHECK (F7)"))
         .child(sidebar_button(
-            "Sort Lines Ascending",
-            ButtonVariant::Ghost,
             move || {
-                let next = sort_lines(
-                    &buf.get_untracked(),
-                    SortKind::Natural,
-                    SortOrder::Ascending,
-                );
-                on_apply_buffer(next, "Sorted lines naturally (ascending)");
+                if spell_enabled.get() {
+                    "Spell Check: Enabled (F7)"
+                } else {
+                    "Spell Check: Disabled (F7)"
+                }
             },
+            ButtonVariant::Secondary,
+            move || dispatch(CommandId::ToggleSpellCheck),
+        ))
+        .child(when(
+            move || spell_enabled.get(),
+            move || {
+                view().flex_col().gap_1().child(each(
+                    move || {
+                        let _ = spell_rev.get();
+                        let txt = buf.get();
+                        if txt.len() > 250_000 {
+                            return Vec::new();
+                        }
+                        services.with(|s| s.spell_checker.check_text(&txt, 16))
+                    },
+                    |iss| format!("{}:{}:{}", iss.line, iss.start_col, iss.word),
+                    move |iss_sig, _idx| {
+                        let iss = iss_sig.get_untracked();
+                        let top_suggestion = iss.suggestions.first().cloned();
+                        let word_for_add = iss.word.clone();
+                        let header = format!("L{}: \"{}\"", iss.line + 1, iss.word);
+                        let mut row = view()
+                            .flex_col()
+                            .gap_1()
+                            .p(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(move || theme().background)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .child(
+                                text(header)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground),
+                            );
+                        let mut actions = view().flex_row().gap_1().items_center();
+                        if let Some(sug) = top_suggestion {
+                            let iss_fix = iss.clone();
+                            let sug_label = format!("→ {sug}");
+                            actions = actions.child(action_button(
+                                sug_label,
+                                ButtonVariant::Primary,
+                                move || on_fix_spelling(iss_fix.clone(), sug.clone()),
+                            ));
+                        }
+                        actions = actions.child(action_button(
+                            "+ Dict",
+                            ButtonVariant::Ghost,
+                            move || on_add_dict_word(word_for_add.clone()),
+                        ));
+                        row = row.child(actions);
+                        row
+                    },
+                ))
+            },
+        ))
+        .child(section_label("CONVERT CASE (SELECTION OR BUFFER)"))
+        .child(sidebar_button(
+            "Title Case (Smart AP/Chicago)",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::TransformTitleCase),
+        ))
+        .child(sidebar_button(
+            "UPPERCASE",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::TransformUppercase),
+        ))
+        .child(sidebar_button(
+            "lowercase",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::TransformLowercase),
+        ))
+        .child(sidebar_button(
+            "Sentence case",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::TransformSentenceCase),
+        ))
+        .child(sidebar_button(
+            "camelCase / snake_case / kebab-case",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::TransformSnakeCase),
+        ))
+        .child(section_label("WRITING & LINE OPERATIONS"))
+        .child(sidebar_button(
+            "Sort Lines Ascending (A → Z)",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::SortLinesAscending),
         ))
         .child(sidebar_button(
             "Remove Duplicate Lines",
             ButtonVariant::Ghost,
-            move || {
-                let next =
-                    remove_duplicate_lines(&buf.get_untracked(), DuplicateMode::AllPreservingOrder);
-                on_apply_buffer(next, "Removed duplicate lines");
-            },
+            move || dispatch(CommandId::DeduplicateLines),
         ))
         .child(sidebar_button(
-            "Trim Trailing Whitespace",
+            "Remove Empty Lines",
             ButtonVariant::Ghost,
-            move || {
-                let next = trim_whitespace(&buf.get_untracked(), TrimSide::Trailing);
-                on_apply_buffer(next, "Trimmed trailing whitespace");
-            },
+            move || dispatch(CommandId::RemoveEmptyLines),
         ))
-        .child(section_label("TRANSFORMS, ENCODERS & HEX"))
         .child(sidebar_button(
-            "UPPERCASE Buffer",
+            "Join Lines (Ctrl+Alt+J)",
             ButtonVariant::Ghost,
-            move || {
-                let next = transform_case(&buf.get_untracked(), CaseKind::Upper);
-                on_apply_buffer(next, "Transformed buffer to UPPERCASE");
-            },
+            move || dispatch(CommandId::JoinLines),
         ))
+        .child(sidebar_button(
+            "Wrap Lines at 80 Columns",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::WrapLines80),
+        ))
+        .child(sidebar_button(
+            "Trim Trailing Whitespace (Ctrl+K X)",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::TrimTrailingWhitespace),
+        ))
+        .child(sidebar_button(
+            "Smart Curly Quotes (“ ”)",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::SmartQuotes),
+        ))
+        .child(sidebar_button(
+            "Number Lines (1. 2. 3.)",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::NumberLines),
+        ))
+        .child(sidebar_button(
+            "Toggle Bullet List (- )",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::ToggleBulletLines),
+        ))
+        .child(sidebar_button(
+            "Slugify (url-friendly)",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::SlugifyText),
+        ))
+        .child(section_label("ENCODE, FORMAT & HEX"))
         .child(sidebar_button(
             "Pretty Format JSON",
             ButtonVariant::Ghost,
-            move || {
-                if let Ok(formatted) = format_json(&buf.get_untracked(), 2) {
-                    on_apply_buffer(formatted, "Formatted JSON (2-space indent)");
-                }
-            },
+            move || dispatch(CommandId::FormatJsonBuffer),
         ))
         .child(sidebar_button(
-            "Base64 Encode Buffer",
+            "Base64 Encode",
             ButtonVariant::Ghost,
-            move || {
-                let encoded = base64_encode(
-                    buf.get_untracked().as_bytes(),
-                    ecclesia_search::Base64Variant::Standard,
-                );
-                on_apply_buffer(encoded, "Base64-encoded active buffer");
-            },
+            move || dispatch(CommandId::Base64EncodeText),
+        ))
+        .child(sidebar_button(
+            "URL Encode",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::UrlEncodeText),
         ))
         .child(sidebar_button(
             "Open Hex Data Inspector",
@@ -1028,6 +1135,7 @@ pub(crate) fn flush_live_buffer_to_workbench(cx: &PanelContext) {
 /// so keyed `editor()` remounts and tab-switch effects immediately observe the new buffer.
 pub(crate) fn sync_active_tab_into_signals(cx: &PanelContext) {
     if let Some(tab) = cx.wb.with(|w| w.active_tab().cloned()) {
+        ecclesia_editor::ensure_pygments_highlighter(&tab.language);
         cx.buffer_text.set(tab.content.clone());
         cx.rope_state.set(Rope::from_text(&tab.content));
         cx.active_lang.set(SharedString::from(tab.language));

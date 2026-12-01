@@ -5,6 +5,7 @@
 //! DAP Debugger, Integrated Terminal, Remote Dev, Workspace Trust/Vault, Extensions/Emmet).
 
 pub mod commands;
+mod context_menu;
 pub mod file_drop;
 pub mod markdown;
 pub mod panels;
@@ -22,13 +23,21 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use commands::{CommandId, eval_quick_input, filter_commands};
-use ecclesia_editor::{DocumentMetrics, register_all_pygments_languages};
+use commands::{CommandId, eval_quick_input, filter_commands, parse_go_to_line_query};
+use context_menu::{ContextMenuAction, EditorContextMenuState, editor_context_menu_view};
+use ecclesia_editor::{
+    DocumentMetrics, ensure_pygments_highlighter, register_all_pygments_languages,
+};
 use ecclesia_modal::InputProfile;
 use ecclesia_net::NetworkMode;
 use ecclesia_search::{
-    BytesPerRow, DuplicateMode, SortKind, SortOrder, TrimSide, format_hex_dump, format_json,
-    remove_duplicate_lines, sort_lines, trim_whitespace,
+    Base64Variant, BytesPerRow, CaseKind, DuplicateMode, EmptyMode, HashAlgo, SortKind, SortOrder,
+    SpellChecker, SpellIssue, TrimSide, WordSpanAtCursor, base64_decode, base64_encode,
+    collapse_whitespace, compute_hash, compute_text_stats, format_hex_dump, format_json,
+    html_escape, html_unescape, join_lines, minify_json, number_lines, remove_duplicate_lines,
+    remove_empty_lines, reverse_lines, slugify, smart_quotes, smart_title_case, sort_lines,
+    split_lines_at_width, straighten_quotes, toggle_bullet_lines, toggle_quote_lines,
+    transform_case, trim_whitespace, url_decode, url_encode,
 };
 use ecclesia_syntax::{analyze_prose, compute_breadcrumbs, extract_outline};
 use ecclesia_text::{Rope, decode_bytes};
@@ -49,10 +58,13 @@ use markdown::{
     MARKDOWN_SAMPLE, MarkdownViewMode, is_markdown_language, markdown_preview_pane,
     toggle_markdown_task,
 };
-use nsh_base::editor::{EditorCompletionItem, EditorCompletionKind, EditorCompletionRequest};
+use nsh_base::editor::{
+    EditorCompletionItem, EditorCompletionKind, EditorCompletionRequest, EditorEdit,
+};
 use nsh_base::{
-    Editor, EditorApi, EditorDiagnostic, EditorDiagnosticSeverity, EditorPosition, EditorRange,
-    button, editor, theme, title_bar,
+    Editor, EditorApi, EditorCommand, EditorContextMenuEvent, EditorDiagnostic,
+    EditorDiagnosticSeverity, EditorPosition, EditorRange, EditorSelection, button, editor, theme,
+    title_bar,
 };
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
@@ -163,6 +175,19 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let family_idx = signal(initial_family_idx);
     let quick_open = signal(false);
     let quick_query = signal(String::new());
+    let go_to_line_open = signal(false);
+    let go_to_line_query = signal(String::new());
+    let context_menu = signal(EditorContextMenuState::default());
+    let word_wrap = signal(services.with(|s| s.user_settings.word_wrap));
+    let spell_check_enabled = signal(services.with(|s| s.user_settings.spell_check_enabled));
+    let show_whitespaces = signal(services.with(|s| s.user_settings.show_whitespaces));
+    let show_line_numbers = signal(services.with(|s| s.user_settings.show_line_numbers));
+    let spell_rev = signal(0_u64);
+    let selected_text_sig = signal(String::new());
+    let diag_cursor_idx = signal(0_usize);
+    let spell_cursor_idx = signal(0_usize);
+    let nav_back = signal(Vec::<workbench::TabId>::new());
+    let nav_forward = signal(Vec::<workbench::TabId>::new());
     let ws_popover_open = signal(false);
     let summary_open = signal(false);
     let break_mode = signal(false);
@@ -229,6 +254,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 let lang = ecclesia_editor::detect_language(Some(&title), &decoded)
                     .unwrap_or("text")
                     .to_owned();
+                ensure_pygments_highlighter(&lang);
                 let is_typst = lang == "typst";
                 wb.update(|w| {
                     w.open_tab(
@@ -281,6 +307,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let lang = active_lang.get();
         rope_state.with(|r| analyze_prose(r, lang.as_str(), None))
     });
+    let doc_text_stats = computed(move || buffer_text.with(|txt| compute_text_stats(txt)));
+    let selection_stats = computed(move || selected_text_sig.with(|sel| compute_text_stats(sel)));
+    let live_spell_issues = computed(move || {
+        let _ = spell_rev.get();
+        if !spell_check_enabled.get() {
+            return Vec::<SpellIssue>::new();
+        }
+        buffer_text.with(|txt| {
+            if txt.len() > 250_000 {
+                return Vec::new();
+            }
+            services.with(|s| s.spell_checker.check_text(txt, 120))
+        })
+    });
 
     let typst_studio_cx = TypstStudioContext {
         buffer_text,
@@ -319,6 +359,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         buffer_text,
         active_lang,
         rope_state,
+        spell_check_enabled,
+        spell_rev,
         typst_studio: typst_studio_cx,
     };
 
@@ -443,12 +485,32 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let svc = services;
         toast_status.set(SharedString::from("Scanning Typst fonts..."));
         spawn(async move {
-            let fonts = svc.with(|s| s.query_typst_fonts());
+            let fonts = svc.with_mut(|mut s| s.query_typst_fonts());
             let count = fonts.len();
             typst_available_fonts.set(fonts);
             toast_status.set(SharedString::from(format!(
                 "Loaded {count} Typst font family(ies)"
             )));
+        });
+    };
+
+    let sync_typst_toolchain_state = move || {
+        let (det_typst, det_tinymist, pid) = services.with_mut(|mut s| s.ensure_typst_toolchain());
+        typst_live.update(|st| {
+            st.detected_typst = det_typst;
+            st.detected_tinymist = det_tinymist;
+            st.tinymist_pid = pid;
+        });
+    };
+
+    let persist_editor_prefs = move || {
+        services.with_mut(|mut s| {
+            s.save_editor_preferences(
+                word_wrap.get_untracked(),
+                spell_check_enabled.get_untracked(),
+                show_whitespaces.get_untracked(),
+                show_line_numbers.get_untracked(),
+            );
         });
     };
 
@@ -585,6 +647,152 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
+    // Selection-aware transform: replaces ONLY the selected text (as a single undoable edit)
+    // when text is selected; otherwise transforms the entire active buffer cleanly.
+    let apply_selection_or_buffer = move |transform: fn(&str) -> String, status: &'static str| {
+        if let Some(api) = editor_ref.api::<EditorApi>() {
+            let sel = api.selected_text();
+            if !sel.is_empty() {
+                let replaced = transform(&sel);
+                api.insert(replaced);
+                let updated = api.value();
+                selected_text_sig.set(String::new());
+                on_editor_text_changed(updated, status);
+                return;
+            }
+        }
+        let next = transform(&buffer_text.get_untracked());
+        apply_buffer_edit(next, status);
+    };
+
+    let apply_selection_or_buffer_result =
+        move |transform: fn(&str) -> Result<String, &'static str>, status: &'static str| {
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                let sel = api.selected_text();
+                if !sel.is_empty() {
+                    match transform(&sel) {
+                        Ok(replaced) => {
+                            api.insert(replaced);
+                            let updated = api.value();
+                            selected_text_sig.set(String::new());
+                            on_editor_text_changed(updated, status);
+                        }
+                        Err(msg) => toast_status.set(SharedString::from(msg)),
+                    }
+                    return;
+                }
+            }
+            let current = buffer_text.get_untracked();
+            match transform(&current) {
+                Ok(next) => apply_buffer_edit(next, status),
+                Err(msg) => toast_status.set(SharedString::from(msg)),
+            }
+        };
+
+    // Replaces a single misspelled word in-place using exact UTF-16 editor coordinates.
+    let replace_word_span = move |span: WordSpanAtCursor, replacement: String| {
+        let msg = format!("Corrected \"{}\" → \"{}\"", span.word, replacement);
+        if let Some(api) = editor_ref.api::<EditorApi>() {
+            let range = EditorRange::new(
+                EditorPosition::new(span.line, span.start_col),
+                EditorPosition::new(span.line, span.end_col),
+            );
+            api.edit(vec![EditorEdit::new(range, replacement)]);
+            let updated = api.value();
+            on_editor_text_changed(updated, "Applied spelling suggestion");
+            toast_status.set(SharedString::from(msg));
+            return;
+        }
+        let mut current = buffer_text.get_untracked();
+        if span.byte_start <= span.byte_end && span.byte_end <= current.len() {
+            current.replace_range(span.byte_start..span.byte_end, &replacement);
+            apply_buffer_edit(current, "Applied spelling suggestion");
+            toast_status.set(SharedString::from(msg));
+        }
+    };
+
+    let replace_spell_issue = move |iss: SpellIssue, replacement: String| {
+        replace_word_span(
+            WordSpanAtCursor {
+                word: iss.word,
+                line: iss.line,
+                start_col: iss.start_col,
+                end_col: iss.end_col,
+                byte_start: iss.byte_start,
+                byte_end: iss.byte_end,
+            },
+            replacement,
+        );
+    };
+
+    let add_word_to_dict = move |word: String| {
+        services.with_mut(|mut s| s.add_word_to_dictionary(&word));
+        spell_rev.update(|r| *r = r.wrapping_add(1));
+        toast_status.set(SharedString::from(format!(
+            "Added \"{word}\" to custom dictionary"
+        )));
+    };
+
+    let ignore_word_session = move |word: String| {
+        services.with_mut(|mut s| s.ignore_spelling_word(&word));
+        spell_rev.update(|r| *r = r.wrapping_add(1));
+        toast_status.set(SharedString::from(format!(
+            "Ignored \"{word}\" for this session"
+        )));
+    };
+
+    let jump_to_line_col = move |line: u32, col: u32| {
+        if let Some(api) = editor_ref.api::<EditorApi>() {
+            let max_line = u32::try_from(buffer_text.get_untracked().lines().count())
+                .unwrap_or(1)
+                .saturating_sub(1);
+            let target_line = line.min(max_line);
+            let pos = EditorPosition::new(target_line, col);
+            api.set_selections(vec![EditorSelection::caret(pos)]);
+            api.reveal_position(pos, true);
+            api.focus();
+            toast_status.set(SharedString::from(format!(
+                "Jumped to line {}, col {}",
+                target_line + 1,
+                col + 1
+            )));
+        }
+    };
+
+    let open_context_menu_at = move |x: f32, y: f32, pos: EditorPosition| {
+        let buf = buffer_text.get_untracked();
+        let sel = editor_ref
+            .api::<EditorApi>()
+            .map(|api| api.selected_text())
+            .unwrap_or_default();
+        let sel_stats = compute_text_stats(&sel);
+        let (misspelled_word, suggestions) = if spell_check_enabled.get_untracked() {
+            if let Some(word_span) = SpellChecker::word_at_position(&buf, pos.line, pos.column) {
+                let is_ok = services.with(|s| s.spell_checker.is_correct(&word_span.word));
+                if !is_ok {
+                    let sugs = services.with(|s| s.spell_checker.suggest(&word_span.word, 5));
+                    (Some(word_span), sugs)
+                } else {
+                    (None, Vec::new())
+                }
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
+        context_menu.set(EditorContextMenuState {
+            open: true,
+            x,
+            y,
+            misspelled_word,
+            suggestions,
+            has_selection: !sel.is_empty(),
+            selection_words: sel_stats.words,
+            selection_chars: sel_stats.chars,
+        });
+    };
+
     let handle_typst_export = move |action: TypstExportAction| {
         let source = buffer_text.get_untracked();
         let title = wb.with_untracked(|w| {
@@ -596,7 +804,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             "Exporting {}...",
             action.label()
         )));
-        let res = svc.with(|s| s.export_typst_document(&source, &title, action));
+        let res = svc.with_mut(|mut s| s.export_typst_document(&source, &title, action));
         match res {
             Ok(out_path) => {
                 toast_status.set(SharedString::from(format!(
@@ -719,6 +927,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 let lang = ecclesia_editor::detect_language(Some(&title), &decoded)
                     .unwrap_or("text")
                     .to_owned();
+                ensure_pygments_highlighter(&lang);
                 let is_typst = lang == "typst";
                 let is_md = is_markdown_language(&lang);
                 flush_live_buffer_to_workbench(&cx_for_drop);
@@ -1114,7 +1323,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             toast_status.set(SharedString::from(md_mode.get_untracked().label()));
         }
         CommandId::ToggleSettingsModal => {
-            settings_open.update(|v| *v = !*v);
+            let will_open = !settings_open.get_untracked();
+            settings_open.set(will_open);
+            if will_open {
+                sync_typst_toolchain_state();
+            }
         }
         CommandId::CompileTypstNow => {
             wb.update(|w| w.set_tile_layout(TileLayout::Vertical));
@@ -1280,29 +1493,536 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             ));
         }
         CommandId::SortLinesAscending => {
-            let next = sort_lines(
-                &buffer_text.get_untracked(),
-                SortKind::Natural,
-                SortOrder::Ascending,
+            apply_selection_or_buffer(
+                |s| sort_lines(s, SortKind::Natural, SortOrder::Ascending),
+                "Sorted lines ascending",
             );
-            apply_buffer_edit(next, "Sorted lines ascending");
+        }
+        CommandId::SortLinesDescending => {
+            apply_selection_or_buffer(
+                |s| sort_lines(s, SortKind::Natural, SortOrder::Descending),
+                "Sorted lines descending",
+            );
+        }
+        CommandId::SortLinesNumeric => {
+            apply_selection_or_buffer(
+                |s| sort_lines(s, SortKind::Integer, SortOrder::Ascending),
+                "Sorted lines numerically",
+            );
         }
         CommandId::DeduplicateLines => {
-            let next = remove_duplicate_lines(
-                &buffer_text.get_untracked(),
-                DuplicateMode::AllPreservingOrder,
+            apply_selection_or_buffer(
+                |s| remove_duplicate_lines(s, DuplicateMode::AllPreservingOrder),
+                "Removed duplicate lines",
             );
-            apply_buffer_edit(next, "Removed duplicate lines");
+        }
+        CommandId::RemoveEmptyLines => {
+            apply_selection_or_buffer(
+                |s| remove_empty_lines(s, EmptyMode::WhitespaceOnly),
+                "Removed empty lines",
+            );
+        }
+        CommandId::ReverseLines => {
+            apply_selection_or_buffer(reverse_lines, "Reversed line order");
+        }
+        CommandId::JoinLines => {
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                let sel = api.selected_text();
+                if sel.is_empty() {
+                    api.run(EditorCommand::JoinLines);
+                    let updated = api.value();
+                    on_editor_text_changed(updated, "Joined lines");
+                    return;
+                }
+            }
+            apply_selection_or_buffer(|s| join_lines(s, " "), "Joined lines");
+        }
+        CommandId::WrapLines80 => {
+            apply_selection_or_buffer(
+                |s| split_lines_at_width(s, 80),
+                "Wrapped lines at 80 columns",
+            );
         }
         CommandId::TrimTrailingWhitespace => {
-            let next = trim_whitespace(&buffer_text.get_untracked(), TrimSide::Trailing);
-            apply_buffer_edit(next, "Trimmed trailing whitespace");
+            apply_selection_or_buffer(
+                |s| trim_whitespace(s, TrimSide::Trailing),
+                "Trimmed trailing whitespace",
+            );
+        }
+        CommandId::CollapseWhitespace => {
+            apply_selection_or_buffer(collapse_whitespace, "Collapsed extra whitespace");
+        }
+        CommandId::NumberLines => {
+            apply_selection_or_buffer(number_lines, "Numbered lines");
+        }
+        CommandId::ToggleBulletLines => {
+            apply_selection_or_buffer(toggle_bullet_lines, "Toggled bullet list");
+        }
+        CommandId::ToggleQuoteLines => {
+            apply_selection_or_buffer(toggle_quote_lines, "Toggled blockquote");
+        }
+        CommandId::SmartQuotes => {
+            apply_selection_or_buffer(smart_quotes, "Converted to smart curly quotes");
+        }
+        CommandId::StraightenQuotes => {
+            apply_selection_or_buffer(straighten_quotes, "Straightened quotes");
+        }
+        CommandId::SlugifyText => {
+            apply_selection_or_buffer(slugify, "Converted to URL slug");
+        }
+        CommandId::TransformTitleCase => {
+            apply_selection_or_buffer(smart_title_case, "Converted to Title Case");
+        }
+        CommandId::TransformUppercase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::Upper),
+                "Converted to UPPERCASE",
+            );
+        }
+        CommandId::TransformLowercase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::Lower),
+                "Converted to lowercase",
+            );
+        }
+        CommandId::TransformSentenceCase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::Sentence),
+                "Converted to Sentence case",
+            );
+        }
+        CommandId::TransformCamelCase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::Camel),
+                "Converted to camelCase",
+            );
+        }
+        CommandId::TransformPascalCase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::Pascal),
+                "Converted to PascalCase",
+            );
+        }
+        CommandId::TransformSnakeCase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::Snake),
+                "Converted to snake_case",
+            );
+        }
+        CommandId::TransformKebabCase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::Kebab),
+                "Converted to kebab-case",
+            );
+        }
+        CommandId::TransformConstantCase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::ScreamingSnake),
+                "Converted to CONSTANT_CASE",
+            );
+        }
+        CommandId::TransformInvertCase => {
+            apply_selection_or_buffer(
+                |s| transform_case(s, CaseKind::Invert),
+                "Inverted character case",
+            );
         }
         CommandId::FormatJsonBuffer => {
-            if let Ok(pretty) = format_json(&buffer_text.get_untracked(), 2) {
-                apply_buffer_edit(pretty, "Formatted JSON");
+            apply_selection_or_buffer_result(
+                |s| format_json(s, 2).map_err(|_| "Input is not valid JSON"),
+                "Formatted JSON",
+            );
+        }
+        CommandId::MinifyJsonBuffer => {
+            apply_selection_or_buffer_result(
+                |s| minify_json(s).map_err(|_| "Input is not valid JSON"),
+                "Minified JSON",
+            );
+        }
+        CommandId::Base64EncodeText => {
+            apply_selection_or_buffer(
+                |s| base64_encode(s.as_bytes(), Base64Variant::Standard),
+                "Base64-encoded text",
+            );
+        }
+        CommandId::Base64DecodeText => {
+            apply_selection_or_buffer_result(
+                |s| {
+                    base64_decode(s.trim(), Base64Variant::Standard)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .ok_or("Input is not valid UTF-8 Base64")
+                },
+                "Base64-decoded text",
+            );
+        }
+        CommandId::UrlEncodeText => {
+            apply_selection_or_buffer(url_encode, "URL-encoded text");
+        }
+        CommandId::UrlDecodeText => {
+            apply_selection_or_buffer_result(
+                |s| url_decode(s).map_err(|_| "Input is not valid URL encoding"),
+                "URL-decoded text",
+            );
+        }
+        CommandId::HtmlEscapeText => {
+            apply_selection_or_buffer(html_escape, "HTML-escaped text");
+        }
+        CommandId::HtmlUnescapeText => {
+            apply_selection_or_buffer(html_unescape, "HTML-unescaped text");
+        }
+        CommandId::Sha256HashText => {
+            apply_selection_or_buffer(
+                |s| compute_hash(s.as_bytes(), HashAlgo::Sha256),
+                "Computed SHA-256 hash",
+            );
+        }
+        CommandId::ToggleWordWrap => {
+            let next = !word_wrap.get_untracked();
+            word_wrap.set(next);
+            persist_editor_prefs();
+            toast_status.set(SharedString::from(if next {
+                "Word Wrap: ON (Alt+Z)"
             } else {
-                toast_status.set(SharedString::from("Active buffer is not valid JSON"));
+                "Word Wrap: OFF (Alt+Z)"
+            }));
+        }
+        CommandId::ToggleRenderWhitespace => {
+            let next = !show_whitespaces.get_untracked();
+            show_whitespaces.set(next);
+            persist_editor_prefs();
+            toast_status.set(SharedString::from(if next {
+                "Render Whitespace: ON"
+            } else {
+                "Render Whitespace: OFF"
+            }));
+        }
+        CommandId::ToggleLineNumbers => {
+            let next = !show_line_numbers.get_untracked();
+            show_line_numbers.set(next);
+            persist_editor_prefs();
+            toast_status.set(SharedString::from(if next {
+                "Line Numbers: ON"
+            } else {
+                "Line Numbers: OFF"
+            }));
+        }
+        CommandId::ToggleSpellCheck => {
+            let next = !spell_check_enabled.get_untracked();
+            spell_check_enabled.set(next);
+            persist_editor_prefs();
+            toast_status.set(SharedString::from(if next {
+                "Offline Spell Check: ON (F7)"
+            } else {
+                "Offline Spell Check: OFF (F7)"
+            }));
+        }
+        CommandId::NextSpellIssue => {
+            let issues = live_spell_issues.get_untracked();
+            if issues.is_empty() {
+                toast_status.set(SharedString::from("No spelling issues found"));
+            } else {
+                let idx = spell_cursor_idx.get_untracked() % issues.len();
+                let iss = &issues[idx];
+                spell_cursor_idx.set((idx + 1) % issues.len());
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    let start = EditorPosition::new(iss.line, iss.start_col);
+                    let end = EditorPosition::new(iss.line, iss.end_col);
+                    api.set_selections(vec![EditorSelection::new(start, end)]);
+                    api.reveal_position(start, true);
+                    api.focus();
+                }
+                let hint = iss
+                    .suggestions
+                    .first()
+                    .map_or_else(String::new, |s| format!(" (try \"{s}\")"));
+                toast_status.set(SharedString::from(format!(
+                    "Spell {}/{}: \"{}\"{hint}",
+                    idx + 1,
+                    issues.len(),
+                    iss.word
+                )));
+            }
+        }
+        CommandId::NextDiagnostic | CommandId::PrevDiagnostic => {
+            let mut diags = build_typst_editor_diagnostics(
+                &typst_live.get_untracked(),
+                active_lang.get_untracked().as_str(),
+            );
+            if spell_check_enabled.get_untracked() {
+                for iss in live_spell_issues.get_untracked() {
+                    let mut d = EditorDiagnostic::default();
+                    d.range = EditorRange::new(
+                        EditorPosition::new(iss.line, iss.start_col),
+                        EditorPosition::new(iss.line, iss.end_col),
+                    );
+                    d.severity = EditorDiagnosticSeverity::Hint;
+                    d.message = SharedString::from(format!("Spelling: \"{}\"", iss.word));
+                    d.source = Some(SharedString::from("spellcheck"));
+                    diags.push(d);
+                }
+            }
+            if diags.is_empty() {
+                toast_status.set(SharedString::from("No problems in active buffer"));
+            } else {
+                let len = diags.len();
+                let cur = diag_cursor_idx.get_untracked();
+                let next_idx = if cmd == CommandId::NextDiagnostic {
+                    cur % len
+                } else {
+                    (cur + len.saturating_sub(1)) % len
+                };
+                let target = &diags[next_idx];
+                diag_cursor_idx.set((next_idx + 1) % len);
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    api.set_selections(vec![EditorSelection::new(
+                        target.range.start,
+                        target.range.end,
+                    )]);
+                    api.reveal_position(target.range.start, true);
+                    api.focus();
+                }
+                toast_status.set(SharedString::from(format!(
+                    "Problem {}/{}: {}",
+                    next_idx + 1,
+                    len,
+                    target.message
+                )));
+            }
+        }
+        CommandId::OpenGoToLine => {
+            go_to_line_query.set(String::new());
+            go_to_line_open.update(|v| *v = !*v);
+        }
+        CommandId::OpenContextMenu => {
+            if context_menu.with_untracked(|m| m.open) {
+                context_menu.update(|m| m.open = false);
+            } else {
+                let (x, y, pos) = if let Some(api) = editor_ref.api::<EditorApi>() {
+                    let pos = api
+                        .selections()
+                        .last()
+                        .map_or_else(EditorPosition::default, |s| s.head);
+                    let (cx, cy) = api.caret_bounds().map_or((320.0, 140.0), |b| {
+                        (b.page_bounds.origin.x.0, b.page_bounds.origin.y.0 + 20.0)
+                    });
+                    (cx, cy, pos)
+                } else {
+                    (320.0, 140.0, EditorPosition::default())
+                };
+                open_context_menu_at(x, y, pos);
+            }
+        }
+        CommandId::SaveFileAs => {
+            flush_live_buffer_to_workbench(&cx_dispatch);
+            let default_name = wb.with_untracked(|w| {
+                w.active_tab()
+                    .map_or_else(|| "Untitled.txt".to_owned(), |t| t.title.clone())
+            });
+            let content = buffer_text.get_untracked();
+            let active_tid = wb.with_untracked(|w| w.active_tab().map(|t| t.id));
+            toast_status.set(SharedString::from("Opening Save As dialog..."));
+            spawn(async move {
+                let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(default_name);
+                if let Ok(Some(dest)) = pick_save_path(dialog).await {
+                    match write_file_atomically(&dest, content.as_bytes()) {
+                        Ok(()) => {
+                            let new_title = dest
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("saved.txt")
+                                .to_owned();
+                            let new_lang =
+                                ecclesia_editor::detect_language(Some(&new_title), &content)
+                                    .unwrap_or("text")
+                                    .to_owned();
+                            ensure_pygments_highlighter(&new_lang);
+                            if let Some(tid) = active_tid {
+                                wb.update(|w| {
+                                    if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tid) {
+                                        t.title = new_title.clone();
+                                        t.language = new_lang.clone();
+                                        t.kind = TabKind::File {
+                                            path: Some(dest.to_string_lossy().into_owned()),
+                                        };
+                                        t.dirty = false;
+                                    }
+                                });
+                                active_lang.set(SharedString::from(new_lang));
+                            }
+                            toast_status.set(SharedString::from(format!("Saved as {new_title}")));
+                        }
+                        Err(err) => {
+                            toast_status.set(SharedString::from(format!("Save As failed: {err}")));
+                        }
+                    }
+                }
+            });
+        }
+        CommandId::SaveAllFiles => {
+            flush_live_buffer_to_workbench(&cx_dispatch);
+            let targets: Vec<(workbench::TabId, String, String)> = wb.with_untracked(|w| {
+                w.tabs
+                    .iter()
+                    .filter(|t| t.dirty)
+                    .filter_map(|t| match &t.kind {
+                        TabKind::File { path: Some(p) } => {
+                            Some((t.id, p.clone(), t.content.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let mut saved_ids = Vec::new();
+            for (tid, path, content) in targets {
+                if write_file_atomically(std::path::Path::new(&path), content.as_bytes()).is_ok() {
+                    saved_ids.push(tid);
+                }
+            }
+            if !saved_ids.is_empty() {
+                let count = saved_ids.len();
+                wb.update(|w| {
+                    for tid in saved_ids {
+                        if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tid) {
+                            t.dirty = false;
+                        }
+                    }
+                });
+                toast_status.set(SharedString::from(format!(
+                    "Saved {count} modified file(s)"
+                )));
+            } else {
+                toast_status.set(SharedString::from("All disk-backed files are up to date"));
+            }
+        }
+        CommandId::CloseAllTabs => {
+            flush_live_buffer_to_workbench(&cx_dispatch);
+            let ids: Vec<workbench::TabId> = wb.with_untracked(|w| {
+                w.workspace_tabs(w.active_workspace)
+                    .into_iter()
+                    .filter(|t| !t.pinned)
+                    .map(|t| t.id)
+                    .collect()
+            });
+            let closed = ids.len();
+            wb.update(|w| {
+                for tid in ids {
+                    w.close_tab(tid);
+                }
+            });
+            sync_active_tab_into_signals(&cx_dispatch);
+            toast_status.set(SharedString::from(format!("Closed {closed} tab(s)")));
+        }
+        CommandId::FoldAll => {
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                api.run(EditorCommand::FoldAll);
+            }
+            toast_status.set(SharedString::from("Folded all regions (Ctrl+K 0)"));
+        }
+        CommandId::UnfoldAll => {
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                api.run(EditorCommand::UnfoldAll);
+            }
+            toast_status.set(SharedString::from("Unfolded all regions (Ctrl+K J)"));
+        }
+        CommandId::FoldRecursive => {
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                api.run(EditorCommand::FoldRecursive);
+            }
+            toast_status.set(SharedString::from("Folded recursively (Ctrl+K [)"));
+        }
+        CommandId::UnfoldRecursive => {
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                api.run(EditorCommand::UnfoldRecursive);
+            }
+            toast_status.set(SharedString::from("Unfolded recursively (Ctrl+K ])"));
+        }
+        CommandId::CopyFilePath => {
+            let path_label = wb.with_untracked(|w| {
+                w.active_tab().map_or_else(
+                    || "Untitled".to_owned(),
+                    |t| match &t.kind {
+                        TabKind::File { path: Some(p) } => p.clone(),
+                        _ => t.title.clone(),
+                    },
+                )
+            });
+            let path_for_clip = path_label.clone();
+            spawn(async move {
+                let _ = set_clipboard(path_for_clip).await;
+            });
+            toast_status.set(SharedString::from(format!("Copied path: {path_label}")));
+        }
+        CommandId::CloseFolder => {
+            let fallback = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let name = services_dispatch.with_mut(|mut s| s.open_workspace_folder(fallback));
+            expanded_dirs.set(HashSet::new());
+            workspace_root_rev.update(|r| *r += 1);
+            toast_status.set(SharedString::from(format!("Reset folder to {name}")));
+        }
+        CommandId::ChangeLanguageMode => {
+            const CYCLE_LANGS: &[&str] = &[
+                "rust",
+                "typst",
+                "markdown",
+                "python",
+                "javascript",
+                "typescript",
+                "json",
+                "toml",
+                "text",
+            ];
+            let cur = active_lang.get_untracked();
+            let pos = CYCLE_LANGS
+                .iter()
+                .position(|&l| l == cur.as_str())
+                .map_or(0, |i| (i + 1) % CYCLE_LANGS.len());
+            let next_lang = CYCLE_LANGS[pos];
+            ensure_pygments_highlighter(next_lang);
+            wb.update(|w| {
+                if let Some(t) = w.active_tab_mut() {
+                    t.language = next_lang.to_owned();
+                }
+            });
+            active_lang.set(SharedString::from(next_lang));
+            toast_status.set(SharedString::from(format!("Language mode: {next_lang}")));
+        }
+        CommandId::NavigateBack => {
+            let prev = nav_back.with_untracked(|v| v.last().copied());
+            if let Some(target_id) = prev {
+                let current_id = active_tab_id.get_untracked();
+                nav_back.update(|v| {
+                    v.pop();
+                });
+                if let Some(cid) = current_id {
+                    nav_forward.update(|v| v.push(cid));
+                }
+                if wb.with_untracked(|w| w.tabs.iter().any(|t| t.id == target_id)) {
+                    home_open.set(false);
+                    activate_tab_in_context(&cx_dispatch, target_id);
+                    toast_status.set(SharedString::from("Navigated back"));
+                }
+            } else {
+                toast_status.set(SharedString::from("No earlier tab in history"));
+            }
+        }
+        CommandId::NavigateForward => {
+            let next = nav_forward.with_untracked(|v| v.last().copied());
+            if let Some(target_id) = next {
+                let current_id = active_tab_id.get_untracked();
+                nav_forward.update(|v| {
+                    v.pop();
+                });
+                if let Some(cid) = current_id {
+                    nav_back.update(|v| v.push(cid));
+                }
+                if wb.with_untracked(|w| w.tabs.iter().any(|t| t.id == target_id)) {
+                    home_open.set(false);
+                    activate_tab_in_context(&cx_dispatch, target_id);
+                    toast_status.set(SharedString::from("Navigated forward"));
+                }
+            } else {
+                toast_status.set(SharedString::from("No newer tab in history"));
             }
         }
         CommandId::ToggleHexView => {
@@ -1312,7 +2032,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         CommandId::FocusSearch => active_panel.set(Some(SidePanel::Search)),
         CommandId::FocusOutline => active_panel.set(Some(SidePanel::Outline)),
         CommandId::FocusDiagnostics => active_panel.set(Some(SidePanel::Diagnostics)),
-        CommandId::FocusTypstStudio => active_panel.set(Some(SidePanel::TypstStudio)),
+        CommandId::FocusTypstStudio => {
+            active_panel.set(Some(SidePanel::TypstStudio));
+            sync_typst_toolchain_state();
+        }
         CommandId::FocusBufferNotes => active_panel.set(Some(SidePanel::BufferNotes)),
         CommandId::FocusSourceControl => active_panel.set(Some(SidePanel::SourceControl)),
         CommandId::RunChainTypstFocus => {
@@ -1344,6 +2067,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             active_lang,
             editor_ref,
             quick_open,
+            go_to_line_open,
+            context_menu,
             settings_open,
             summary_open,
             ws_popover_open,
@@ -1370,13 +2095,67 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     });
 
-    // Automatically recompile Typst live preview whenever switching tabs/workspaces onto a `.typ` buffer.
+    // Track tab navigation history (`Alt+Left` / `Alt+Right`), lazily register Pygments lexers,
+    // compile Typst on `.typ` tabs, and release Typst bitmaps/watch RAM when leaving `.typ` tabs.
+    let prev_active_tab = signal(initial_active_id);
     effect(move || {
-        let _tab = active_tab_id.get();
-        if active_lang.get().as_str() == "typst" {
+        let current_tab = active_tab_id.get();
+        let prev = prev_active_tab.get_untracked();
+        if current_tab != prev {
+            if let Some(prev_id) = prev
+                && nav_back.with_untracked(|v| v.last().copied() != Some(prev_id))
+                && nav_forward.with_untracked(|v| v.last().copied() != Some(prev_id))
+            {
+                nav_back.update(|v| {
+                    v.push(prev_id);
+                    if v.len() > 64 {
+                        v.remove(0);
+                    }
+                });
+            }
+            prev_active_tab.set(current_tab);
+            selected_text_sig.set(String::new());
+            context_menu.update(|m| m.open = false);
+        }
+        let lang = active_lang.get();
+        ensure_pygments_highlighter(lang.as_str());
+        if lang.as_str() == "typst" {
+            sync_typst_toolchain_state();
             trigger_typst_compile();
+        } else {
+            let had_pages = typst_live.with_untracked(|st| !st.pages.is_empty() || st.watch_active);
+            if had_pages {
+                typst_live.update(|st| {
+                    st.pages.clear();
+                    st.watch_active = false;
+                    st.compiling = false;
+                });
+                services.with_mut(|mut s| s.release_typst_watch());
+            }
         }
     });
+
+    let handle_context_menu_action = move |action: ContextMenuAction| {
+        context_menu.update(|m| m.open = false);
+        match action {
+            ContextMenuAction::ReplaceWord { span, replacement } => {
+                replace_word_span(span, replacement);
+            }
+            ContextMenuAction::AddToDictionary(word) => add_word_to_dict(word),
+            ContextMenuAction::IgnoreWord(word) => ignore_word_session(word),
+            ContextMenuAction::EditorCmd(ed_cmd) => {
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    api.focus();
+                    api.run(ed_cmd);
+                    let updated = api.value();
+                    if updated != buffer_text.get_untracked() {
+                        on_editor_text_changed(updated, "Edited");
+                    }
+                }
+            }
+            ContextMenuAction::ShellCmd(cmd) => dispatch(cmd),
+        }
+    };
 
     let services_for_term = services;
     let services_for_whichkey = services;
@@ -1838,6 +2617,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 dispatch,
                                 apply_buffer_edit,
                                 insert_snippet_at_caret,
+                                replace_spell_issue,
+                                add_word_to_dict,
                                 handle_typst_export,
                                 refresh_typst_fonts,
                                 open_note_item,
@@ -1975,6 +2756,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 editor_ref;
                                                                             let ed_for_sync =
                                                                                 editor_ref;
+                                                                            let ed_for_sel =
+                                                                                editor_ref;
                                                                             effect(move || {
                                                                                 let _tid =
                                                                                     tid_sig.get();
@@ -2022,7 +2805,19 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         )
                                                                                     },
                                                                                 )
-                                                                                .line_numbers(true)
+                                                                                .line_numbers(move || {
+                                                                                    show_line_numbers
+                                                                                        .get()
+                                                                                })
+                                                                                .soft_wrap(move || {
+                                                                                    word_wrap.get()
+                                                                                })
+                                                                                .show_whitespaces(
+                                                                                    move || {
+                                                                                        show_whitespaces
+                                                                                            .get()
+                                                                                    },
+                                                                                )
                                                                                 .folding(true)
                                                                                 .indent_guides(true)
                                                                                 .active_line(true)
@@ -2041,11 +2836,56 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     ],
                                                                                 )
                                                                                 .diagnostics(move || {
-                                                                                    build_typst_editor_diagnostics(
-                                                                                        &typst_live.get(),
-                                                                                        active_lang.get().as_str(),
-                                                                                    )
+                                                                                    let mut diags =
+                                                                                        build_typst_editor_diagnostics(
+                                                                                            &typst_live.get(),
+                                                                                            active_lang.get().as_str(),
+                                                                                        );
+                                                                                    if spell_check_enabled.get() {
+                                                                                        for iss in live_spell_issues.get() {
+                                                                                            let mut d = EditorDiagnostic::default();
+                                                                                            d.range = EditorRange::new(
+                                                                                                EditorPosition::new(iss.line, iss.start_col),
+                                                                                                EditorPosition::new(iss.line, iss.end_col),
+                                                                                            );
+                                                                                            d.severity = EditorDiagnosticSeverity::Hint;
+                                                                                            let hint = if iss.suggestions.is_empty() {
+                                                                                                format!("Spelling: \"{}\"", iss.word)
+                                                                                            } else {
+                                                                                                format!(
+                                                                                                    "Spelling: \"{}\" (try: {})",
+                                                                                                    iss.word,
+                                                                                                    iss.suggestions
+                                                                                                        .iter()
+                                                                                                        .take(3)
+                                                                                                        .cloned()
+                                                                                                        .collect::<Vec<_>>()
+                                                                                                        .join(", ")
+                                                                                                )
+                                                                                            };
+                                                                                            d.message = SharedString::from(hint);
+                                                                                            d.source = Some(SharedString::from("spellcheck"));
+                                                                                            diags.push(d);
+                                                                                        }
+                                                                                    }
+                                                                                    diags
                                                                                 })
+                                                                                .on_selection_change(
+                                                                                    move |_sels: &Vec<EditorSelection>| {
+                                                                                        if let Some(api) = ed_for_sel.api::<EditorApi>() {
+                                                                                            selected_text_sig.set(api.selected_text());
+                                                                                        }
+                                                                                    },
+                                                                                )
+                                                                                .on_context_menu(
+                                                                                    move |ev: &EditorContextMenuEvent| {
+                                                                                        open_context_menu_at(
+                                                                                            ev.x.0,
+                                                                                            ev.y.0,
+                                                                                            ev.position,
+                                                                                        );
+                                                                                    },
+                                                                                )
                                                                                 .on_completion_request(
                                                                                     move |req: &EditorCompletionRequest| {
                                                                                         if active_lang.get_untracked().as_str() != "typst" {
@@ -2110,10 +2950,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 )
                                                                                 .on_change(
                                                                                     move |next: &SharedString| {
-                                                                                        on_editor_text_changed(
-                                                                                            next.to_string(),
-                                                                                            "Edited",
-                                                                                        );
+                                                                                        let updated = next.to_string();
+                                                                                        if updated != buffer_text.get_untracked() {
+                                                                                            on_editor_text_changed(
+                                                                                                updated,
+                                                                                                "Edited",
+                                                                                            );
+                                                                                        }
                                                                                     },
                                                                                 )
                                                                         },
@@ -2399,16 +3242,54 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         ),
                 )
                 .child(status_pill(
+                    move || {
+                        if word_wrap.get() {
+                            "Wrap: ON"
+                        } else {
+                            "Wrap: OFF"
+                        }
+                    },
+                    "Toggle Soft Word Wrap (Alt+Z)",
+                    move || dispatch(CommandId::ToggleWordWrap),
+                ))
+                .child(status_pill(
+                    move || {
+                        if !spell_check_enabled.get() {
+                            "Spell: OFF".to_owned()
+                        } else {
+                            let n = live_spell_issues.with(Vec::len);
+                            if n == 0 {
+                                "Spell: OK".to_owned()
+                            } else {
+                                format!("Spell: {n}")
+                            }
+                        }
+                    },
+                    "Toggle Offline Spell Check (F7)",
+                    move || dispatch(CommandId::ToggleSpellCheck),
+                ))
+                .child(status_pill(
                     move || format!("{}%", typst_zoom.get()),
                     "Zoom Level (Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+Wheel)",
                     move || dispatch(CommandId::TypstPreviewZoomReset),
                 ))
                 .child(status_pill(
-                    move || doc_metrics.get().status_label(),
-                    "Document Word Count & Readability Summary",
+                    move || {
+                        let sel = selection_stats.get();
+                        if sel.chars > 0 {
+                            format!("Sel: {}w · {}ch", sel.words, sel.chars)
+                        } else {
+                            doc_metrics.get().status_label()
+                        }
+                    },
+                    "Document & Selection Word Count Summary (Ctrl+Shift+C)",
                     move || dispatch(CommandId::ToggleWordCountSummary),
                 ))
-                .child(pill_badge(move || active_lang.get()))
+                .child(status_pill(
+                    move || active_lang.get(),
+                    "Change Language Mode (Ctrl+K M)",
+                    move || dispatch(CommandId::ChangeLanguageMode),
+                ))
                 .child(pill_badge("UTF-8")),
         )
         // 4. Floating Workspace Switcher Popover
@@ -2480,7 +3361,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .absolute()
                     .right(px(12.0))
                     .bottom(px(metrics.status_bar_height + 8.0))
-                    .w(px(280.0))
+                    .w(px(300.0))
                     .p_3()
                     .gap_1()
                     .rounded(px(12.0))
@@ -2488,16 +3369,40 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .border_1()
                     .border_color(move || theme().border)
                     .child(
-                        text("Document & Prose Summary")
+                        text("Word Count, Selection & Prose Summary")
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || theme().popover_foreground),
                     )
-                    .child(summary_row("Raw Words", move || {
-                        doc_metrics.get().words.to_string()
+                    .child(when(
+                        move || selection_stats.with(|s| s.chars > 0),
+                        move || {
+                            view()
+                                .flex_col()
+                                .gap_1()
+                                .pb(px(4.0))
+                                .mb(px(4.0))
+                                .border_b_1()
+                                .border_color(move || theme().border)
+                                .child(summary_row("Selected Words", move || {
+                                    selection_stats.get().words.to_string()
+                                }))
+                                .child(summary_row("Selected Characters", move || {
+                                    selection_stats.get().chars.to_string()
+                                }))
+                                .child(summary_row("Selected Lines", move || {
+                                    selection_stats.get().lines.to_string()
+                                }))
+                        },
+                    ))
+                    .child(summary_row("Words", move || {
+                        doc_text_stats.get().words.to_string()
                     }))
                     .child(summary_row("Prose Words (Syntax-Aware)", move || {
                         prose_metrics.get().prose_words.to_string()
+                    }))
+                    .child(summary_row("Unique Words", move || {
+                        doc_text_stats.get().unique_words.to_string()
                     }))
                     .child(summary_row("Characters", move || {
                         doc_metrics.get().chars.to_string()
@@ -2505,23 +3410,50 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .child(summary_row("No Spaces", move || {
                         doc_metrics.get().chars_no_ws.to_string()
                     }))
-                    .child(summary_row("Graphemes", move || {
-                        doc_metrics.get().graphemes.to_string()
-                    }))
                     .child(summary_row("Lines", move || {
                         doc_metrics.get().lines.to_string()
+                    }))
+                    .child(summary_row("Sentences", move || {
+                        doc_text_stats.get().sentences.to_string()
                     }))
                     .child(summary_row("Paragraphs", move || {
                         doc_metrics.get().paragraphs.to_string()
                     }))
-                    .child(summary_row("Reading Time", move || {
+                    .child(summary_row("Reading Time (~238 wpm)", move || {
                         doc_metrics.get().reading_time_label()
+                    }))
+                    .child(summary_row("Speaking Time (~150 wpm)", move || {
+                        let secs = doc_text_stats.get().speaking_seconds;
+                        if secs < 60 {
+                            format!("{secs}s")
+                        } else {
+                            format!("{}m {}s", secs / 60, secs % 60)
+                        }
                     }))
                     .child(summary_row("Flesch Readability", move || {
                         prose_metrics
                             .get()
                             .flesch_reading_ease
                             .map_or_else(|| "N/A".to_owned(), |s| format!("{s:.1}"))
+                    }))
+                    .child(summary_row("Spelling Issues (F7)", move || {
+                        if spell_check_enabled.get() {
+                            live_spell_issues.with(Vec::len).to_string()
+                        } else {
+                            "Off".to_owned()
+                        }
+                    }))
+                    .child(summary_row("Top Words", move || {
+                        let top = doc_text_stats.get().top_words;
+                        if top.is_empty() {
+                            "None".to_owned()
+                        } else {
+                            top.into_iter()
+                                .take(3)
+                                .map(|(w, c)| format!("{w} ({c})"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
                     }))
             },
         ))
@@ -2554,11 +3486,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     .border_color(move || theme().border)
                                     .child(icon_view(Icon::Zap, 16.0))
                                     .child(search_input_with_focus(
-                                        "Command, `= 1920*9/16`, `emmet: ul>li*3`, or `sym: alpha`...",
+                                        "Command, `:42` line jump, `= 1920*9/16`, `emmet: ul>li*3`, or `sym: alpha`...",
                                         quick_query,
                                         true,
                                         move |q| {
-                                            if let Some(ev) = eval_quick_input(q) {
+                                            if q.trim().starts_with(':')
+                                                && let Some((line, col)) = parse_go_to_line_query(q)
+                                            {
+                                                quick_open.set(false);
+                                                jump_to_line_col(line, col);
+                                            } else if let Some(ev) = eval_quick_input(q) {
                                                 let mut next = buffer_text.get_untracked();
                                                 if !next.is_empty() && !next.ends_with('\n') {
                                                     next.push('\n');
@@ -2638,6 +3575,79 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 },
                             ))),
                     )
+            },
+        ))
+        // 6b. Go to Line / Column Modal (`Ctrl+G`)
+        .child(when(
+            move || go_to_line_open.get(),
+            move || {
+                view()
+                    .test_id("go-to-line-modal")
+                    .absolute()
+                    .top(px(72.0))
+                    .left_0()
+                    .right_0()
+                    .items_center()
+                    .child(
+                        view()
+                            .w(px(420.0))
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(12.0))
+                            .bg(move || theme().popover)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .flex_col()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        text("Go to Line / Column (Ctrl+G)")
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(view().flex_1())
+                                    .child(
+                                        text(move || {
+                                            format!(
+                                                "1..={}",
+                                                doc_metrics.get().lines.max(1)
+                                            )
+                                        })
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(search_input_with_focus(
+                                "Type line[:col] (e.g. 42 or 12:8) and press Enter...",
+                                go_to_line_query,
+                                true,
+                                move |q| {
+                                    if let Some((line, col)) = parse_go_to_line_query(q) {
+                                        go_to_line_open.set(false);
+                                        jump_to_line_col(line, col);
+                                    } else {
+                                        toast_status.set(SharedString::from(
+                                            "Enter a line number like 10 or 10:5",
+                                        ));
+                                    }
+                                },
+                            )),
+                    )
+            },
+        ))
+        // 6c. Editor Right-Click Context Menu (`on_context_menu` & `Shift+F10`)
+        .child(when(
+            move || context_menu.with(|m| m.open),
+            move || {
+                editor_context_menu_view(
+                    context_menu,
+                    handle_context_menu_action,
+                    move || context_menu.update(|m| m.open = false),
+                )
             },
         ))
         // 7. Settings Modal (Appearance / Themes, Typst & Tinymist System Binary Paths)

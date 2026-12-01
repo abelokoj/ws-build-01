@@ -32,6 +32,7 @@ fn main() -> impl std::process::Termination {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: ecclesia_app::APP_ID.to_owned(),
             size: (1360, 860),
+            cache: platform::CacheOptions::off(),
             ..Default::default()
         },
     )

@@ -16,7 +16,7 @@ use ecclesia_modal::{ModalEngine, WhichKeyTree};
 use ecclesia_net::{NetGate, NetworkMode};
 use ecclesia_notes::{NewNoteParams, NoteScope, NotesStore};
 use ecclesia_remote::{RemoteTarget, SshTarget, check_remote_allowed};
-use ecclesia_search::{BookmarkSet, MacroRecorder, StyleTokenManager};
+use ecclesia_search::{BookmarkSet, MacroRecorder, SpellChecker, StyleTokenManager};
 use ecclesia_security::{
     EnterprisePolicy, TrustAuditReport, TrustDecision, WorkspaceTrustStore, scan_workspace_risks,
 };
@@ -110,6 +110,8 @@ pub struct ShellServices {
     pub bookmarks: BookmarkSet,
     /// Macro recorder (`ecclesia-search`).
     pub macro_rec: MacroRecorder,
+    /// Pure-Rust offline spell checker & workspace custom dictionary (`ecclesia-search`).
+    pub spell_checker: SpellChecker,
     /// LSP 3.17/3.18 multi-server hub (`ecclesia-lsp`).
     pub lsp_hub: MultiServerHub,
     /// `:Mason` 36-toolchain registry (`ecclesia-lsp`).
@@ -126,6 +128,8 @@ pub struct ShellServices {
     pub tinymist: TinymistConfig,
     /// Persistent user settings (including custom `typst` and `tinymist` binary paths).
     pub user_settings: UserSettings,
+    /// Whether `typst` / `tinymist` binaries have been lazily probed yet (avoids startup spawns).
+    pub typst_toolchain_probed: bool,
     /// Detected system or user-configured `typst` executable.
     pub detected_typst: Option<DetectedTool>,
     /// Detected system or user-configured `tinymist` executable.
@@ -226,14 +230,13 @@ impl ShellServices {
         );
 
         let user_settings = UserSettings::load(&workspace_root);
+        let spell_checker = SpellChecker::load_for_workspace(&workspace_root);
         let tinymist = TinymistConfig::default();
-        let detected_typst = detect_typst_binary(user_settings.configured_typst_path());
-        let detected_tinymist = detect_tinymist_binary(user_settings.configured_tinymist_path());
-        let tinymist_lsp = detected_tinymist.as_ref().and_then(|tool| {
-            TinymistLspClient::start(&tool.path, &workspace_root, &tinymist, &net_gate)
-                .ok()
-                .map(Arc::new)
-        });
+        // Keep startup RAM & latency minimal: defer probing external `typst`/`tinymist` binaries
+        // and spawning `tinymist lsp` until the user actually opens a `.typ` tab, Typst Studio, or Settings.
+        let detected_typst = None;
+        let detected_tinymist = None;
+        let tinymist_lsp = None;
         let typst_doc_uri = TinymistLspClient::path_to_file_uri(&workspace_root.join("paper.typ"));
 
         let mut svc = Self {
@@ -244,6 +247,7 @@ impl ShellServices {
             style_tokens: StyleTokenManager::new(),
             bookmarks: BookmarkSet::new(),
             macro_rec: MacroRecorder::new(),
+            spell_checker,
             lsp_hub: MultiServerHub::new(),
             toolchains: ToolchainRegistry::builtin(),
             formatters: FormatterPipeline::with_defaults(),
@@ -252,6 +256,7 @@ impl ShellServices {
             shell_profiles,
             tinymist,
             user_settings,
+            typst_toolchain_probed: false,
             detected_typst,
             detected_tinymist,
             tinymist_lsp,
@@ -376,6 +381,7 @@ impl ShellServices {
         self.trust_store
             .set_decision(&canonical, None, TrustDecision::Trusted, 1_730_000_000);
         self.trust_audit = scan_workspace_risks(&canonical);
+        self.spell_checker = SpellChecker::load_for_workspace(&canonical);
         self.typst_watch = None;
         self.typst_doc_uri = TinymistLspClient::path_to_file_uri(&canonical.join("paper.typ"));
         self.workspace_folder_name()
@@ -583,6 +589,7 @@ impl ShellServices {
         self.user_settings.tinymist_binary_path = tinymist_path;
         let _ = self.user_settings.save(&self.workspace_root);
 
+        self.typst_toolchain_probed = true;
         self.detected_typst = detect_typst_binary(self.user_settings.configured_typst_path());
         self.detected_tinymist =
             detect_tinymist_binary(self.user_settings.configured_tinymist_path());
@@ -639,9 +646,74 @@ impl ShellServices {
         clamped
     }
 
+    /// Persists editor view & writing preferences (`word_wrap`, `spell_check_enabled`,
+    /// `show_whitespaces`, `show_line_numbers`) into `.ecclesia/settings.json`.
+    pub fn save_editor_preferences(
+        &mut self,
+        word_wrap: bool,
+        spell_check_enabled: bool,
+        show_whitespaces: bool,
+        show_line_numbers: bool,
+    ) {
+        self.user_settings.word_wrap = word_wrap;
+        self.user_settings.spell_check_enabled = spell_check_enabled;
+        self.user_settings.show_whitespaces = show_whitespaces;
+        self.user_settings.show_line_numbers = show_line_numbers;
+        let _ = self.user_settings.save(&self.workspace_root);
+    }
+
+    /// Adds `word` to the workspace custom spell-check dictionary (`.ecclesia/dictionary.txt`).
+    pub fn add_word_to_dictionary(&mut self, word: &str) {
+        self.spell_checker
+            .add_word(word, Some(&self.workspace_root));
+    }
+
+    /// Ignores `word` in the offline spell checker for the current session.
+    pub fn ignore_spelling_word(&mut self, word: &str) {
+        self.spell_checker.ignore_word(word);
+    }
+
+    /// Lazily probes `typst` and `tinymist` and starts the background `tinymist lsp` server once,
+    /// keeping non-Typst sessions at minimal RAM.
+    pub fn ensure_typst_toolchain(
+        &mut self,
+    ) -> (Option<DetectedTool>, Option<DetectedTool>, Option<u32>) {
+        if !self.typst_toolchain_probed {
+            self.typst_toolchain_probed = true;
+            self.detected_typst = detect_typst_binary(self.user_settings.configured_typst_path());
+            self.detected_tinymist =
+                detect_tinymist_binary(self.user_settings.configured_tinymist_path());
+            self.tinymist_lsp = self.detected_tinymist.as_ref().and_then(|tool| {
+                TinymistLspClient::start(
+                    &tool.path,
+                    &self.workspace_root,
+                    &self.tinymist,
+                    &self.net_gate,
+                )
+                .ok()
+                .map(Arc::new)
+            });
+        }
+        let pid = self
+            .tinymist_lsp
+            .as_ref()
+            .and_then(|lsp| lsp.is_running().then(|| lsp.pid()));
+        (
+            self.detected_typst.clone(),
+            self.detected_tinymist.clone(),
+            pid,
+        )
+    }
+
+    /// Stops the warm `typst watch` subprocess when leaving `.typ` editing to reclaim RAM.
+    pub fn release_typst_watch(&mut self) {
+        self.typst_watch = None;
+    }
+
     /// Ensures a persistent warm `typst watch` incremental preview session is running and returns
     /// an [`Arc`] handle to it. Also opens the active document in [`Self::tinymist_lsp`].
     pub fn ensure_typst_watch(&mut self, initial_source: &str) -> Option<Arc<TypstWatchSession>> {
+        let _ = self.ensure_typst_toolchain();
         if let Some(existing) = self.typst_watch.as_ref()
             && existing.is_running()
         {
@@ -697,6 +769,7 @@ impl ShellServices {
 
     /// Formats `source` using the live `tinymist lsp` (`typstyle` / `typstfmt`) engine.
     pub fn format_typst_source(&mut self, source: &str) -> Result<String, String> {
+        let _ = self.ensure_typst_toolchain();
         self.sync_typst_source_to_lsp(source);
         let lsp = self
             .tinymist_lsp
@@ -740,7 +813,8 @@ impl ShellServices {
 
     /// Lists available Typst fonts via `<typst> fonts`.
     #[must_use]
-    pub fn query_typst_fonts(&self) -> Vec<String> {
+    pub fn query_typst_fonts(&mut self) -> Vec<String> {
+        let _ = self.ensure_typst_toolchain();
         let Some(typst) = self.detected_typst.as_ref() else {
             return Vec::new();
         };
@@ -778,11 +852,12 @@ impl ShellServices {
 
     /// Exports `source` using the real system `typst` / `tinymist` binary into `<workspace_root>/exports/`.
     pub fn export_typst_document(
-        &self,
+        &mut self,
         source: &str,
         tab_title: &str,
         action: TypstExportAction,
     ) -> Result<PathBuf, String> {
+        let _ = self.ensure_typst_toolchain();
         let typst_bin = self
             .detected_typst
             .as_ref()
