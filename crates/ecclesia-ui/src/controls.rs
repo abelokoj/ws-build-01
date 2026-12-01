@@ -117,6 +117,7 @@ pub fn rail_icon_button(
         .selected(selected)
         .w(px(28.0))
         .h(px(28.0))
+        .flex_shrink(0.0)
         .items_center()
         .justify_center()
         .rounded(move || theme().radius * 0.6)
@@ -127,7 +128,8 @@ pub fn rail_icon_button(
         .child(icon_view(icon, 16.0))
 }
 
-/// Accessible icon-only button whose icon and hit-target box scale reactively with `icon_size_px`.
+/// Accessible icon-only button whose icon and hit-target box scale reactively with `icon_size_px`,
+/// matching EcclesiaPDF's normalized toolbar button geometry.
 pub fn rail_icon_button_sized(
     icon: Icon,
     icon_size_px: impl Fn() -> f32 + Copy + 'static,
@@ -139,8 +141,9 @@ pub fn rail_icon_button_sized(
         .on_press(on_press)
         .accessibility_label(a11y_label)
         .selected(selected)
-        .w(move || px((icon_size_px() + 12.0).max(24.0)))
-        .h(move || px((icon_size_px() + 12.0).max(24.0)))
+        .w(move || px((icon_size_px() + 10.0).max(24.0)))
+        .h(move || px((icon_size_px() + 10.0).max(24.0)))
+        .flex_shrink(0.0)
         .items_center()
         .justify_center()
         .rounded(move || theme().radius * 0.6)
@@ -149,6 +152,33 @@ pub fn rail_icon_button_sized(
         .active(|s| s.opacity(0.82))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(icon_view_sized(icon, icon_size_px))
+}
+
+/// Compact normalized toolbar icon button for unified single-row strips (such as the top
+/// breadcrumbs / preview toolbar row `(8)` & `(9)`), preserving optical alignment at 24px height.
+pub fn compact_toolbar_icon_button(
+    icon: Icon,
+    icon_size_px: impl Fn() -> f32 + Copy + 'static,
+    a11y_label: &'static str,
+    selected: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let clamped_icon = move || icon_size_px().clamp(12.0, 20.0);
+    button()
+        .on_press(on_press)
+        .accessibility_label(a11y_label)
+        .selected(selected)
+        .w(move || px((clamped_icon() + 8.0).clamp(22.0, 26.0)))
+        .h(px(24.0))
+        .flex_shrink(0.0)
+        .items_center()
+        .justify_center()
+        .rounded(move || theme().radius * 0.55)
+        .hover(|s| s.bg(move || theme().sidebar_accent))
+        .selected_style(|s| s.bg(move || theme().sidebar_accent))
+        .active(|s| s.opacity(0.82))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(icon_view_sized(icon, clamped_icon))
 }
 
 /// Compact pill badge used for tab counts, workspace badges, and status bar metrics.

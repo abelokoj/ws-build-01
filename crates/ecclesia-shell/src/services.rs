@@ -23,8 +23,9 @@ use ecclesia_security::{
 use ecclesia_terminal::{ShellProfile, TerminalBuffer, detect_available_profiles};
 use ecclesia_typst::{
     DetectedTool, ExportFormat, LspCompletionItem, LspHoverInfo, PdfStandard,
-    SubprocessTypstBackend, TinymistConfig, TinymistLspClient, TypstCompilerBackend as _,
-    TypstWatchSession, detect_tinymist_binary, detect_typst_binary, list_available_typst_fonts,
+    SubprocessTypstBackend, TinymistConfig, TinymistLspClient, TinymistSyncSession,
+    TypstCompilerBackend as _, TypstWatchSession, detect_tinymist_binary, detect_typst_binary,
+    list_available_typst_fonts,
 };
 use nsh_core::prelude::*;
 
@@ -142,6 +143,8 @@ pub struct ShellServices {
     pub typst_watch: Option<Arc<TypstWatchSession>>,
     /// Per-tab warm `typst watch` sessions keyed by `TabId.0` for instant tabbed preview switching.
     pub typst_watches: HashMap<u64, Arc<TypstWatchSession>>,
+    /// Per-tab bidirectional `tinymist preview` WebSocket SyncTeX sessions keyed by `TabId.0`.
+    pub tinymist_syncs: HashMap<u64, Arc<TinymistSyncSession>>,
     /// Active Typst document URI opened inside [`Self::tinymist_lsp`].
     pub typst_doc_uri: String,
     /// Monotonic LSP `didChange` version for the active Typst document.
@@ -267,6 +270,7 @@ impl ShellServices {
             tinymist_lsp,
             typst_watch: None,
             typst_watches: HashMap::new(),
+            tinymist_syncs: HashMap::new(),
             typst_doc_uri,
             typst_doc_version: 0,
             pinned_main: None,
@@ -389,6 +393,12 @@ impl ShellServices {
         self.trust_audit = scan_workspace_risks(&canonical);
         self.spell_checker = SpellChecker::load_for_workspace(&canonical);
         self.typst_watch = None;
+        for (_, w) in self.typst_watches.drain() {
+            w.stop();
+        }
+        for (_, s) in self.tinymist_syncs.drain() {
+            s.stop();
+        }
         self.typst_watches.clear();
         self.typst_doc_uri = TinymistLspClient::path_to_file_uri(&canonical.join("paper.typ"));
         self.workspace_folder_name()
@@ -604,6 +614,12 @@ impl ShellServices {
 
         // Drop old watch sessions so the next compile starts with the newly configured binary.
         self.typst_watch = None;
+        for (_, w) in self.typst_watches.drain() {
+            w.stop();
+        }
+        for (_, s) in self.tinymist_syncs.drain() {
+            s.stop();
+        }
         self.typst_watches.clear();
 
         // Restart live bidirectional `tinymist lsp` client cleanly.
@@ -731,14 +747,17 @@ impl ShellServices {
         }
     }
 
-    /// Stops and cleans up the warm `typst watch` session for a closed preview tab.
+    /// Stops and cleans up the warm `typst watch` and `tinymist` SyncTeX sessions for a closed preview tab.
     pub fn release_typst_watch_for_tab(&mut self, tab_id: u64) {
         if let Some(w) = self.typst_watches.remove(&tab_id) {
             w.stop();
         }
+        if let Some(s) = self.tinymist_syncs.remove(&tab_id) {
+            s.stop();
+        }
     }
 
-    /// Stops all active per-tab `typst watch` sessions.
+    /// Stops all active per-tab `typst watch` and `tinymist` SyncTeX sessions.
     pub fn release_all_typst_watches(&mut self) {
         if let Some(w) = self.typst_watch.take() {
             w.stop();
@@ -746,6 +765,50 @@ impl ShellServices {
         for (_, w) in self.typst_watches.drain() {
             w.stop();
         }
+        for (_, s) in self.tinymist_syncs.drain() {
+            s.stop();
+        }
+    }
+
+    /// Resolves the `tinymist` binary path, effective working directory, and `NetGate` needed to
+    /// spawn a [`TinymistSyncSession`] off the UI thread via `blocking(...)`.
+    pub fn prepare_tinymist_sync_launch(
+        &mut self,
+        working_dir: Option<&Path>,
+    ) -> Option<(PathBuf, PathBuf, NetGate)> {
+        if self.detected_tinymist.is_none() {
+            self.detected_tinymist =
+                detect_tinymist_binary(self.user_settings.configured_tinymist_path());
+        }
+        let tool = self.detected_tinymist.clone()?;
+        let effective_dir = working_dir
+            .filter(|d| d.is_dir())
+            .unwrap_or(self.workspace_root.as_path())
+            .to_path_buf();
+        Some((tool.path, effective_dir, self.net_gate.clone()))
+    }
+
+    /// Registers an already-connected [`TinymistSyncSession`] for `tab_id`, capping active
+    /// sessions at 3 to keep background memory tight.
+    pub fn insert_tinymist_sync_for_tab(&mut self, tab_id: u64, session: Arc<TinymistSyncSession>) {
+        if self.tinymist_syncs.len() >= 3
+            && let Some(&evict_id) = self.tinymist_syncs.keys().find(|&&k| k != tab_id)
+            && let Some(old) = self.tinymist_syncs.remove(&evict_id)
+        {
+            old.stop();
+        }
+        if let Some(prev) = self.tinymist_syncs.insert(tab_id, session) {
+            prev.stop();
+        }
+    }
+
+    /// Returns the active [`TinymistSyncSession`] for `tab_id`, if connected.
+    #[must_use]
+    pub fn tinymist_sync_for_tab(&self, tab_id: u64) -> Option<Arc<TinymistSyncSession>> {
+        self.tinymist_syncs
+            .get(&tab_id)
+            .filter(|s| s.is_connected())
+            .cloned()
     }
 
     /// Updates the eager dark-mode PNG flag across all running incremental `typst watch` sessions.
@@ -812,6 +875,11 @@ impl ShellServices {
             && existing.is_running()
         {
             existing.update_source(source);
+            if let Some(sync) = self.tinymist_syncs.get(&tab_id)
+                && sync.is_connected()
+            {
+                sync.update_memory_file(source);
+            }
             self.sync_typst_source_to_lsp(source);
             return true;
         }

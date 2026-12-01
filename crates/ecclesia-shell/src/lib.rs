@@ -44,8 +44,9 @@ use ecclesia_search::{
 use ecclesia_syntax::{analyze_prose, compute_breadcrumbs, extract_outline};
 use ecclesia_text::{Rope, decode_bytes};
 use ecclesia_typst::{
-    InsertContext, compile_typst_preview_pages, complete_typst_prefix, extract_identifier_at_end,
-    extract_typst_labels, format_dropped_asset, search_symbols,
+    InsertContext, TinymistSyncSession, compile_typst_preview_pages, complete_typst_prefix,
+    extract_identifier_at_end, extract_typst_labels, extract_typst_pdf_text_layers,
+    format_dropped_asset, search_symbols,
 };
 use ecclesia_ui::controls::{
     ButtonVariant, action_button, keycap, pill_badge, rail_icon_button, search_input_with_focus,
@@ -79,7 +80,10 @@ use services::{NoteSummaryItem, ServiceHandle, ShellServices};
 use settings_ui::settings_modal;
 use start_page::start_page_view;
 use typst_assist::{TypstAssistState, typst_assist_popup};
-use typst_preview::{TypstLiveState, TypstPreviewSignals, typst_live_preview_pane};
+use typst_preview::{
+    PreviewSelectionState, TypstLiveState, TypstPreviewSignals, compute_page_scroll_y,
+    typst_bottom_status_strip, typst_live_preview_pane, typst_top_toolbar_controls,
+};
 use typst_studio::{TypstExportAction, TypstStudioContext, TypstStudioTab};
 use workbench::{
     PanelBehavior, SidePanel, StackDisplayMode, TabKind, TabVisualStyle, TileLayout,
@@ -200,6 +204,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let settings_open = signal(false);
     let md_mode = signal(MarkdownViewMode::Split);
     let preview_area = signal(PreviewAreaState::default());
+    let preview_selection = signal(PreviewSelectionState::default());
+    let preview_scroll_ref = element_ref();
+    let suppress_editor_sync = signal(false);
+    let synctex_starting_tabs = signal(HashSet::<u64>::new());
     let editor_focus_rev = signal(0_u64);
     let editor_font_size = signal(13.0_f32);
     let typst_zoom = signal(100_u32);
@@ -409,25 +417,147 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     apply_current_theme();
 
     // Instant incremental live preview backed by dedicated per-tab persistent warm `typst watch`
-    // (~15-35ms edits, zero polling via Condvar wakeup, zero dropped updates, 0ms cached tab switch).
+    // (vector SVG, zero polling via Condvar wakeup, 0ms cached tab switch) + bidirectional
+    // Tinymist WebSocket SyncTeX + background PDF text-layer extraction for selectable text.
     let start_typst_preview_for_tab = move |tab_id: workbench::TabId, source: String| {
-        let file_dir: Option<PathBuf> = wb.with_untracked(|w| {
+        let (file_path, file_dir): (Option<PathBuf>, Option<PathBuf>) = wb.with_untracked(|w| {
             w.tabs
                 .iter()
                 .find(|t| t.id == tab_id)
                 .and_then(|t| match &t.kind {
-                    TabKind::File { path: Some(p) } => std::path::Path::new(p)
-                        .parent()
-                        .filter(|d| !d.as_os_str().is_empty())
-                        .map(std::path::Path::to_path_buf),
+                    TabKind::File { path: Some(p) } => {
+                        let pb = PathBuf::from(p);
+                        let dir = pb
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .map(std::path::Path::to_path_buf);
+                        Some((Some(pb), dir))
+                    }
                     _ => None,
                 })
+                .unwrap_or((None, None))
         });
         let dark_now = typst_preview_dark.get_untracked();
         let (watch_opt, newly_started) = services.with_mut(|mut s| {
             s.get_or_start_typst_watch_for_tab(tab_id.0, &source, file_dir.as_deref(), dark_now)
         });
         let detected_tool = services.with(|s| s.detected_typst.clone());
+
+        // Lazily start bidirectional Tinymist WebSocket SyncTeX session ENTIRELY off the UI thread
+        // (`blocking(...)`) so preview startup and keyboard input remain 0ms non-blocking.
+        let sync_running = services.with(|s| s.tinymist_sync_for_tab(tab_id.0).is_some());
+        if sync_running {
+            if let Some(sync) = services.with(|s| s.tinymist_sync_for_tab(tab_id.0)) {
+                sync.update_memory_file(&source);
+            }
+        } else if !synctex_starting_tabs.with_untracked(|set| set.contains(&tab_id.0)) {
+            let launch_cfg =
+                services.with_mut(|mut s| s.prepare_tinymist_sync_launch(file_dir.as_deref()));
+            if let Some((tinymist_bin, effective_dir, gate)) = launch_cfg {
+                synctex_starting_tabs.update(|set| {
+                    set.insert(tab_id.0);
+                });
+                let fp_for_sync = file_path.clone();
+                let src_for_sync = source.clone();
+                spawn(async move {
+                    let started = blocking(move || {
+                        TinymistSyncSession::start(
+                            &tinymist_bin,
+                            fp_for_sync.as_deref(),
+                            Some(&effective_dir),
+                            &src_for_sync,
+                            &gate,
+                        )
+                        .ok()
+                        .map(Arc::new)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    synctex_starting_tabs.update(|set| {
+                        set.remove(&tab_id.0);
+                    });
+                    let Some(sync_session) = started else {
+                        return;
+                    };
+                    if !preview_area.with_untracked(|p| p.has_tab(tab_id)) {
+                        sync_session.stop();
+                        return;
+                    }
+                    services.with_mut(|mut s| {
+                        s.insert_tinymist_sync_for_tab(tab_id.0, Arc::clone(&sync_session));
+                    });
+
+                    // Pump 1: Preview Click -> Exact Editor Cursor `(start_line, start_col)`.
+                    let sync_ed = Arc::clone(&sync_session);
+                    spawn(async move {
+                        while sync_ed.is_connected() {
+                            let s_c = Arc::clone(&sync_ed);
+                            let jump =
+                                blocking(move || s_c.wait_editor_jump(Duration::from_secs(30)))
+                                    .await;
+                            if !preview_area.with_untracked(|p| p.has_tab(tab_id)) {
+                                break;
+                            }
+                            if let Ok(Some(target)) = jump {
+                                // Ensure the matching source tab is active before moving caret.
+                                if active_tab_id.get_untracked() != Some(tab_id) {
+                                    wb.update(|w| {
+                                        w.activate_tab(tab_id);
+                                    });
+                                    active_tab_id.set(Some(tab_id));
+                                }
+                                suppress_editor_sync.set(true);
+                                if let Some(api) = editor_ref.api::<EditorApi>() {
+                                    let pos = EditorPosition::new(
+                                        target.start_line as u32,
+                                        target.start_col as u32,
+                                    );
+                                    api.set_selections(vec![EditorSelection::caret(pos)]);
+                                    api.reveal_position(pos, true);
+                                    api.focus();
+                                }
+                                toast_status.set(SharedString::from(format!(
+                                    "SyncTeX → L{}:{}",
+                                    target.start_line + 1,
+                                    target.start_col + 1
+                                )));
+                            }
+                        }
+                    });
+
+                    // Pump 2: Editor Cursor -> Smooth Preview Scroll (`jump,<page> <x> <y>`).
+                    let sync_pv = Arc::clone(&sync_session);
+                    spawn(async move {
+                        while sync_pv.is_connected() {
+                            let s_c = Arc::clone(&sync_pv);
+                            let pjump =
+                                blocking(move || s_c.wait_preview_jump(Duration::from_secs(30)))
+                                    .await;
+                            if !preview_area.with_untracked(|p| p.has_tab(tab_id)) {
+                                break;
+                            }
+                            if let Ok(Some(target)) = pjump
+                                && preview_area
+                                    .with_untracked(|p| p.active_source_id == Some(tab_id))
+                            {
+                                let y = typst_live.with_untracked(|st| {
+                                    compute_page_scroll_y(
+                                        &st.pages,
+                                        target.page_index,
+                                        target.y_pt,
+                                        typst_zoom.get_untracked(),
+                                        typst_slide_mode.get_untracked(),
+                                    )
+                                });
+                                preview_scroll_ref
+                                    .scroll_to(nsh_core::geometry::point(px(0.0), px(y)), true);
+                            }
+                        }
+                    });
+                });
+            }
+        }
 
         if let Some(watch_session) = watch_opt {
             // Immediately display cached latest result (0ms instant!) if already compiled.
@@ -474,6 +604,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             // incremental compile renders immediately without dropping frames or timing out.
             if newly_started {
                 let det_for_pump = detected_tool;
+                let dir_for_text = file_dir.clone();
                 spawn(async move {
                     let mut last_rev = 0_u64;
                     loop {
@@ -498,6 +629,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             }
                             let count = res.pages.len();
                             let ms = res.compile_time_ms;
+                            let typst_bin_for_text = res.binary_used.clone();
                             preview_area.update(|p| {
                                 let entry = p.typst_states.entry(tab_id).or_default();
                                 entry.watch_active = true;
@@ -519,6 +651,51 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                             "Typst live: {count}p in {ms}ms"
                                         )));
                                     }
+                                }
+                            }
+
+                            // Extract selectable text layers asynchronously in the background so
+                            // dragging/double-clicking text on Typst preview pages works like VS Code
+                            // without adding a single millisecond to live SVG render latency.
+                            if count > 0 {
+                                let latest_src = wb.with_untracked(|w| {
+                                    w.tabs
+                                        .iter()
+                                        .find(|t| t.id == tab_id)
+                                        .map(|t| t.content.clone())
+                                });
+                                let gate = services.with(|s| s.net_gate.clone());
+                                let wdir = dir_for_text.clone();
+                                if let Some(src_now) = latest_src {
+                                    spawn(async move {
+                                        let layers = blocking(move || {
+                                            extract_typst_pdf_text_layers(
+                                                &typst_bin_for_text,
+                                                &src_now,
+                                                wdir.as_deref(),
+                                                &gate,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or_default();
+                                        if !layers.is_empty()
+                                            && preview_area.with_untracked(|p| p.has_tab(tab_id))
+                                        {
+                                            preview_area.update(|p| {
+                                                if let Some(entry) = p.typst_states.get_mut(&tab_id)
+                                                {
+                                                    entry.text_layers = layers.clone();
+                                                }
+                                            });
+                                            if preview_area.with_untracked(|p| {
+                                                p.active_source_id == Some(tab_id)
+                                            }) {
+                                                typst_live.update(|st| {
+                                                    st.text_layers = layers;
+                                                });
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -2380,6 +2557,47 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         },
     );
 
+    let copy_preview_selection = move || {
+        let sel = preview_selection.with_untracked(|s| s.text.clone());
+        if !sel.is_empty() {
+            let chars = sel.chars().count();
+            drop(set_clipboard(sel));
+            toast_status.set(SharedString::from(format!(
+                "Copied {chars} chars from Typst preview"
+            )));
+        }
+    };
+
+    let on_click_preview_sync = move |page_idx: usize, x_pt: f32, y_pt: f32| {
+        let target_tab = preview_area
+            .with_untracked(|p| p.active_source_id)
+            .or_else(|| active_tab_id.get_untracked());
+        if let Some(tid) = target_tab
+            && let Some(sync) = services.with(|s| s.tinymist_sync_for_tab(tid.0))
+        {
+            sync.click_preview(page_idx, x_pt, y_pt);
+        }
+    };
+
+    // Allow `Ctrl+C` to copy selected text from the Typst preview whenever preview text is selected.
+    on_key_with(
+        "mod+c",
+        KeyOptions {
+            scope: KeyScope::App,
+            when: nsh_core::keymap::When::Always,
+            repeat: false,
+            pass_through: true,
+            for_focus: false,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+        },
+        move |_| {
+            let has_preview_sel = preview_selection.with_untracked(|s| !s.text.is_empty());
+            if has_preview_sel {
+                copy_preview_selection();
+            }
+        },
+    );
+
     // Re-assert `Ctrl+J` (Toggle Bottom Panel) above `editor()`'s native `JoinLines` whenever
     // the editor gains focus so `Ctrl+J` works reliably everywhere just like VS Code.
     effect(move || {
@@ -2627,10 +2845,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     .child(icon_view(Icon::ChevronDown, 12.0)),
                             ),
                         )
-                        // O(1) Bounded Colored Tab Strip (windowed around active tab, with per-tab close)
+                        // O(1) Bounded Colored Tab Strip (windowed around active tab, with per-tab close).
+                        // Empty space to the right of open tabs remains draggable to move the window!
                         .child(
                             view()
-                                .window_drag(false)
+                                .test_id("titlebar-tab-strip")
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .overflow_hidden()
@@ -2674,6 +2893,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                 })
                                         };
                                         view()
+                                            .window_drag(false)
                                             .h(px(metrics.tab_height))
                                             .flex_row()
                                             .items_center()
@@ -2820,7 +3040,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 ButtonVariant::Secondary,
                                 move || dispatch(CommandId::CycleThemeFamily),
                             ),
-                        )),
+                        ))
+                        // Clear >=2 cm (~80 logical px) draggable buffer before window minimize/maximize/close (1)
+                        .child(
+                            view()
+                                .test_id("titlebar-caption-spacer")
+                                .w(px(80.0))
+                                .h_full()
+                                .flex_shrink(0.0),
+                        ),
                 ),
         )
         // 1b. Two-Level Colored Tab Stack Secondary Sub-Row (Vivaldi signature feature!)
@@ -2981,11 +3209,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 view()
                                     .flex_1()
                                     .flex_col()
-                                    // Breadcrumbs + Vim/Modal Status Strip
+                                    // Unified Row (3): Breadcrumbs + Preview Tabs (2) + Far-Right Preview Controls (8) & (9)
                                     .child(
                                         view()
-                                            .h(px(26.0))
-                                            .px(px(12.0))
+                                            .test_id("unified-breadcrumbs-row")
+                                            .h(px(30.0))
+                                            .px(px(10.0))
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
@@ -3016,7 +3245,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                 .text_xs()
                                                 .text_color(move || theme().muted_foreground),
                                             )
-                                            .child(view().flex_1())
                                             .child(when(
                                                 move || hex_mode.get(),
                                                 move || pill_badge("HEX INSPECTOR"),
@@ -3034,6 +3262,64 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                     pill_badge(format!(
                                                         "LazyVim · <Space> ({leader_count} groups)"
                                                     ))
+                                                },
+                                            ))
+                                            .child(view().flex_1().min_w(px(8.0)))
+                                            // Preview Tabs (2) placed inside the right half of Row (3)
+                                            .child(when(
+                                                move || !hex_mode.get() && preview_area.with(PreviewAreaState::is_open),
+                                                move || {
+                                                    preview_tab_bar_view(
+                                                        preview_area,
+                                                        select_preview_tab,
+                                                        close_preview_tab,
+                                                    )
+                                                },
+                                            ))
+                                            // Typst Preview Toolbar Groups (8) [from (6)] & (9) [from (7)] at far right of Row (3)
+                                            .child(when(
+                                                move || {
+                                                    !hex_mode.get()
+                                                        && preview_area.with(|p| {
+                                                            p.active_tab().is_some_and(|t| {
+                                                                t.kind == PreviewKind::Typst
+                                                            })
+                                                        })
+                                                },
+                                                move || {
+                                                    let toolbar_sigs = TypstPreviewSignals {
+                                                        live_state: typst_live,
+                                                        zoom_percent: typst_zoom,
+                                                        preview_dark: typst_preview_dark,
+                                                        slide_mode: typst_slide_mode,
+                                                        icon_size_px: typst_icon_size_px,
+                                                        pinned_main: typst_pinned_main,
+                                                        typst_path_input,
+                                                        tinymist_path_input,
+                                                        selection: preview_selection,
+                                                        scroll_ref: preview_scroll_ref,
+                                                    };
+                                                    typst_top_toolbar_controls(
+                                                        toolbar_sigs,
+                                                        move || {
+                                                            dispatch(
+                                                                CommandId::ToggleTypstPreviewDarkMode,
+                                                            )
+                                                        },
+                                                        move || {
+                                                            dispatch(CommandId::ToggleTypstPinMain)
+                                                        },
+                                                        move || {
+                                                            dispatch(CommandId::ToggleTypstAssist)
+                                                        },
+                                                        move || {
+                                                            dispatch(CommandId::FormatTypstDocument)
+                                                        },
+                                                        move || {
+                                                            dispatch(CommandId::ExportTypstPdf)
+                                                        },
+                                                        trigger_typst_compile,
+                                                    )
                                                 },
                                             )),
                                     )
@@ -3197,9 +3483,26 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     diags
                                                                                 })
                                                                                 .on_selection_change(
-                                                                                    move |_sels: &Vec<EditorSelection>| {
+                                                                                    move |sels: &Vec<EditorSelection>| {
                                                                                         if let Some(api) = ed_for_sel.api::<EditorApi>() {
                                                                                             selected_text_sig.set(api.selected_text());
+                                                                                        }
+                                                                                        if suppress_editor_sync.get_untracked() {
+                                                                                            suppress_editor_sync.set(false);
+                                                                                            return;
+                                                                                        }
+                                                                                        if let Some(first) = sels.first()
+                                                                                            && let Some(tid) = active_tab_id.get_untracked()
+                                                                                            && preview_area.with_untracked(|p| {
+                                                                                                p.active_source_id == Some(tid)
+                                                                                                    && p.active_tab().is_some_and(|t| t.kind == PreviewKind::Typst)
+                                                                                            })
+                                                                                            && let Some(sync) = services.with(|s| s.tinymist_sync_for_tab(tid.0))
+                                                                                        {
+                                                                                            sync.sync_cursor_to_preview(
+                                                                                                first.head.line as usize,
+                                                                                                first.head.column as usize,
+                                                                                            );
                                                                                         }
                                                                                     },
                                                                                 )
@@ -3386,12 +3689,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         .flex_col()
                                                         .border_l_1()
                                                         .border_color(move || theme().border)
-                                                        // Preview Tab Bar (one switchable tab per previewed file)
-                                                        .child(preview_tab_bar_view(
-                                                            preview_area,
-                                                            select_preview_tab,
-                                                            close_preview_tab,
-                                                        ))
                                                         // Active Markdown Preview Body
                                                         .child(when(
                                                             move || {
@@ -3486,44 +3783,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                             typst_pinned_main,
                                                                         typst_path_input,
                                                                         tinymist_path_input,
+                                                                        selection: preview_selection,
+                                                                        scroll_ref:
+                                                                            preview_scroll_ref,
                                                                     };
                                                                 typst_live_preview_pane(
                                                                     preview_sigs,
-                                                                    move || {
-                                                                        dispatch(
-                                                                            CommandId::ToggleTypstPreviewDarkMode,
-                                                                        )
-                                                                    },
-                                                                    move || {
-                                                                        dispatch(
-                                                                            CommandId::ToggleTypstPinMain,
-                                                                        )
-                                                                    },
-                                                                    move || {
-                                                                        dispatch(
-                                                                            CommandId::FormatTypstDocument,
-                                                                        )
-                                                                    },
-                                                                    move || {
-                                                                        dispatch(
-                                                                            CommandId::ExportTypstPdf,
-                                                                        )
-                                                                    },
-                                                                    move || {
-                                                                        dispatch(
-                                                                            CommandId::ToggleTypstAssist,
-                                                                        )
-                                                                    },
-                                                                    trigger_typst_compile,
+                                                                    on_click_preview_sync,
                                                                     save_toolchain_paths,
                                                                     move || {
                                                                         dispatch(
                                                                             CommandId::ToggleSettingsModal,
-                                                                        )
-                                                                    },
-                                                                    move || {
-                                                                        dispatch(
-                                                                            CommandId::CloseActivePreviewTab,
                                                                         )
                                                                     },
                                                                 )
@@ -3649,7 +3919,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .child(
                     view()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(100.0))
                         .overflow_hidden()
                         .child(
                             text(move || toast_status.get())
@@ -3657,6 +3927,25 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 .text_color(move || theme().muted_foreground),
                         ),
                 )
+                // Moved from Row (4) -> Bottom Status Bar (5): Typst Live Preview status, Paths & Untile
+                .child(when(
+                    move || {
+                        !hex_mode.get()
+                            && preview_area.with(|p| {
+                                p.active_tab()
+                                    .is_some_and(|t| t.kind == PreviewKind::Typst)
+                            })
+                    },
+                    move || {
+                        typst_bottom_status_strip(
+                            typst_live,
+                            preview_selection,
+                            copy_preview_selection,
+                            move || dispatch(CommandId::ToggleSettingsModal),
+                            move || dispatch(CommandId::CloseActivePreviewTab),
+                        )
+                    },
+                ))
                 .child(status_pill(
                     move || {
                         if word_wrap.get() {

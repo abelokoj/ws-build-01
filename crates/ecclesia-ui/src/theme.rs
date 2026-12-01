@@ -4,11 +4,20 @@
 //! and optional accent overrides; light, dark, and high-contrast variants derive deterministically from
 //! calibrated lightness ladders and are verified by automated WCAG contrast tests.
 
-use nsh_base::Theme;
+use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarTheme, Theme, set_scrollbar_theme};
 use nsh_core::element::{Tokens, set_color_scheme, set_tokens};
+use nsh_core::geometry::px;
 use nsh_core::platform::Appearance;
+use nsh_core::prelude::SharedString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+/// Vertical scrollbar track width in logical points (matches `EcclesiaPDF`'s `WIDTH = 16.0`).
+pub const SCROLLBAR_TRACK_WIDTH_PX: f32 = 16.0;
+
+/// Minimum scrollbar thumb length in logical points (matches `EcclesiaPDF`'s `MIN_THUMB = 96.0`)
+/// so the thumb remains large and effortless to grab even in 147+ page documents.
+pub const SCROLLBAR_MIN_THUMB_PX: f32 = 96.0;
 
 /// Default monospace code font stack with bundled hinted `Maple Mono NF` first.
 pub const DEFAULT_CODE_FONT_STACK: &str = "\"Maple Mono NF\", \"JetBrains Mono\", \"Cascadia Code\", \"SF Mono\", ui-monospace, monospace";
@@ -869,10 +878,42 @@ pub fn tokens_for(choice: ThemeChoice) -> Tokens {
     theme.into_tokens()
 }
 
-/// Applies `choice` immediately across the live NSH reactive tree without restarting.
+/// Builds the global [`ScrollbarTheme`] matching `EcclesiaPDF`'s wide (`16px`) and tall
+/// (`96px` minimum thumb) grab-friendly scrollbars for both the main editor and live preview.
+#[must_use]
+pub fn ecclesia_scrollbar_theme() -> ScrollbarTheme {
+    let mut vertical = ScrollbarLook::default();
+    vertical.class = Some(SharedString::from(
+        "absolute inset-y-0 right-0 w-4 p-0.5 bg-sidebar/60 border-l border-border/50",
+    ));
+    vertical.thumb_class = Some(SharedString::from(
+        "w-full rounded-full bg-foreground/35 hover:bg-foreground/55 active:bg-foreground/75",
+    ));
+    vertical.accessibility_label = Some(SharedString::from("Vertical scrollbar"));
+
+    let mut horizontal = ScrollbarLook::default();
+    horizontal.class = Some(SharedString::from(
+        "absolute inset-x-0 bottom-0 h-4 p-0.5 bg-sidebar/60 border-t border-border/50",
+    ));
+    horizontal.thumb_class = Some(SharedString::from(
+        "h-full rounded-full bg-foreground/35 hover:bg-foreground/55 active:bg-foreground/75",
+    ));
+    horizontal.accessibility_label = Some(SharedString::from("Horizontal scrollbar"));
+
+    let mut sb = ScrollbarTheme::default();
+    sb.mode = ScrollbarMode::Always;
+    sb.min_thumb_length = px(SCROLLBAR_MIN_THUMB_PX);
+    sb.vertical = Some(vertical);
+    sb.horizontal = Some(horizontal);
+    sb
+}
+
+/// Applies `choice` immediately across the live NSH reactive tree without restarting, and installs
+/// EcclesiaPDF-grade scrollbars across both the main editor and preview scroll viewports.
 pub fn apply(choice: ThemeChoice) {
     set_tokens(tokens_for(choice));
     set_color_scheme(choice.appearance);
+    set_scrollbar_theme(Some(ecclesia_scrollbar_theme()));
 }
 
 #[cfg(test)]

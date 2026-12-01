@@ -18,3 +18,4 @@ thiserror.workspace = true
 regex = "1"
 log.workspace = true
 png = "0.18"
+flate2 = "1"

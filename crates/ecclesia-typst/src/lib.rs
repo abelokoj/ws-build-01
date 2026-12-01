@@ -29,8 +29,10 @@ pub mod config;
 pub mod dark_mode;
 pub mod export;
 pub mod lsp_client;
+pub mod pdf_text;
 pub mod preview_sync;
 pub mod project;
+pub mod synctex;
 pub mod tools;
 pub mod watch;
 
@@ -52,7 +54,9 @@ pub use config::{
     PreviewScrollSync, ProjectResolutionMode, SemanticTokensMode, ShowExportFileIn,
     SymbolCompletionMode, SyntaxOnlyMode, ThemePolarity, TinymistConfig,
 };
-pub use dark_mode::{invert_png_for_dark_mode, read_png_dimensions};
+pub use dark_mode::{
+    invert_png_for_dark_mode, invert_svg_for_dark_mode, read_png_dimensions, read_svg_dimensions_pt,
+};
 pub use export::{
     CommandCategory, CompileInvocation, CompilerDriverKind, ExportError, ExportFormat, PdfStandard,
     QueryFormat, TinymistCommand, build_compile_args,
@@ -61,11 +65,16 @@ pub use lsp_client::{
     LspCompletionItem, LspDiagnosticItem, LspHoverInfo, LspTextEdit, TinymistLspClient,
     apply_lsp_text_edits,
 };
+pub use pdf_text::{
+    PageTextLayer, SelectionHighlightRect, TextRun, extract_typst_pdf_text_layers,
+    parse_pdf_text_layers,
+};
 pub use preview_sync::{PageRect, PreviewLayoutMode, PreviewSpatialIndex, SourceSpan, SpatialItem};
 pub use project::{
     LockDocumentEntry, ProjectError, ProjectResolutionState, ResolutionSource,
     ResolvedProjectEntry, TinymistLockDatabase, resolve_output_path, scan_typst_dependencies,
 };
+pub use synctex::{EditorJumpTarget, PreviewJumpTarget, TinymistSyncSession};
 pub use tools::{
     BibEntry, InsertContext, OutlineHeading, PackageDownloadError, PackageNamespace, PackageSpec,
     PackageSpecError, PackageVersion, ProfileSample, SYMBOL_CATEGORIES, SymbolCategory,

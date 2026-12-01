@@ -1,9 +1,40 @@
-//! Unified monochrome Lucide-style SVG icon family (`DESIGN.md` §1).
+//! Unified monochrome Lucide-style SVG icon family (`DESIGN.md` §1) with EcclesiaPDF-grade
+//! optical viewBox normalization.
 //!
-//! All chrome icons are crisp `16x16` stroke-`1.5` SVGs rendered via NSH's native SVG element,
-//! never raw Unicode characters or emoji.
+//! Every SVG `viewBox` is optically normalized to a uniform `82%` visual ink span centered on
+//! its rendered pixels (mirroring `EcclesiaPDF`'s `normalize_toolbar_icons` pipeline) and cached
+//! once per icon so toolbar, rail, and chrome glyphs have identical perceived weight and zero
+//! per-frame base64 allocation.
+
+use std::sync::OnceLock;
 
 use nsh_core::prelude::*;
+
+/// Target optical ink coverage ratio inside each square SVG viewport (matches EcclesiaPDF `82%`).
+pub const OPTICAL_INK_FILL_RATIO: f32 = 0.82;
+
+/// Default toolbar icon glyph size in logical points.
+pub const DEFAULT_TOOLBAR_ICON_SIZE_PX: f32 = 18.0;
+/// Minimum user-configurable toolbar icon glyph size in logical points.
+pub const MIN_TOOLBAR_ICON_SIZE_PX: f32 = 14.0;
+/// Maximum user-configurable toolbar icon glyph size in logical points.
+pub const MAX_TOOLBAR_ICON_SIZE_PX: f32 = 36.0;
+
+/// Default left-rail / sidebar icon glyph size in logical points.
+pub const DEFAULT_SIDEBAR_ICON_SIZE_PX: f32 = 18.0;
+/// Minimum user-configurable sidebar icon glyph size in logical points.
+pub const MIN_SIDEBAR_ICON_SIZE_PX: f32 = 14.0;
+/// Maximum user-configurable sidebar icon glyph size in logical points.
+pub const MAX_SIDEBAR_ICON_SIZE_PX: f32 = 36.0;
+
+/// Clamps an optional icon size setting into `[min, max]`, falling back to `default`.
+#[must_use]
+pub fn clamp_icon_size(value: Option<f32>, default: f32, min: f32, max: f32) -> f32 {
+    value
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
 
 /// Every chrome icon used across Ecclesia Editor's Vivaldi-inspired shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,25 +237,143 @@ impl Icon {
         }
     }
 
-    /// Returns a complete standalone SVG markup string for this icon.
+    /// Stable dense index (`0..Self::COUNT`) for per-icon static caches.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Folder => 0,
+            Self::Layers => 1,
+            Self::FileText => 2,
+            Self::Search => 3,
+            Self::GitBranch => 4,
+            Self::BookOpen => 5,
+            Self::Bookmark => 6,
+            Self::AlertTriangle => 7,
+            Self::Archive => 8,
+            Self::Terminal => 9,
+            Self::Settings => 10,
+            Self::Pause => 11,
+            Self::PanelLeft => 12,
+            Self::LayoutGrid => 13,
+            Self::Plus => 14,
+            Self::Close => 15,
+            Self::Zap => 16,
+            Self::Sun => 17,
+            Self::Moon => 18,
+            Self::Trash => 19,
+            Self::Pin => 20,
+            Self::ChevronDown => 21,
+            Self::Home => 22,
+            Self::Shield => 23,
+            Self::Lock => 24,
+            Self::Keyboard => 25,
+            Self::Sigma => 26,
+            Self::Sparkles => 27,
+            Self::Type => 28,
+            Self::Download => 29,
+            Self::RefreshCw => 30,
+            Self::ZoomIn => 31,
+            Self::ZoomOut => 32,
+            Self::Maximize => 33,
+            Self::Code => 34,
+            Self::Wand => 35,
+            Self::Package => 36,
+            Self::FileCheck => 37,
+            Self::ListTree => 38,
+            Self::Presentation => 39,
+        }
+    }
+
+    /// Total number of icons in [`Icon`].
+    pub const COUNT: usize = 40;
+
+    /// Computes and caches the optically normalized square `viewBox` (`(x, y, side, side)`) so
+    /// this icon's rendered ink fills an exact [`OPTICAL_INK_FILL_RATIO`] (`82%`) span centered in
+    /// the viewport, matching EcclesiaPDF's toolbar icon normalization.
+    #[must_use]
+    pub fn normalized_view_box(self) -> (f32, f32, f32, f32) {
+        static CACHE: [OnceLock<(f32, f32, f32, f32)>; Icon::COUNT] =
+            [const { OnceLock::new() }; Icon::COUNT];
+        *CACHE[self.index()].get_or_init(|| {
+            let raw_svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{}</svg>"##,
+                self.svg_paths()
+            );
+            let Ok(raster) = nsh_core::svg::rasterize(raw_svg.as_bytes(), 64) else {
+                return (0.0, 0.0, 24.0, 24.0);
+            };
+            let w = raster.width as usize;
+            let h = raster.height as usize;
+            if w == 0 || h == 0 {
+                return (0.0, 0.0, 24.0, 24.0);
+            }
+            let mut min_x = w;
+            let mut min_y = h;
+            let mut max_x = 0usize;
+            let mut max_y = 0usize;
+            let mut any = false;
+            for y in 0..h {
+                for x in 0..w {
+                    let alpha = raster.pixels[(y * w + x) * 4 + 3];
+                    if alpha > 16 {
+                        any = true;
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            if !any {
+                return (0.0, 0.0, 24.0, 24.0);
+            }
+            let scale_x = 24.0 / w as f32;
+            let scale_y = 24.0 / h as f32;
+            let x0 = min_x as f32 * scale_x;
+            let y0 = min_y as f32 * scale_y;
+            let x1 = (max_x + 1) as f32 * scale_x;
+            let y1 = (max_y + 1) as f32 * scale_y;
+            let ink_w = (x1 - x0).max(1.0);
+            let ink_h = (y1 - y0).max(1.0);
+            let side = (ink_w.max(ink_h) / OPTICAL_INK_FILL_RATIO).clamp(8.0, 32.0);
+            let cx = (x0 + x1) * 0.5;
+            let cy = (y0 + y1) * 0.5;
+            (cx - side * 0.5, cy - side * 0.5, side, side)
+        })
+    }
+
+    /// Returns a complete optically normalized standalone SVG markup string for this icon.
     #[must_use]
     pub fn to_svg(self, stroke: &str) -> String {
+        let (vx, vy, vw, vh) = self.normalized_view_box();
         format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="{vx:.2} {vy:.2} {vw:.2} {vh:.2}" fill="none" stroke="{stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
             self.svg_paths()
         )
     }
 
-    /// Encodes the icon as an inline `data:image/svg+xml;base64,...` URI.
+    /// Encodes the optically normalized icon as an inline `data:image/svg+xml;base64,...` URI.
+    ///
+    /// Caches `"currentColor"` URIs statically per icon for zero-allocation UI redraws.
     #[must_use]
     pub fn data_uri(self, stroke: &str) -> String {
-        use base64::Engine as _;
-        let markup = self.to_svg(stroke);
-        format!(
-            "data:image/svg+xml;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(markup.as_bytes())
-        )
+        if stroke == "currentColor" {
+            static CURRENT_COLOR_CACHE: [OnceLock<String>; Icon::COUNT] =
+                [const { OnceLock::new() }; Icon::COUNT];
+            return CURRENT_COLOR_CACHE[self.index()]
+                .get_or_init(|| encode_svg_uri(&self.to_svg("currentColor")))
+                .clone();
+        }
+        encode_svg_uri(&self.to_svg(stroke))
     }
+}
+
+fn encode_svg_uri(markup: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(markup.as_bytes())
+    )
 }
 
 /// Renders an [`Icon`] at `size_px` using `currentColor` / theme foreground tint.

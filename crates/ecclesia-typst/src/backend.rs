@@ -647,28 +647,111 @@ pub fn list_available_typst_fonts(typst_binary: &Path, working_dir: Option<&Path
     fonts.into_iter().collect()
 }
 
-/// One Typst page rendered to PNG and encoded as inline light/dark `data:` URIs for live preview.
+/// One Typst page rendered for live preview (either razor-sharp lazy disk-backed vector SVG or
+/// inline light/dark PNG `data:` URIs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderedTypstPage {
     /// 0-based page index in document order.
     pub page_index: usize,
-    /// Raw byte length of the rendered PNG image prior to base64 encoding.
+    /// Raw byte length of the rendered image/SVG payload.
     pub png_bytes_len: usize,
-    /// Natural pixel width of the rendered PNG page.
+    /// Natural width in pixels (or rounded Typst points for vector SVG pages).
     pub width_px: u32,
-    /// Natural pixel height of the rendered PNG page.
+    /// Natural height in pixels (or rounded Typst points for vector SVG pages).
     pub height_px: u32,
-    /// Inline light-mode `data:image/png;base64,...` URI.
+    /// Exact Typst page width in points (`width_pt * 100` stored as integer tenths-of-pt for `Eq`).
+    #[serde(default)]
+    pub width_pt_x100: u32,
+    /// Exact Typst page height in points (`height_pt * 100` stored as integer tenths-of-pt for `Eq`).
+    #[serde(default)]
+    pub height_pt_x100: u32,
+    /// Optional disk path to a live vector `.svg` page emitted by `typst watch --format svg`.
+    /// Loaded lazily ONLY for currently visible viewport pages so 147+ page documents use minimal RAM.
+    #[serde(default)]
+    pub svg_path: Option<PathBuf>,
+    /// Monotonic compile revision stamped on this page so reactive image closures refresh in place.
+    #[serde(default)]
+    pub render_rev: u64,
+    /// Inline light-mode `data:image/png;base64,...` or `data:image/svg+xml;base64,...` URI.
     pub data_uri: String,
-    /// Inline hue-preserving dark-mode `data:image/png;base64,...` URI.
+    /// Inline hue-preserving dark-mode `data:` URI.
     pub dark_data_uri: String,
 }
 
 impl RenderedTypstPage {
+    /// Creates a lightweight vector SVG page descriptor backed by `svg_path` on disk.
+    #[must_use]
+    pub fn from_svg_file(
+        page_index: usize,
+        svg_path: PathBuf,
+        svg_bytes_len: usize,
+        width_pt: f32,
+        height_pt: f32,
+        render_rev: u64,
+    ) -> Self {
+        let w_pt = width_pt.max(1.0);
+        let h_pt = height_pt.max(1.0);
+        Self {
+            page_index,
+            png_bytes_len: svg_bytes_len,
+            width_px: w_pt.round().max(1.0) as u32,
+            height_px: h_pt.round().max(1.0) as u32,
+            width_pt_x100: (w_pt * 100.0).round() as u32,
+            height_pt_x100: (h_pt * 100.0).round() as u32,
+            svg_path: Some(svg_path),
+            render_rev,
+            data_uri: String::new(),
+            dark_data_uri: String::new(),
+        }
+    }
+
+    /// Exact Typst page width in points (`pt`), falling back to `width_px`.
+    #[must_use]
+    pub fn width_pt(&self) -> f32 {
+        if self.width_pt_x100 > 0 {
+            self.width_pt_x100 as f32 / 100.0
+        } else {
+            self.width_px.max(1) as f32
+        }
+    }
+
+    /// Exact Typst page height in points (`pt`), falling back to `height_px`.
+    #[must_use]
+    pub fn height_pt(&self) -> f32 {
+        if self.height_pt_x100 > 0 {
+            self.height_pt_x100 as f32 / 100.0
+        } else {
+            self.height_px.max(1) as f32
+        }
+    }
+
+    /// Loads and encodes the crisp display `data:` URI for this page (on demand for disk-backed
+    /// vector SVG pages, or from inline light/dark URIs for PNG pages).
+    #[must_use]
+    pub fn load_display_data_uri(&self, dark_mode: bool) -> String {
+        if let Some(svg_path) = &self.svg_path
+            && let Ok(svg_xml) = std::fs::read_to_string(svg_path)
+            && !svg_xml.is_empty()
+        {
+            let final_xml = if dark_mode {
+                crate::dark_mode::invert_svg_for_dark_mode(&svg_xml)
+            } else {
+                svg_xml
+            };
+            let encoded = base64::engine::general_purpose::STANDARD.encode(final_xml.as_bytes());
+            return format!("data:image/svg+xml;base64,{encoded}");
+        }
+        if dark_mode && !self.dark_data_uri.is_empty() {
+            self.dark_data_uri.clone()
+        } else {
+            self.data_uri.clone()
+        }
+    }
+
     /// Lazily generates [`Self::dark_data_uri`] on demand from [`Self::data_uri`] if it was
     /// deferred during fast light-mode incremental compilation.
     pub fn ensure_dark_data_uri(&mut self) {
-        if !self.dark_data_uri.is_empty() {
+        if !self.dark_data_uri.is_empty() || self.svg_path.is_some() {
             return;
         }
         let Some(b64) = self.data_uri.strip_prefix("data:image/png;base64,") else {
@@ -718,6 +801,10 @@ pub(crate) fn build_rendered_page_fast(
         png_bytes_len,
         width_px,
         height_px,
+        width_pt_x100: 0,
+        height_pt_x100: 0,
+        svg_path: None,
+        render_rev: 0,
         data_uri,
         dark_data_uri,
     }

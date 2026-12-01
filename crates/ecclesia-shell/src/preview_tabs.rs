@@ -44,7 +44,7 @@ pub struct PreviewTab {
 }
 
 /// Reactive state of the tabbed right-side Preview Area.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PreviewAreaState {
     /// Open preview tabs in left-to-right display order.
     pub tabs: Vec<PreviewTab>,
@@ -202,8 +202,8 @@ pub fn detect_preview_kind(lang: &str, title: &str, is_buffer_note: bool) -> Opt
     }
 }
 
-/// Renders the horizontal tab bar at the top of the right-side Preview Area so each previewed
-/// editor tab has its own switchable, closeable preview tab.
+/// Renders the compact inline preview tab pills inside the unified top breadcrumbs row `(3)`
+/// (moved from `(2)` so preview pages begin immediately beneath the top strip).
 pub(crate) fn preview_tab_bar_view(
     preview_area: Signal<PreviewAreaState>,
     on_select: impl Fn(TabId) + Copy + 'static,
@@ -211,14 +211,10 @@ pub(crate) fn preview_tab_bar_view(
 ) -> impl IntoElement {
     view()
         .test_id("preview-tab-bar")
-        .h(px(30.0))
-        .px(px(6.0))
+        .h(px(26.0))
         .flex_row()
         .items_center()
         .gap_1()
-        .bg(move || theme().sidebar)
-        .border_b_1()
-        .border_color(move || theme().border)
         .overflow_hidden()
         .child(each(
             move || preview_area.with(|p| p.tabs.clone()),
@@ -229,15 +225,15 @@ pub(crate) fn preview_tab_bar_view(
                 let is_active =
                     move || preview_area.with(|p| p.active_source_id == Some(source_id));
                 view()
-                    .h(px(24.0))
+                    .h(px(22.0))
                     .flex_row()
                     .items_center()
                     .rounded(px(5.0))
                     .bg(move || {
                         if is_active() {
-                            theme().background
+                            theme().secondary
                         } else {
-                            theme().sidebar
+                            theme().background
                         }
                     })
                     .border_1()
@@ -245,15 +241,15 @@ pub(crate) fn preview_tab_bar_view(
                         if is_active() {
                             theme().border
                         } else {
-                            theme().sidebar
+                            theme().background
                         }
                     })
                     .child(
                         button()
                             .on_press(move || on_select(source_id))
-                            .h(px(24.0))
-                            .pl(px(8.0))
-                            .pr(px(5.0))
+                            .h(px(22.0))
+                            .pl(px(7.0))
+                            .pr(px(4.0))
                             .flex_row()
                             .items_center()
                             .gap_1()
@@ -263,7 +259,7 @@ pub(crate) fn preview_tab_bar_view(
                                     PreviewKind::Typst => Icon::BookOpen,
                                     PreviewKind::Markdown => Icon::FileText,
                                 },
-                                11.0,
+                                12.0,
                             ))
                             .child(
                                 text(move || format!("Preview {}", tab_sig.get().title))
@@ -279,9 +275,9 @@ pub(crate) fn preview_tab_bar_view(
                                 tab_sig.get_untracked().title
                             ))
                             .on_press(move || on_close(source_id))
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .mr(px(3.0))
+                            .w(px(17.0))
+                            .h(px(17.0))
+                            .mr(px(2.0))
                             .rounded(px(4.0))
                             .items_center()
                             .justify_center()

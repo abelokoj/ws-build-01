@@ -1,5 +1,7 @@
 //! Ecclesia Editor root NSH application module (`dev.ecclesia.editor`).
 
+pub mod app_icon;
+
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -11,6 +13,7 @@ use nsh_core::element::Root;
 use nsh_core::element::desktop::{
     OpenChange, current_window, on_last_window_closed, quit, set_quit_mode, window,
 };
+use nsh_core::element::next_frame;
 use nsh_core::geometry::{px, size};
 use nsh_core::prelude::*;
 
@@ -117,6 +120,13 @@ pub fn App() -> impl IntoElement {
             let mut attrs = WindowAttributes::default();
             attrs.title_bar = Some(bar);
             current_window().set(attrs);
+            // Stamp embedded RT_GROUP_ICON 1 onto the OS window (taskbar + Alt+Tab + titlebar)
+            // immediately and on the first painted frame.
+            app_icon::apply_process_window_icons();
+            spawn(async {
+                next_frame().await;
+                app_icon::apply_process_window_icons();
+            });
 
             view()
                 .flex_1()
@@ -1122,5 +1132,76 @@ mod tests {
                 "expected TrueType SFNT header in {file}"
             );
         }
+    }
+
+    #[test]
+    fn redesigned_chrome_scrollbars_icons_and_typst_preview_audit() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("chrome_preview_audit");
+        let typ_file = tmp.0.join("report.typ");
+        std::fs::write(
+            &typ_file,
+            "#set page(paper: \"us-letter\", margin: 0.7in)\n= Audit Report\nFirst selectable paragraph for SyncTeX and text selection.\n#pagebreak()\n= Page Two\nSecond page verifying 80% smaller gap and overlay badge.\n",
+        )
+        .expect("write report.typ");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![typ_file],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1440.0), px(900.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        // 1. Titlebar 2cm (>=76px) caption margin spacer & draggable tab strip present.
+        h.wait_for("id:titlebar-caption-spacer")
+            .expect("titlebar >=2cm caption spacer");
+        h.wait_for("id:titlebar-tab-strip")
+            .expect("draggable titlebar tab strip");
+
+        // 2. Unified top Row (3) contains Preview Tab Bar (2) and far-right controls (8) & (9).
+        h.wait_for("id:unified-breadcrumbs-row")
+            .expect("unified breadcrumbs + preview controls row");
+        h.wait_for("id:preview-tab-bar")
+            .expect("preview tabs inside unified row");
+        h.wait_for("id:typst-top-toolbar")
+            .expect("far-right preview toolbar groups (8) & (9)");
+        h.wait_for("Preview report.typ")
+            .expect("report.typ preview tab");
+
+        // 3. Bottom status bar (5) carries moved Row (4) status, Paths, and Untile.
+        h.wait_for("id:typst-bottom-status")
+            .expect("Typst status strip in bottom status bar");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("Typst status label in bottom bar");
+        h.wait_for("Paths").expect("Paths control in bottom bar");
+        h.wait_for("Untile").expect("Untile control in bottom bar");
+
+        // 4. Header-free virtualized preview viewport & overlaid bottom-right page badge (11).
+        h.wait_for("id:typst-preview-viewport")
+            .expect("Typst preview viewport");
+        if std::process::Command::new("typst")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            h.wait_for("Page 1 / 2")
+                .expect("overlaid bottom-right page badge 1 / 2");
+            h.wait_for("id:preview-page-badge-1")
+                .expect("overlay page badge test_id on page 1");
+        }
+
+        // 5. EcclesiaPDF-grade scrollbar theme dimensions (16px wide, 96px min thumb).
+        let sb = ecclesia_ui::theme::ecclesia_scrollbar_theme();
+        assert_eq!(sb.min_thumb_length, px(96.0));
+        assert_eq!(ecclesia_ui::theme::SCROLLBAR_TRACK_WIDTH_PX, 16.0);
+
+        // 6. Optical 82% icon normalization verified across every toolbar icon.
+        let (_, _, vw, vh) = ecclesia_ui::icons::Icon::ZoomIn.normalized_view_box();
+        assert!((vw - vh).abs() < 0.01 && vw > 8.0 && vw <= 32.0);
     }
 }

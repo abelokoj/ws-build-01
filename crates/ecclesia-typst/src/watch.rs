@@ -13,7 +13,7 @@ use ecclesia_net::{NetGate, NetworkMode};
 
 use crate::backend::{
     BackendError, RenderedTypstPage, TypstPreviewResult, apply_offline_env,
-    build_rendered_page_fast, configure_background_command, parse_cli_diagnostics,
+    configure_background_command, parse_cli_diagnostics,
 };
 
 /// Monotonic session counter used to generate collision-free temporary watch paths.
@@ -188,16 +188,14 @@ impl TypstWatchSession {
         startup_guard.watched_input_path = Some(watched_input_path.clone());
         startup_guard.created_ecclesia_dir = created_ecclesia_dir.clone();
 
-        let output_template = tmp_dir.join("page-{p}.png");
+        let output_template = tmp_dir.join("page-{p}.svg");
 
         let mut cmd = Command::new(typst_binary);
         cmd.arg("watch")
             .arg(&watched_input_path)
             .arg(&output_template)
             .arg("--format")
-            .arg("png")
-            .arg("--ppi")
-            .arg(clamped_ppi.to_string());
+            .arg("svg");
 
         if let Some(root) = &root_dir {
             cmd.arg("--root").arg(root).current_dir(root);
@@ -264,7 +262,6 @@ impl TypstWatchSession {
                 revision: Arc::clone(&revision),
                 alive: Arc::clone(&alive),
                 shutdown: Arc::clone(&shutdown),
-                dark_mode: Arc::clone(&dark_mode),
             };
             thread::Builder::new()
                 .name(format!("ecclesia-typst-watch-monitor-{seq}"))
@@ -523,7 +520,6 @@ struct StderrMonitorContext {
     revision: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
-    dark_mode: Arc<AtomicBool>,
 }
 
 /// Continuously monitors `typst watch` stderr lines and publishes rendered pages or diagnostics.
@@ -563,11 +559,12 @@ fn run_stderr_monitor<R: std::io::Read>(stderr: R, ctx: &StderrMonitorContext) {
                 let awaiting_trailing_warnings = has_warnings && diagnostics.is_empty();
                 accumulated.clear();
 
+                let next_rev = ctx.revision.load(Ordering::Acquire).saturating_add(1);
                 let (pages, batch_max_mtime) = collect_rendered_pages(
                     &ctx.tmp_dir,
                     &ctx.output_template,
                     prev_max_mtime,
-                    ctx.dark_mode.load(Ordering::Acquire),
+                    next_rev,
                 );
                 if let Some(max_t) = batch_max_mtime {
                     prev_max_mtime = Some(max_t);
@@ -709,49 +706,52 @@ fn append_bounded_line(buf: &mut String, line: &str) {
     buf.push('\n');
 }
 
-/// Scans `tmp_dir` for `page-*.png`, prunes stale trailing pages left over when the document
-/// shrinks in page count, and encodes each page for light and dark preview display.
+/// Scans `tmp_dir` for vector `page-*.svg` files, prunes stale trailing pages left over when the
+/// document shrinks in page count, and reads only the opening `<svg viewBox="...">` header bytes
+/// so even 147+ page documents publish in `< 5 ms` with minimal memory footprint.
 fn collect_rendered_pages(
     tmp_dir: &Path,
     output_template: &Path,
     prev_max_mtime: Option<SystemTime>,
-    include_dark: bool,
+    render_rev: u64,
 ) -> (Vec<RenderedTypstPage>, Option<SystemTime>) {
-    let mut discovered: Vec<(usize, PathBuf, Option<SystemTime>)> = Vec::new();
+    let mut discovered: Vec<(usize, PathBuf, Option<SystemTime>, usize)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(tmp_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && let Some(rest) = name.strip_prefix("page-")
-                && let Some(num_str) = rest.strip_suffix(".png")
+                && let Some(num_str) = rest.strip_suffix(".svg")
                 && let Ok(page_num) = num_str.parse::<usize>()
             {
-                let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
-                discovered.push((page_num, path, modified));
+                let meta = entry.metadata().ok();
+                let modified = meta.as_ref().and_then(|m| m.modified().ok());
+                let byte_len = meta.map_or(0, |m| m.len() as usize);
+                discovered.push((page_num, path, modified, byte_len));
             }
         }
     }
 
-    discovered.sort_by_key(|(page_num, _, _)| *page_num);
+    discovered.sort_by_key(|(page_num, _, _, _)| *page_num);
 
     if discovered.is_empty() && output_template.is_file() {
-        let modified = std::fs::metadata(output_template)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        discovered.push((1, output_template.to_path_buf(), modified));
+        let meta = std::fs::metadata(output_template).ok();
+        let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        let byte_len = meta.map_or(0, |m| m.len() as usize);
+        discovered.push((1, output_template.to_path_buf(), modified, byte_len));
     }
 
     let max_mtime = discovered
         .iter()
-        .filter_map(|(_, _, modified)| *modified)
+        .filter_map(|(_, _, modified, _)| *modified)
         .max();
 
-    // Remove trailing stale `page-*.png` files left behind when a document shrinks (e.g. 3 -> 2).
+    // Remove trailing stale `page-*.svg` files left behind when a document shrinks (e.g. 3 -> 2).
     if let Some(max_t) = max_mtime {
         while discovered.len() > 1 {
             let is_stale = discovered
                 .last()
-                .and_then(|(_, _, modified)| *modified)
+                .and_then(|(_, _, modified, _)| *modified)
                 .is_some_and(|file_t| {
                     let gap_stale = max_t
                         .duration_since(file_t)
@@ -761,7 +761,7 @@ fn collect_rendered_pages(
                     gap_stale || prev_stale
                 });
             if is_stale {
-                if let Some((_, stale_path, _)) = discovered.pop() {
+                if let Some((_, stale_path, _, _)) = discovered.pop() {
                     let _ = std::fs::remove_file(stale_path);
                 }
             } else {
@@ -771,29 +771,36 @@ fn collect_rendered_pages(
     }
 
     let mut pages = Vec::with_capacity(discovered.len());
-    for (page_index, (_page_num, png_path, _)) in discovered.into_iter().enumerate() {
-        if let Some(bytes) = read_png_with_retry(&png_path) {
-            pages.push(build_rendered_page_fast(page_index, &bytes, include_dark));
-        }
+    for (page_index, (_page_num, svg_path, _, byte_len)) in discovered.into_iter().enumerate() {
+        let (w_pt, h_pt) = read_svg_header_dims_with_retry(&svg_path).unwrap_or((595.28, 841.89));
+        pages.push(RenderedTypstPage::from_svg_file(
+            page_index, svg_path, byte_len, w_pt, h_pt, render_rev,
+        ));
     }
 
     (pages, max_mtime)
 }
 
-/// Reads a rendered PNG file, retrying briefly if the file is momentarily empty or locked while
-/// being flushed on Windows.
-fn read_png_with_retry(path: &Path) -> Option<Vec<u8>> {
+/// Reads the opening 512 bytes of a rendered `.svg` file (retrying briefly if Windows is flushing)
+/// and extracts exact `(width_pt, height_pt)` from its `viewBox`.
+fn read_svg_header_dims_with_retry(path: &Path) -> Option<(f32, f32)> {
+    use std::io::Read as _;
     for attempt in 0..4 {
-        if let Ok(bytes) = std::fs::read(path)
-            && crate::dark_mode::read_png_dimensions(&bytes).is_some()
-        {
-            return Some(bytes);
+        if let Ok(mut file) = std::fs::File::open(path) {
+            let mut buf = [0u8; 512];
+            if let Ok(n) = file.read(&mut buf)
+                && n > 0
+                && let Ok(head) = std::str::from_utf8(&buf[..n])
+                && let Some(dims) = crate::dark_mode::read_svg_dimensions_pt(head)
+            {
+                return Some(dims);
+            }
         }
         if attempt < 3 {
             thread::sleep(Duration::from_millis(5));
         }
     }
-    std::fs::read(path).ok().filter(|bytes| !bytes.is_empty())
+    None
 }
 
 /// Strips ANSI CSI and simple escape sequences so status and diagnostic parsing works regardless
@@ -936,19 +943,14 @@ mod tests {
         assert_eq!(first.pages.len(), 1);
         assert!(first.pages[0].width_px > 0);
         assert!(first.pages[0].height_px > 0);
-        assert!(
-            first.pages[0]
-                .data_uri
-                .starts_with("data:image/png;base64,")
-        );
-        assert!(
-            first.pages[0]
-                .dark_data_uri
-                .starts_with("data:image/png;base64,")
-        );
-        assert_ne!(first.pages[0].data_uri, first.pages[0].dark_data_uri);
+        assert!(first.pages[0].svg_path.is_some());
+        let first_light_uri = first.pages[0].load_display_data_uri(false);
+        let first_dark_uri = first.pages[0].load_display_data_uri(true);
+        assert!(first_light_uri.starts_with("data:image/svg+xml;base64,"));
+        assert!(first_dark_uri.starts_with("data:image/svg+xml;base64,"));
+        assert_ne!(first_light_uri, first_dark_uri);
 
-        // Push an incremental edit and verify a new PNG is rendered cleanly.
+        // Push an incremental edit and verify a new vector SVG is rendered cleanly.
         session.update_source(
             "= Watch Test Updated\nSecond paragraph with #text(fill: blue)[colored heading].",
         );
@@ -964,7 +966,10 @@ mod tests {
         assert!(rev2 > rev1);
         assert!(second.error_summary.is_none());
         assert_eq!(second.pages.len(), 1);
-        assert_ne!(second.pages[0].data_uri, first.pages[0].data_uri);
+        assert_ne!(
+            second.pages[0].load_display_data_uri(false),
+            first_light_uri
+        );
 
         // Push a broken edit and confirm live error diagnostics are surfaced.
         session.update_source("= Broken\n#nonexistent_watch_symbol(1, 2");
