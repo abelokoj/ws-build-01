@@ -334,11 +334,39 @@ pub fn map_token(ty: TokenType) -> Option<EditorToken> {
 /// and extensionless scripts).
 #[must_use]
 pub fn detect_language(filename: Option<&str>, content: &str) -> Option<&'static str> {
-    if let Some(name) = filename
-        && let Some(lexer) = pygments_rs::lexer_for_filename(name, Some(content))
-        && let Some(alias) = lexer.aliases().first()
-    {
-        return Some(alias);
+    if let Some(name) = filename {
+        // Fast-path canonical extension normalization so Typst, Markdown, and common languages
+        // never fall back to plain text regardless of Pygments glob tables or letter case.
+        if let Some(ext) = std::path::Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+        {
+            let fast = match ext.to_ascii_lowercase().as_str() {
+                "typ" => Some("typst"),
+                "md" | "markdown" | "mdx" | "mkd" | "mkdn" => Some("markdown"),
+                "rs" => Some("rust"),
+                "py" | "pyw" => Some("python"),
+                "js" | "mjs" | "cjs" => Some("javascript"),
+                "ts" | "mts" | "cts" => Some("typescript"),
+                "tsx" => Some("tsx"),
+                "jsx" => Some("jsx"),
+                "json" | "jsonc" => Some("json"),
+                "toml" => Some("toml"),
+                "yaml" | "yml" => Some("yaml"),
+                "html" | "htm" => Some("html"),
+                "css" => Some("css"),
+                "txt" => Some("text"),
+                _ => None,
+            };
+            if let Some(lang) = fast {
+                return Some(lang);
+            }
+        }
+        if let Some(lexer) = pygments_rs::lexer_for_filename(name, Some(content))
+            && let Some(alias) = lexer.aliases().first()
+        {
+            return Some(alias);
+        }
     }
     if !content.trim().is_empty()
         && let Some(lexer) = pygments_rs::guess_lexer(content)
@@ -457,6 +485,13 @@ mod tests {
     #[test]
     fn detect_language_recognizes_filename_and_shebang() {
         assert_eq!(detect_language(Some("lib.rs"), ""), Some("rust"));
+        assert_eq!(detect_language(Some("paper.typ"), ""), Some("typst"));
+        assert_eq!(detect_language(Some("THESIS.TYP"), ""), Some("typst"));
+        assert_eq!(detect_language(Some("README.md"), ""), Some("markdown"));
+        assert_eq!(
+            detect_language(Some("notes.markdown"), ""),
+            Some("markdown")
+        );
         assert_eq!(
             detect_language(None, "#!/usr/bin/env python3\nprint('hi')\n"),
             Some("python")

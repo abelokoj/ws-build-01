@@ -70,6 +70,10 @@ pub enum CommandId {
     OpenTypstSample,
     /// Open Markdown sample guide with native NSH `TextView` live preview.
     OpenMarkdownSample,
+    /// Open or focus the live Preview Tab to the right for the active Typst or Markdown file (`Ctrl+K V`).
+    OpenPreviewToSide,
+    /// Close the currently focused Preview Tab in the right-side Preview Area.
+    CloseActivePreviewTab,
     /// Cycle Markdown display mode (`Split` -> `Preview Only` -> `Source Only`).
     CycleMarkdownViewMode,
     /// Open Settings modal for `typst` and `tinymist` binary paths.
@@ -434,6 +438,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+K S",
     },
     CommandSpec {
+        id: CommandId::OpenPreviewToSide,
+        title: "Open Preview to the Side (Typst / Markdown)",
+        category: "Preview",
+        shortcut: "Ctrl+K V",
+    },
+    CommandSpec {
+        id: CommandId::CloseActivePreviewTab,
+        title: "Close Active Preview Tab",
+        category: "Preview",
+        shortcut: "",
+    },
+    CommandSpec {
         id: CommandId::OpenTypstSample,
         title: "Open Typst Paper & Live Preview (paper.typ)",
         category: "Typst",
@@ -441,9 +457,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: CommandId::CompileTypstNow,
-        title: "Typst: Open / Recompile Live Preview to Side",
+        title: "Typst: Recompile Live Preview",
         category: "Typst",
-        shortcut: "Ctrl+K V",
+        shortcut: "F5",
     },
     CommandSpec {
         id: CommandId::ToggleTypstPreviewDarkMode,

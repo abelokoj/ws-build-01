@@ -16,7 +16,6 @@ use nsh_core::prelude::*;
 
 use crate::commands::CommandId;
 use crate::context_menu::EditorContextMenuState;
-use crate::markdown::is_markdown_language;
 use crate::typst_assist::TypstAssistState;
 
 /// First-class Typst language configuration registered with `nsh_base::editor` so `Ctrl+/`
@@ -48,7 +47,6 @@ pub(crate) fn register_typst_editor_language() {
 /// Shared reactive handles used by global VS Code keyboard shortcuts and overlays.
 #[derive(Clone, Copy)]
 pub(crate) struct ShortcutHandles {
-    pub active_lang: Signal<SharedString>,
     pub editor_ref: ComponentRef<Editor>,
     pub quick_open: Signal<bool>,
     pub go_to_line_open: Signal<bool>,
@@ -273,17 +271,7 @@ pub(crate) fn register_shell_shortcuts(
     bind("mod+shift+m", CommandId::CycleMarkdownViewMode);
 
     // `Ctrl+Shift+V`: Standard VS Code "Open Preview" (works for both Typst & Markdown!).
-    on_key_with("mod+shift+v", ALWAYS_OVERRIDE, move |_| {
-        handles.chord_pending.set(false);
-        let lang = handles.active_lang.get_untracked();
-        if lang.as_str() == "typst" {
-            dispatch(CommandId::CompileTypstNow);
-        } else if is_markdown_language(lang.as_str()) {
-            dispatch(CommandId::CycleMarkdownViewMode);
-        } else {
-            dispatch(CommandId::CycleTileLayout);
-        }
-    });
+    bind("mod+shift+v", CommandId::OpenPreviewToSide);
 
     // --- 5. Standard VS Code Zoom (`Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0`) & Typst Icon Size ---
     bind("mod+=", CommandId::TypstPreviewZoomIn);
@@ -367,7 +355,6 @@ pub(crate) fn register_shell_shortcuts(
 /// finishes or is cancelled.
 pub(crate) fn chord_key_bindings_view(
     chord_pending: Signal<bool>,
-    active_lang: Signal<SharedString>,
     dispatch: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let bind_chord = move |plain: &'static str, modded: &'static str, cmd: CommandId| {
@@ -381,16 +368,11 @@ pub(crate) fn chord_key_bindings_view(
         });
     };
 
-    // Standard VS Code / Tinymist: `Ctrl+K V` -> Open Preview to the Side (Typst & Markdown)!
-    for key in ["v", "mod+v"] {
+    // Standard VS Code / Tinymist: `Ctrl+K V` / `Ctrl+K Ctrl+V` -> Open Preview to the Side (Typst & Markdown)!
+    for key in ["v", "mod+v", "shift+v", "mod+shift+v"] {
         on_key_with(key, ALWAYS_OVERRIDE, move |_| {
             chord_pending.set(false);
-            let lang = active_lang.get_untracked();
-            if is_markdown_language(lang.as_str()) {
-                dispatch(CommandId::CycleMarkdownViewMode);
-            } else {
-                dispatch(CommandId::CompileTypstNow);
-            }
+            dispatch(CommandId::OpenPreviewToSide);
         });
     }
 

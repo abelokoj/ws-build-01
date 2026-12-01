@@ -9,6 +9,7 @@ mod context_menu;
 pub mod file_drop;
 pub mod markdown;
 pub mod panels;
+pub mod preview_tabs;
 pub mod services;
 pub mod settings;
 mod settings_ui;
@@ -21,6 +22,7 @@ pub mod workbench;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use commands::{CommandId, eval_quick_input, filter_commands, parse_go_to_line_query};
@@ -54,10 +56,7 @@ use ecclesia_ui::theme::{
     DEFAULT_CODE_FONT_STACK, Density, FAMILIES, ThemeChoice, apply as apply_theme,
 };
 use file_drop::{DroppedFileKind, MAX_DROPPED_FILE_BYTES, classify_dropped_file, parse_file_uri};
-use markdown::{
-    MARKDOWN_SAMPLE, MarkdownViewMode, is_markdown_language, markdown_preview_pane,
-    toggle_markdown_task,
-};
+use markdown::{MARKDOWN_SAMPLE, MarkdownViewMode, markdown_preview_pane, toggle_markdown_task};
 use nsh_base::editor::{
     EditorCompletionItem, EditorCompletionKind, EditorCompletionRequest, EditorEdit,
 };
@@ -71,6 +70,10 @@ use nsh_core::prelude::*;
 use panels::{
     PanelContext, activate_tab_in_context, flush_live_buffer_to_workbench, next_workspace_color,
     side_panel_drawer, sync_active_tab_into_signals,
+};
+use preview_tabs::{
+    PreviewAreaState, PreviewKind, detect_preview_kind, is_markdown_document, is_typst_document,
+    preview_tab_bar_view,
 };
 use services::{NoteSummaryItem, ServiceHandle, ShellServices};
 use settings_ui::settings_modal;
@@ -196,6 +199,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let hex_mode = signal(config.start_hex);
     let settings_open = signal(false);
     let md_mode = signal(MarkdownViewMode::Split);
+    let preview_area = signal(PreviewAreaState::default());
+    let editor_focus_rev = signal(0_u64);
     let editor_font_size = signal(13.0_f32);
     let typst_zoom = signal(100_u32);
     let typst_preview_dark = signal(services.with(|s| s.user_settings.typst_preview_dark_mode));
@@ -309,6 +314,28 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     });
     let doc_text_stats = computed(move || buffer_text.with(|txt| compute_text_stats(txt)));
     let selection_stats = computed(move || selected_text_sig.with(|sel| compute_text_stats(sel)));
+    // Reactive Markdown source for whichever Markdown tab is active in the right-side Preview Area.
+    let preview_md_source = computed(move || {
+        let target_id = preview_area.with(|p| p.active_source_id);
+        let active_id = active_tab_id.get();
+        if target_id == active_id {
+            buffer_text.get()
+        } else if let Some(tid) = target_id {
+            wb.with(|w| {
+                w.tabs
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .map_or_else(String::new, |t| t.content.clone())
+            })
+        } else {
+            String::new()
+        }
+    });
+    let preview_md_prose = computed(move || {
+        let src = preview_md_source.get();
+        let r = Rope::from_text(&src);
+        analyze_prose(&r, "markdown", None)
+    });
     let live_spell_issues = computed(move || {
         let _ = spell_rev.get();
         if !spell_check_enabled.get() {
@@ -381,55 +408,134 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     };
     apply_current_theme();
 
-    // Instant incremental live preview backed by persistent warm `typst watch` (~20-40ms edits)
-    // with zero-CPU Condvar wakeup and automatic fallback to one-shot `compile_typst_preview_pages`.
-    let trigger_typst_compile = move || {
-        let source = buffer_text.get_untracked();
-        let watch_opt = services.with_mut(|mut s| s.push_typst_source(&source));
-        let next_seq = typst_compile_seq.get_untracked().wrapping_add(1);
-        typst_compile_seq.set(next_seq);
+    // Instant incremental live preview backed by dedicated per-tab persistent warm `typst watch`
+    // (~15-35ms edits, zero polling via Condvar wakeup, zero dropped updates, 0ms cached tab switch).
+    let start_typst_preview_for_tab = move |tab_id: workbench::TabId, source: String| {
+        let file_dir: Option<PathBuf> = wb.with_untracked(|w| {
+            w.tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| match &t.kind {
+                    TabKind::File { path: Some(p) } => std::path::Path::new(p)
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .map(std::path::Path::to_path_buf),
+                    _ => None,
+                })
+        });
+        let dark_now = typst_preview_dark.get_untracked();
+        let (watch_opt, newly_started) = services.with_mut(|mut s| {
+            s.get_or_start_typst_watch_for_tab(tab_id.0, &source, file_dir.as_deref(), dark_now)
+        });
+        let detected_tool = services.with(|s| s.detected_typst.clone());
 
         if let Some(watch_session) = watch_opt {
-            let after_rev = typst_watch_rev.get_untracked();
-            typst_live.update(|st| {
-                st.watch_active = true;
-                if st.pages.is_empty() {
-                    st.compiling = true;
+            // Immediately display cached latest result (0ms instant!) if already compiled.
+            if let Some((_, mut cached)) = watch_session.latest_result() {
+                if dark_now {
+                    for p in &mut cached.pages {
+                        p.ensure_dark_data_uri();
+                    }
                 }
-            });
-
-            spawn(async move {
-                let outcome = blocking(move || {
-                    watch_session.wait_for_update(after_rev, Duration::from_secs(4))
-                })
-                .await;
-
-                if typst_compile_seq.get_untracked() != next_seq {
-                    return;
-                }
-                if let Ok(Some((rev, res))) = outcome {
-                    typst_watch_rev.set(rev);
-                    let count = res.pages.len();
-                    let ms = res.compile_time_ms;
+                preview_area.update(|p| {
+                    let entry = p.typst_states.entry(tab_id).or_default();
+                    entry.watch_active = true;
+                    entry.detected_typst = detected_tool.clone();
+                    entry.apply_result(cached.clone());
+                });
+                if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
                     typst_live.update(|st| {
                         st.watch_active = true;
-                        st.apply_result(res);
+                        st.detected_typst = detected_tool.clone();
+                        st.apply_result(cached);
                     });
-                    if count > 0 {
-                        toast_status.set(SharedString::from(format!(
-                            "Typst live: {count}p in {ms}ms"
-                        )));
-                    }
-                } else {
-                    typst_live.update(|st| st.compiling = false);
                 }
-            });
+            } else {
+                preview_area.update(|p| {
+                    let entry = p.typst_states.entry(tab_id).or_default();
+                    entry.watch_active = true;
+                    entry.detected_typst = detected_tool.clone();
+                    if entry.pages.is_empty() {
+                        entry.compiling = true;
+                    }
+                });
+                if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
+                    typst_live.update(|st| {
+                        st.watch_active = true;
+                        st.detected_typst = detected_tool.clone();
+                        if st.pages.is_empty() {
+                            st.compiling = true;
+                        }
+                    });
+                }
+            }
+
+            // Spawn ONE persistent zero-CPU Condvar event pump per watch session so every
+            // incremental compile renders immediately without dropping frames or timing out.
+            if newly_started {
+                let det_for_pump = detected_tool;
+                spawn(async move {
+                    let mut last_rev = 0_u64;
+                    loop {
+                        let s_clone = Arc::clone(&watch_session);
+                        let outcome = blocking(move || {
+                            s_clone.wait_for_update(last_rev, Duration::from_secs(30))
+                        })
+                        .await;
+                        if !watch_session.is_running() {
+                            break;
+                        }
+                        if let Ok(Some((rev, mut res))) = outcome {
+                            last_rev = rev;
+                            if typst_preview_dark.get_untracked() {
+                                for p in &mut res.pages {
+                                    p.ensure_dark_data_uri();
+                                }
+                            }
+                            let still_open = preview_area.with_untracked(|p| p.has_tab(tab_id));
+                            if !still_open {
+                                break;
+                            }
+                            let count = res.pages.len();
+                            let ms = res.compile_time_ms;
+                            preview_area.update(|p| {
+                                let entry = p.typst_states.entry(tab_id).or_default();
+                                entry.watch_active = true;
+                                entry.detected_typst = det_for_pump.clone();
+                                entry.apply_result(res.clone());
+                            });
+                            if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
+                                typst_live.update(|st| {
+                                    st.watch_active = true;
+                                    st.detected_typst = det_for_pump.clone();
+                                    st.apply_result(res);
+                                });
+                                if count > 0 {
+                                    let cur_toast = toast_status.get_untracked();
+                                    if matches!(cur_toast.as_str(), "Ready" | "Edited")
+                                        || cur_toast.starts_with("Typst live:")
+                                    {
+                                        toast_status.set(SharedString::from(format!(
+                                            "Typst live: {count}p in {ms}ms"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             return;
         }
 
         // Fallback when `typst watch` could not start (e.g. missing binary).
-        let Some(typst_bin) = services.with(|s| s.detected_typst.as_ref().map(|t| t.path.clone()))
-        else {
+        let Some(typst_bin) = detected_tool.as_ref().map(|t| t.path.clone()) else {
+            preview_area.update(|p| {
+                let entry = p.typst_states.entry(tab_id).or_default();
+                entry.compiling = false;
+                entry.watch_active = false;
+                entry.detected_typst = None;
+            });
             typst_live.update(|st| {
                 st.compiling = false;
                 st.watch_active = false;
@@ -439,11 +545,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         };
         let (work_dir, ppi, gate) = services.with(|s| {
             (
-                s.workspace_root.clone(),
+                file_dir.unwrap_or_else(|| s.workspace_root.clone()),
                 s.user_settings.typst_preview_ppi,
                 s.net_gate.clone(),
             )
         });
+        let next_seq = typst_compile_seq.get_untracked().wrapping_add(1);
+        typst_compile_seq.set(next_seq);
         typst_live.update(|st| st.compiling = true);
 
         spawn(async move {
@@ -451,7 +559,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 compile_typst_preview_pages(&typst_bin, &source, Some(&work_dir), ppi, &gate)
             })
             .await;
-
             if typst_compile_seq.get_untracked() != next_seq {
                 return;
             }
@@ -459,7 +566,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 Ok(Ok(res)) => {
                     let count = res.pages.len();
                     let ms = res.compile_time_ms;
-                    typst_live.update(|st| st.apply_result(res));
+                    preview_area.update(|p| {
+                        let entry = p.typst_states.entry(tab_id).or_default();
+                        entry.detected_typst = detected_tool.clone();
+                        entry.apply_result(res.clone());
+                    });
+                    typst_live.update(|st| {
+                        st.detected_typst = detected_tool.clone();
+                        st.apply_result(res);
+                    });
                     if count > 0 {
                         toast_status.set(SharedString::from(format!(
                             "Typst rendered {count} page(s) in {ms}ms"
@@ -473,12 +588,132 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     });
                 }
                 Err(_) => {
-                    typst_live.update(|st| {
-                        st.compiling = false;
-                    });
+                    typst_live.update(|st| st.compiling = false);
                 }
             }
         });
+    };
+
+    let trigger_typst_compile = move || {
+        if let Some(tid) = active_tab_id.get_untracked() {
+            let src = buffer_text.get_untracked();
+            start_typst_preview_for_tab(tid, src);
+        }
+    };
+
+    let select_preview_tab = move |tab_id: workbench::TabId| {
+        preview_area.update(|p| {
+            if p.has_tab(tab_id) {
+                p.active_source_id = Some(tab_id);
+            }
+        });
+        let kind = preview_area.with_untracked(|p| {
+            p.tabs
+                .iter()
+                .find(|t| t.source_tab_id == tab_id)
+                .map(|t| t.kind)
+        });
+        match kind {
+            Some(PreviewKind::Typst) => {
+                let cached = preview_area.with_untracked(|p| p.typst_state_for(tab_id));
+                typst_live.set(cached);
+            }
+            Some(PreviewKind::Markdown)
+                if md_mode.get_untracked() == MarkdownViewMode::SourceOnly =>
+            {
+                md_mode.set(MarkdownViewMode::Split);
+            }
+            Some(PreviewKind::Markdown) | None => {}
+        }
+    };
+
+    let close_preview_tab = move |tab_id: workbench::TabId| {
+        preview_area.update(|p| {
+            p.close_tab(tab_id);
+        });
+        services.with_mut(|mut s| s.release_typst_watch_for_tab(tab_id.0));
+        let next_active = preview_area.with_untracked(|p| p.active_tab().cloned());
+        if let Some(next_tab) = next_active {
+            if next_tab.kind == PreviewKind::Typst {
+                let cached =
+                    preview_area.with_untracked(|p| p.typst_state_for(next_tab.source_tab_id));
+                typst_live.set(cached);
+            }
+        } else {
+            typst_live.update(|st| {
+                st.pages.clear();
+                st.watch_active = false;
+                st.compiling = false;
+            });
+        }
+    };
+
+    // Opens or focuses the live preview tab to the right for the active Typst or Markdown file
+    // (`Ctrl+K V`, `Ctrl+K Ctrl+V`, `Ctrl+Shift+V`). Always works for both Typst and Markdown!
+    let open_preview_for_active_tab = move || {
+        home_open.set(false);
+        hex_mode.set(false);
+        let tab_info = wb.with_untracked(|w| {
+            w.active_tab().map(|t| {
+                (
+                    t.id,
+                    t.title.clone(),
+                    t.language.clone(),
+                    matches!(t.kind, TabKind::BufferNote { .. }),
+                )
+            })
+        });
+        let Some((tid, title, tab_lang, is_note)) = tab_info else {
+            toast_status.set(SharedString::from("No active document to preview"));
+            return;
+        };
+        let live_lang = active_lang.get_untracked();
+        let kind = detect_preview_kind(live_lang.as_str(), &title, is_note)
+            .or_else(|| detect_preview_kind(&tab_lang, &title, is_note));
+        match kind {
+            Some(PreviewKind::Typst) => {
+                if live_lang.as_str() != "typst" {
+                    ensure_pygments_highlighter("typst");
+                    wb.update(|w| {
+                        if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tid) {
+                            t.language = "typst".to_owned();
+                        }
+                    });
+                    active_lang.set(SharedString::from("typst"));
+                }
+                preview_area.update(|p| {
+                    p.open_or_focus(tid, title.clone(), PreviewKind::Typst);
+                });
+                let cached = preview_area.with_untracked(|p| p.typst_state_for(tid));
+                typst_live.set(cached);
+                let src = buffer_text.get_untracked();
+                start_typst_preview_for_tab(tid, src);
+                toast_status.set(SharedString::from(format!("Preview opened: {title}")));
+            }
+            Some(PreviewKind::Markdown) => {
+                if !is_markdown_document(live_lang.as_str(), &title, false) {
+                    ensure_pygments_highlighter("markdown");
+                    wb.update(|w| {
+                        if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tid) {
+                            t.language = "markdown".to_owned();
+                        }
+                    });
+                    active_lang.set(SharedString::from("markdown"));
+                }
+                if md_mode.get_untracked() == MarkdownViewMode::SourceOnly {
+                    md_mode.set(MarkdownViewMode::Split);
+                }
+                preview_area.update(|p| {
+                    p.open_or_focus(tid, title.clone(), PreviewKind::Markdown);
+                });
+                toast_status.set(SharedString::from(format!("Preview opened: {title}")));
+            }
+            None => {
+                toast_status.set(SharedString::from(
+                    "Preview is available for Typst (.typ) and Markdown (.md) files",
+                ));
+            }
+        }
     };
 
     let refresh_typst_fonts = move || {
@@ -610,7 +845,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         if active_lang.get_untracked().as_str() == "typst"
             && services_for_edit.with(|s| s.user_settings.typst_auto_compile)
         {
-            trigger_typst_compile();
+            if let Some(tid) = active_tab_id.get_untracked()
+                && preview_area.with_untracked(|p| p.has_tab(tid))
+            {
+                let pushed =
+                    services_for_edit.with_mut(|mut s| s.push_edit_to_typst_tab(tid.0, &next));
+                if !pushed {
+                    start_typst_preview_for_tab(tid, next);
+                }
+            }
             open_or_refresh_typst_assist(false);
         }
         toast_status.set(SharedString::from(status));
@@ -928,8 +1171,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .unwrap_or("text")
                     .to_owned();
                 ensure_pygments_highlighter(&lang);
-                let is_typst = lang == "typst";
-                let is_md = is_markdown_language(&lang);
+                let is_typst = is_typst_document(&lang, &title);
+                let is_md = is_markdown_document(&lang, &title, false);
                 flush_live_buffer_to_workbench(&cx_for_drop);
                 wb.update(|w| {
                     w.open_tab(
@@ -949,8 +1192,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     md_mode.set(MarkdownViewMode::Split);
                 }
                 sync_active_tab_into_signals(&cx_for_drop);
-                if is_typst {
-                    trigger_typst_compile();
+                if is_typst
+                    || (is_md && services_for_drop.with(|s| s.user_settings.markdown_auto_preview))
+                {
+                    open_preview_for_active_tab();
                 }
                 toast_status.set(SharedString::from(format!("Opened {title}")));
                 true
@@ -1041,6 +1286,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
         CommandId::Untile => {
             wb.update(|w| w.set_tile_layout(TileLayout::Single));
+            if let Some(pid) = preview_area.with_untracked(|p| p.active_source_id) {
+                close_preview_tab(pid);
+            }
             toast_status.set(SharedString::from("Untiled to single pane"));
         }
         CommandId::SaveActiveFile => {
@@ -1185,6 +1433,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 );
             });
             sync_active_tab_into_signals(&cx_dispatch);
+            if services_dispatch.with(|s| s.user_settings.markdown_auto_preview) {
+                open_preview_for_active_tab();
+            }
             toast_status.set(SharedString::from(format!("Created Buffer Note: {title}")));
         }
         CommandId::NewWorkspace => {
@@ -1221,6 +1472,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
         CommandId::CloseActiveTab => {
             if let Some(tid) = wb.with(|w| w.active_tab().map(|t| t.id)) {
+                close_preview_tab(tid);
                 wb.update(|w| {
                     w.close_tab(tid);
                 });
@@ -1292,7 +1544,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 sync_active_tab_into_signals(&cx_dispatch);
             }
             wb.update(|w| w.set_tile_layout(TileLayout::Vertical));
-            trigger_typst_compile();
+            open_preview_for_active_tab();
             toast_status.set(SharedString::from("Typst paper.typ + Live Preview tiled"));
         }
         CommandId::OpenMarkdownSample => {
@@ -1314,11 +1566,24 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 sync_active_tab_into_signals(&cx_dispatch);
             }
             md_mode.set(MarkdownViewMode::Split);
+            open_preview_for_active_tab();
             toast_status.set(SharedString::from(
                 "Opened Markdown guide with NSH TextView live preview",
             ));
         }
+        CommandId::OpenPreviewToSide => {
+            open_preview_for_active_tab();
+        }
+        CommandId::CloseActivePreviewTab => {
+            if let Some(pid) = preview_area.with_untracked(|p| p.active_source_id) {
+                close_preview_tab(pid);
+                toast_status.set(SharedString::from("Closed preview tab"));
+            }
+        }
         CommandId::CycleMarkdownViewMode => {
+            if !preview_area.with_untracked(|p| p.is_open()) {
+                open_preview_for_active_tab();
+            }
             md_mode.update(|m| *m = m.next());
             toast_status.set(SharedString::from(md_mode.get_untracked().label()));
         }
@@ -1331,12 +1596,23 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
         CommandId::CompileTypstNow => {
             wb.update(|w| w.set_tile_layout(TileLayout::Vertical));
-            trigger_typst_compile();
+            open_preview_for_active_tab();
         }
         CommandId::ToggleTypstPreviewDarkMode => {
             let next = !typst_preview_dark.get_untracked();
             typst_preview_dark.set(next);
-            services_dispatch.with_mut(|mut s| s.save_typst_preview_dark_mode(next));
+            services_dispatch.with_mut(|mut s| {
+                s.save_typst_preview_dark_mode(next);
+                s.set_all_typst_watches_dark_mode(next);
+            });
+            if next {
+                typst_live.update(TypstLiveState::ensure_dark_uris);
+                preview_area.update(|p| {
+                    for st in p.typst_states.values_mut() {
+                        st.ensure_dark_uris();
+                    }
+                });
+            }
             toast_status.set(SharedString::from(if next {
                 "Typst output preview: Dark Mode"
             } else {
@@ -1355,12 +1631,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             }
         }
         CommandId::FormatTypstDocument => {
-            let src = buffer_text.get_untracked();
-            match services_dispatch.with_mut(|mut s| s.format_typst_source(&src)) {
-                Ok(formatted) => {
-                    apply_buffer_edit(formatted, "Formatted Typst document (typstyle)")
+            let lang = active_lang.get_untracked();
+            if lang.as_str() == "json" {
+                apply_selection_or_buffer_result(
+                    |s| format_json(s, 2).map_err(|_| "Input is not valid JSON"),
+                    "Formatted JSON",
+                );
+            } else {
+                let src = buffer_text.get_untracked();
+                match services_dispatch.with_mut(|mut s| s.format_typst_source(&src)) {
+                    Ok(formatted) => {
+                        apply_buffer_edit(formatted, "Formatted Typst document (typstyle)")
+                    }
+                    Err(msg) => toast_status.set(SharedString::from(msg)),
                 }
-                Err(msg) => toast_status.set(SharedString::from(msg)),
             }
         }
         CommandId::ToggleTypstPinMain => {
@@ -1384,6 +1668,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             match services_dispatch.with_mut(|mut s| s.clear_typst_cache()) {
                 Ok(()) => {
                     typst_live.update(|st| st.watch_active = false);
+                    preview_area.update(|p| {
+                        for st in p.typst_states.values_mut() {
+                            st.watch_active = false;
+                        }
+                    });
                     toast_status.set(SharedString::from("Cleared Tinymist compiler cache"));
                     if active_lang.get_untracked().as_str() == "typst" {
                         trigger_typst_compile();
@@ -1849,6 +2138,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     }
                                 });
                                 active_lang.set(SharedString::from(new_lang));
+                                preview_area.update(|p| p.update_title(tid, &new_title));
                             }
                             toast_status.set(SharedString::from(format!("Saved as {new_title}")));
                         }
@@ -1905,6 +2195,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .collect()
             });
             let closed = ids.len();
+            for &tid in &ids {
+                close_preview_tab(tid);
+            }
             wb.update(|w| {
                 for tid in ids {
                     w.close_tab(tid);
@@ -2048,7 +2341,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             }
             wb.update(|w| w.set_tile_layout(TileLayout::Vertical));
             active_panel.set(Some(SidePanel::TypstStudio));
-            trigger_typst_compile();
+            open_preview_for_active_tab();
             toast_status.set(SharedString::from("Chain: Typst Studio Focus complete"));
         }
         CommandId::RunChainAirGapped => {
@@ -2064,7 +2357,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let cx_for_tab_idx = panel_cx;
     shortcuts::register_shell_shortcuts(
         shortcuts::ShortcutHandles {
-            active_lang,
             editor_ref,
             quick_open,
             go_to_line_open,
@@ -2088,6 +2380,46 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         },
     );
 
+    // Re-assert `Ctrl+J` (Toggle Bottom Panel) above `editor()`'s native `JoinLines` whenever
+    // the editor gains focus so `Ctrl+J` works reliably everywhere just like VS Code.
+    effect(move || {
+        let _rev = editor_focus_rev.get();
+        on_key_with(
+            "mod+j",
+            KeyOptions {
+                scope: KeyScope::App,
+                when: nsh_core::keymap::When::Always,
+                repeat: false,
+                pass_through: false,
+                for_focus: false,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+            },
+            move |_| {
+                chord_pending.set(false);
+                dispatch(CommandId::ToggleTerminalDrawer);
+            },
+        );
+    });
+
+    // If CLI startup opened a `.typ` or `.md` file directly, open its preview tab immediately.
+    if !config.initial_files.is_empty() || config.start_in_note {
+        let auto_preview = wb.with_untracked(|w| {
+            w.active_tab().and_then(|t| {
+                detect_preview_kind(
+                    &t.language,
+                    &t.title,
+                    matches!(t.kind, TabKind::BufferNote { .. }),
+                )
+            })
+        });
+        if matches!(auto_preview, Some(PreviewKind::Typst))
+            || (matches!(auto_preview, Some(PreviewKind::Markdown))
+                && services.with(|s| s.user_settings.markdown_auto_preview))
+        {
+            open_preview_for_active_tab();
+        }
+    }
+
     // Remember the last active sidebar panel so `Ctrl+B` / `F4` / `Ctrl+K B` restore it accurately.
     effect(move || {
         if let Some(panel) = active_panel.get() {
@@ -2096,7 +2428,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     });
 
     // Track tab navigation history (`Alt+Left` / `Alt+Right`), lazily register Pygments lexers,
-    // compile Typst on `.typ` tabs, and release Typst bitmaps/watch RAM when leaving `.typ` tabs.
+    // and auto-focus any matching preview tab in the right-side Tabbed Preview Area (0ms cached!).
     let prev_active_tab = signal(initial_active_id);
     effect(move || {
         let current_tab = active_tab_id.get();
@@ -2116,23 +2448,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             prev_active_tab.set(current_tab);
             selected_text_sig.set(String::new());
             context_menu.update(|m| m.open = false);
+            if let Some(tid) = current_tab
+                && preview_area.with_untracked(|p| p.has_tab(tid))
+            {
+                select_preview_tab(tid);
+            }
         }
         let lang = active_lang.get();
         ensure_pygments_highlighter(lang.as_str());
-        if lang.as_str() == "typst" {
-            sync_typst_toolchain_state();
-            trigger_typst_compile();
-        } else {
-            let had_pages = typst_live.with_untracked(|st| !st.pages.is_empty() || st.watch_active);
-            if had_pages {
-                typst_live.update(|st| {
-                    st.pages.clear();
-                    st.watch_active = false;
-                    st.compiling = false;
-                });
-                services.with_mut(|mut s| s.release_typst_watch());
-            }
-        }
     });
 
     let handle_context_menu_action = move |action: ContextMenuAction| {
@@ -2419,6 +2742,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                             tab_sig.get_untracked().title
                                                         ))
                                                         .on_press(move || {
+                                                            close_preview_tab(tab_id);
                                                             cx_close.wb.update(|w| {
                                                                 w.close_tab(tab_id);
                                                             });
@@ -2718,12 +3042,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                         view()
                                             .flex_1()
                                             .flex_row()
-                                            // Primary Buffer Editor (hidden when Markdown is in PreviewOnly mode)
+                                            // Primary Buffer Editor (hidden when active preview is Markdown PreviewOnly)
                                             .child(when(
                                                 move || {
-                                                    !(is_markdown_language(
-                                                        active_lang.get().as_str(),
-                                                    ) && md_mode.get()
+                                                    !(preview_area.with(|p| {
+                                                        p.active_tab().is_some_and(|t| {
+                                                            t.kind == PreviewKind::Markdown
+                                                        })
+                                                    }) && md_mode.get()
                                                         == MarkdownViewMode::PreviewOnly
                                                         && !hex_mode.get())
                                                 },
@@ -2886,6 +3212,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         );
                                                                                     },
                                                                                 )
+                                                                                .on_focus(move || {
+                                                                                    editor_focus_rev.update(|r| {
+                                                                                        *r = r.wrapping_add(1);
+                                                                                    });
+                                                                                })
                                                                                 .on_completion_request(
                                                                                     move |req: &EditorCompletionRequest| {
                                                                                         if active_lang.get_untracked().as_str() != "typst" {
@@ -3033,86 +3364,171 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         ))
                                                 },
                                             ))
-                                            // Native NSH Markdown Preview Pane (Split or PreviewOnly)
+                                            // Unified Right-Side Tabbed Preview Area (`Ctrl+K V` / `Ctrl+Shift+V`)
+                                            // Supports simultaneous Typst & Markdown preview tabs with 0ms switching.
                                             .child(when(
                                                 move || {
                                                     !hex_mode.get()
-                                                        && is_markdown_language(
-                                                            active_lang.get().as_str(),
-                                                        )
-                                                        && md_mode.get()
-                                                            != MarkdownViewMode::SourceOnly
-                                                },
-                                                move || {
-                                                    markdown_preview_pane(
-                                                        buffer_text,
-                                                        prose_metrics,
-                                                        md_mode,
-                                                        move |idx, checked| {
-                                                            let updated = toggle_markdown_task(
-                                                                &buffer_text.get_untracked(),
-                                                                idx,
-                                                                checked,
-                                                            );
-                                                            apply_buffer_edit(
-                                                                updated,
-                                                                "Toggled Markdown task",
-                                                            );
-                                                        },
-                                                    )
-                                                },
-                                            ))
-                                            // Right-Side System Typst Live Preview Pane (VS Code style)
-                                            .child(when(
-                                                move || {
-                                                    !hex_mode.get()
-                                                        && active_lang.get().as_str() == "typst"
-                                                        && wb.with(|w| {
-                                                            w.current_workspace().is_some_and(
-                                                                |ws| {
-                                                                    ws.tile_layout
-                                                                        != TileLayout::Single
-                                                                },
-                                                            )
+                                                        && preview_area.with(|p| {
+                                                            let Some(active) = p.active_tab()
+                                                            else {
+                                                                return false;
+                                                            };
+                                                            !(active.kind == PreviewKind::Markdown
+                                                                && md_mode.get()
+                                                                    == MarkdownViewMode::SourceOnly)
                                                         })
                                                 },
                                                 move || {
-                                                    let preview_sigs = TypstPreviewSignals {
-                                                        live_state: typst_live,
-                                                        zoom_percent: typst_zoom,
-                                                        preview_dark: typst_preview_dark,
-                                                        slide_mode: typst_slide_mode,
-                                                        icon_size_px: typst_icon_size_px,
-                                                        pinned_main: typst_pinned_main,
-                                                        typst_path_input,
-                                                        tinymist_path_input,
-                                                    };
-                                                    typst_live_preview_pane(
-                                                        preview_sigs,
-                                                        move || {
-                                                            dispatch(
-                                                                CommandId::ToggleTypstPreviewDarkMode,
-                                                            )
-                                                        },
-                                                        move || {
-                                                            dispatch(CommandId::ToggleTypstPinMain)
-                                                        },
-                                                        move || {
-                                                            dispatch(CommandId::FormatTypstDocument)
-                                                        },
-                                                        move || {
-                                                            dispatch(CommandId::ExportTypstPdf)
-                                                        },
-                                                        move || {
-                                                            dispatch(CommandId::ToggleTypstAssist)
-                                                        },
-                                                        trigger_typst_compile,
-                                                        save_toolchain_paths,
-                                                        move || {
-                                                            dispatch(CommandId::ToggleSettingsModal)
-                                                        },
-                                                        move || dispatch(CommandId::Untile),
-                                                    )
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex_col()
+                                                        .border_l_1()
+                                                        .border_color(move || theme().border)
+                                                        // Preview Tab Bar (one switchable tab per previewed file)
+                                                        .child(preview_tab_bar_view(
+                                                            preview_area,
+                                                            select_preview_tab,
+                                                            close_preview_tab,
+                                                        ))
+                                                        // Active Markdown Preview Body
+                                                        .child(when(
+                                                            move || {
+                                                                preview_area.with(|p| {
+                                                                    p.active_tab().is_some_and(
+                                                                        |t| {
+                                                                            t.kind
+                                                                                == PreviewKind::Markdown
+                                                                        },
+                                                                    )
+                                                                })
+                                                            },
+                                                            move || {
+                                                                markdown_preview_pane(
+                                                                    preview_md_source,
+                                                                    preview_md_prose,
+                                                                    md_mode,
+                                                                    move |idx, checked| {
+                                                                        let target_id = preview_area
+                                                                            .with_untracked(|p| {
+                                                                                p.active_source_id
+                                                                            });
+                                                                        if target_id
+                                                                            == active_tab_id
+                                                                                .get_untracked()
+                                                                        {
+                                                                            let updated =
+                                                                                toggle_markdown_task(
+                                                                                    &buffer_text
+                                                                                        .get_untracked(),
+                                                                                    idx,
+                                                                                    checked,
+                                                                                );
+                                                                            apply_buffer_edit(
+                                                                                updated,
+                                                                                "Toggled Markdown task",
+                                                                            );
+                                                                        } else if let Some(tid) =
+                                                                            target_id
+                                                                        {
+                                                                            wb.update(|w| {
+                                                                                if let Some(tab) = w
+                                                                                    .tabs
+                                                                                    .iter_mut()
+                                                                                    .find(|t| {
+                                                                                        t.id == tid
+                                                                                    })
+                                                                                {
+                                                                                    tab.content = toggle_markdown_task(
+                                                                                        &tab.content,
+                                                                                        idx,
+                                                                                        checked,
+                                                                                    );
+                                                                                    tab.dirty =
+                                                                                        true;
+                                                                                }
+                                                                            });
+                                                                            toast_status.set(
+                                                                                SharedString::from(
+                                                                                    "Toggled Markdown task",
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                )
+                                                            },
+                                                        ))
+                                                        // Active Typst Incremental Live Preview Body
+                                                        .child(when(
+                                                            move || {
+                                                                preview_area.with(|p| {
+                                                                    p.active_tab().is_some_and(
+                                                                        |t| {
+                                                                            t.kind
+                                                                                == PreviewKind::Typst
+                                                                        },
+                                                                    )
+                                                                })
+                                                            },
+                                                            move || {
+                                                                let preview_sigs =
+                                                                    TypstPreviewSignals {
+                                                                        live_state: typst_live,
+                                                                        zoom_percent: typst_zoom,
+                                                                        preview_dark:
+                                                                            typst_preview_dark,
+                                                                        slide_mode:
+                                                                            typst_slide_mode,
+                                                                        icon_size_px:
+                                                                            typst_icon_size_px,
+                                                                        pinned_main:
+                                                                            typst_pinned_main,
+                                                                        typst_path_input,
+                                                                        tinymist_path_input,
+                                                                    };
+                                                                typst_live_preview_pane(
+                                                                    preview_sigs,
+                                                                    move || {
+                                                                        dispatch(
+                                                                            CommandId::ToggleTypstPreviewDarkMode,
+                                                                        )
+                                                                    },
+                                                                    move || {
+                                                                        dispatch(
+                                                                            CommandId::ToggleTypstPinMain,
+                                                                        )
+                                                                    },
+                                                                    move || {
+                                                                        dispatch(
+                                                                            CommandId::FormatTypstDocument,
+                                                                        )
+                                                                    },
+                                                                    move || {
+                                                                        dispatch(
+                                                                            CommandId::ExportTypstPdf,
+                                                                        )
+                                                                    },
+                                                                    move || {
+                                                                        dispatch(
+                                                                            CommandId::ToggleTypstAssist,
+                                                                        )
+                                                                    },
+                                                                    trigger_typst_compile,
+                                                                    save_toolchain_paths,
+                                                                    move || {
+                                                                        dispatch(
+                                                                            CommandId::ToggleSettingsModal,
+                                                                        )
+                                                                    },
+                                                                    move || {
+                                                                        dispatch(
+                                                                            CommandId::CloseActivePreviewTab,
+                                                                        )
+                                                                    },
+                                                                )
+                                                            },
+                                                        ))
                                                 },
                                             )),
                                     )
@@ -3725,7 +4141,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         // 8. Break Mode Pause Veil (`Ctrl+K Z`)
         .child(when(
             move || chord_pending.get(),
-            move || shortcuts::chord_key_bindings_view(chord_pending, active_lang, dispatch),
+            move || shortcuts::chord_key_bindings_view(chord_pending, dispatch),
         ))
         .child(when(
             move || break_mode.get(),

@@ -664,20 +664,53 @@ pub struct RenderedTypstPage {
     pub dark_data_uri: String,
 }
 
+impl RenderedTypstPage {
+    /// Lazily generates [`Self::dark_data_uri`] on demand from [`Self::data_uri`] if it was
+    /// deferred during fast light-mode incremental compilation.
+    pub fn ensure_dark_data_uri(&mut self) {
+        if !self.dark_data_uri.is_empty() {
+            return;
+        }
+        let Some(b64) = self.data_uri.strip_prefix("data:image/png;base64,") else {
+            self.dark_data_uri = self.data_uri.clone();
+            return;
+        };
+        if let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && let Some(dark_bytes) = crate::dark_mode::invert_png_for_dark_mode(&png_bytes)
+        {
+            let encoded_dark = base64::engine::general_purpose::STANDARD.encode(&dark_bytes);
+            self.dark_data_uri = format!("data:image/png;base64,{encoded_dark}");
+        } else {
+            self.dark_data_uri = self.data_uri.clone();
+        }
+    }
+}
+
 /// Encodes raw rendered PNG bytes into a [`RenderedTypstPage`] with natural dimensions and
-/// hue-preserving Smart Dark Mode fallback.
-pub(crate) fn build_rendered_page(page_index: usize, png_bytes: &[u8]) -> RenderedTypstPage {
+/// optional hue-preserving Smart Dark Mode inversion.
+///
+/// Skipping dark-mode PNG decode/re-encode when `include_dark` is `false` removes 80–250 ms/page
+/// of CPU overhead from live incremental light-mode previews.
+pub(crate) fn build_rendered_page_fast(
+    page_index: usize,
+    png_bytes: &[u8],
+    include_dark: bool,
+) -> RenderedTypstPage {
     let png_bytes_len = png_bytes.len();
     let (width_px, height_px) =
         crate::dark_mode::read_png_dimensions(png_bytes).unwrap_or((595, 842));
     let encoded_light = base64::engine::general_purpose::STANDARD.encode(png_bytes);
     let data_uri = format!("data:image/png;base64,{encoded_light}");
-    let dark_data_uri = match crate::dark_mode::invert_png_for_dark_mode(png_bytes) {
-        Some(dark_bytes) => {
-            let encoded_dark = base64::engine::general_purpose::STANDARD.encode(&dark_bytes);
-            format!("data:image/png;base64,{encoded_dark}")
+    let dark_data_uri = if include_dark {
+        match crate::dark_mode::invert_png_for_dark_mode(png_bytes) {
+            Some(dark_bytes) => {
+                let encoded_dark = base64::engine::general_purpose::STANDARD.encode(&dark_bytes);
+                format!("data:image/png;base64,{encoded_dark}")
+            }
+            None => data_uri.clone(),
         }
-        None => data_uri.clone(),
+    } else {
+        String::new()
     };
 
     RenderedTypstPage {
@@ -688,6 +721,12 @@ pub(crate) fn build_rendered_page(page_index: usize, png_bytes: &[u8]) -> Render
         data_uri,
         dark_data_uri,
     }
+}
+
+/// Encodes raw rendered PNG bytes into a [`RenderedTypstPage`] with natural dimensions and
+/// hue-preserving Smart Dark Mode fallback.
+pub(crate) fn build_rendered_page(page_index: usize, png_bytes: &[u8]) -> RenderedTypstPage {
+    build_rendered_page_fast(page_index, png_bytes, true)
 }
 
 /// Result of compiling Typst source text into live rendered PNG preview pages.

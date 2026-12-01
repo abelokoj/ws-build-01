@@ -312,7 +312,15 @@ fn explorer_panel(
                                 )
                                 .unwrap_or("text")
                                 .to_owned();
-                                let is_typst = lang == "typst";
+                                let is_typst = crate::preview_tabs::is_typst_document(
+                                    &lang,
+                                    name_for_click.as_str(),
+                                );
+                                let is_md = crate::preview_tabs::is_markdown_document(
+                                    &lang,
+                                    name_for_click.as_str(),
+                                    false,
+                                );
                                 flush_live_buffer_to_workbench(&cx_open);
                                 cx_open.wb.update(|w| {
                                     w.open_tab(
@@ -329,6 +337,14 @@ fn explorer_panel(
                                     }
                                 });
                                 sync_active_tab_into_signals(&cx_open);
+                                if is_typst
+                                    || (is_md
+                                        && cx_open
+                                            .services
+                                            .with(|s| s.user_settings.markdown_auto_preview))
+                                {
+                                    dispatch(CommandId::OpenPreviewToSide);
+                                }
                                 cx_open
                                     .toast_status
                                     .set(SharedString::from(format!("Opened {name_for_click}")));

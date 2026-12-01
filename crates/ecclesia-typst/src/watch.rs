@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 use ecclesia_net::{NetGate, NetworkMode};
 
 use crate::backend::{
-    BackendError, RenderedTypstPage, TypstPreviewResult, apply_offline_env, build_rendered_page,
-    configure_background_command, parse_cli_diagnostics,
+    BackendError, RenderedTypstPage, TypstPreviewResult, apply_offline_env,
+    build_rendered_page_fast, configure_background_command, parse_cli_diagnostics,
 };
 
 /// Monotonic session counter used to generate collision-free temporary watch paths.
@@ -87,6 +87,7 @@ pub struct TypstWatchSession {
     revision: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    dark_mode: Arc<AtomicBool>,
     child: Mutex<Option<Child>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     monitor_thread: Mutex<Option<JoinHandle<()>>>,
@@ -133,6 +134,31 @@ impl TypstWatchSession {
         initial_source: &str,
         ppi: u32,
         net_gate: &NetGate,
+    ) -> Result<Self, BackendError> {
+        Self::start_with_dark_mode(
+            typst_binary,
+            working_dir,
+            initial_source,
+            ppi,
+            net_gate,
+            true,
+        )
+    }
+
+    /// Starts a persistent `typst watch` incremental preview session with explicit control over
+    /// eager Smart Dark Mode PNG generation (`dark_mode = false` skips per-edit PNG inversion for
+    /// instant light-mode previews).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::ProcessSpawn`] if the session cannot be initialized or spawned.
+    pub fn start_with_dark_mode(
+        typst_binary: &Path,
+        working_dir: Option<&Path>,
+        initial_source: &str,
+        ppi: u32,
+        net_gate: &NetGate,
+        initial_dark_mode: bool,
     ) -> Result<Self, BackendError> {
         let clamped_ppi = ppi.clamp(72, 300);
         let binary_label = typst_binary.to_string_lossy().into_owned();
@@ -213,6 +239,7 @@ impl TypstWatchSession {
         let revision = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let dark_mode = Arc::new(AtomicBool::new(initial_dark_mode));
 
         let writer_handle = {
             let input_path = watched_input_path.clone();
@@ -237,6 +264,7 @@ impl TypstWatchSession {
                 revision: Arc::clone(&revision),
                 alive: Arc::clone(&alive),
                 shutdown: Arc::clone(&shutdown),
+                dark_mode: Arc::clone(&dark_mode),
             };
             thread::Builder::new()
                 .name(format!("ecclesia-typst-watch-monitor-{seq}"))
@@ -258,6 +286,7 @@ impl TypstWatchSession {
             revision,
             alive,
             shutdown,
+            dark_mode,
             child: Mutex::new(Some(child)),
             writer_thread: Mutex::new(writer_handle),
             monitor_thread: Mutex::new(monitor_handle),
@@ -265,6 +294,11 @@ impl TypstWatchSession {
             watched_input_path,
             created_ecclesia_dir,
         })
+    }
+
+    /// Updates whether rendered pages eagerly compute Smart Dark Mode PNG variants.
+    pub fn set_dark_mode(&self, enabled: bool) {
+        self.dark_mode.store(enabled, Ordering::Release);
     }
 
     /// Enqueues an updated Typst source buffer for the background writer thread without blocking.
@@ -348,6 +382,24 @@ impl TypstWatchSession {
         true
     }
 
+    /// Immediately stops the background `typst watch` process and wakes all waiting `Condvar`
+    /// listeners so callers holding an `Arc<TypstWatchSession>` exit with zero delay.
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.alive.store(false, Ordering::Release);
+        self.notify.notify_all();
+
+        if let Ok(mut tx_guard) = self.tx.lock() {
+            let _ = tx_guard.take();
+        }
+        if let Ok(mut child_guard) = self.child.lock()
+            && let Some(mut child) = child_guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     /// Returns the path to the `typst` binary driving this watch session.
     #[must_use]
     pub fn binary_path(&self) -> &Path {
@@ -363,22 +415,7 @@ impl TypstWatchSession {
 
 impl Drop for TypstWatchSession {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.alive.store(false, Ordering::Release);
-        self.notify.notify_all();
-
-        // Close the source channel so the writer thread wakes immediately and exits.
-        if let Ok(mut tx_guard) = self.tx.lock() {
-            let _ = tx_guard.take();
-        }
-
-        // Terminate and reap the child process so the monitor thread hits stderr EOF immediately.
-        if let Ok(mut child_guard) = self.child.lock()
-            && let Some(mut child) = child_guard.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stop();
 
         if let Ok(mut handle_guard) = self.writer_thread.lock()
             && let Some(handle) = handle_guard.take()
@@ -486,6 +523,7 @@ struct StderrMonitorContext {
     revision: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    dark_mode: Arc<AtomicBool>,
 }
 
 /// Continuously monitors `typst watch` stderr lines and publishes rendered pages or diagnostics.
@@ -525,8 +563,12 @@ fn run_stderr_monitor<R: std::io::Read>(stderr: R, ctx: &StderrMonitorContext) {
                 let awaiting_trailing_warnings = has_warnings && diagnostics.is_empty();
                 accumulated.clear();
 
-                let (pages, batch_max_mtime) =
-                    collect_rendered_pages(&ctx.tmp_dir, &ctx.output_template, prev_max_mtime);
+                let (pages, batch_max_mtime) = collect_rendered_pages(
+                    &ctx.tmp_dir,
+                    &ctx.output_template,
+                    prev_max_mtime,
+                    ctx.dark_mode.load(Ordering::Acquire),
+                );
                 if let Some(max_t) = batch_max_mtime {
                     prev_max_mtime = Some(max_t);
                 }
@@ -673,6 +715,7 @@ fn collect_rendered_pages(
     tmp_dir: &Path,
     output_template: &Path,
     prev_max_mtime: Option<SystemTime>,
+    include_dark: bool,
 ) -> (Vec<RenderedTypstPage>, Option<SystemTime>) {
     let mut discovered: Vec<(usize, PathBuf, Option<SystemTime>)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(tmp_dir) {
@@ -730,7 +773,7 @@ fn collect_rendered_pages(
     let mut pages = Vec::with_capacity(discovered.len());
     for (page_index, (_page_num, png_path, _)) in discovered.into_iter().enumerate() {
         if let Some(bytes) = read_png_with_retry(&png_path) {
-            pages.push(build_rendered_page(page_index, &bytes));
+            pages.push(build_rendered_page_fast(page_index, &bytes, include_dark));
         }
     }
 

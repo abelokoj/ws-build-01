@@ -60,6 +60,14 @@ impl TypstLiveState {
             self.error_text = None;
         }
     }
+
+    /// Lazily populates `dark_data_uri` on all currently cached rendered pages when Dark Mode is
+    /// turned on so toggling Dark Mode is immediate without waiting for a recompile.
+    pub fn ensure_dark_uris(&mut self) {
+        for page in &mut self.pages {
+            page.ensure_dark_data_uri();
+        }
+    }
 }
 
 /// Reactive signals driving the right-side Typst Live Preview pane.
@@ -103,8 +111,6 @@ pub(crate) fn typst_live_preview_pane(
         .min_w(px(0.0))
         .flex_col()
         .bg(move || theme().sidebar)
-        .border_l_1()
-        .border_color(move || theme().border)
         // Preview Header Row 1: Title, live status badge, Paths & Untile
         .child(
             view()
@@ -377,7 +383,9 @@ pub(crate) fn typst_live_preview_pane(
                                                         .child(
                                                             image(move || {
                                                                 let p = page_sig.get();
-                                                                if preview_dark.get() {
+                                                                if preview_dark.get()
+                                                                    && !p.dark_data_uri.is_empty()
+                                                                {
                                                                     p.dark_data_uri
                                                                 } else {
                                                                     p.data_uri

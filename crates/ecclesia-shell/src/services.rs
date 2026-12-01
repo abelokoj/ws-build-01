@@ -1,7 +1,7 @@
 //! Live runtime backend service registry wiring all 18 Ecclesia engine crates into the NSH shell.
 
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -128,6 +128,8 @@ pub struct ShellServices {
     pub tinymist: TinymistConfig,
     /// Persistent user settings (including custom `typst` and `tinymist` binary paths).
     pub user_settings: UserSettings,
+    /// Whether the `typst` binary alone has been probed (fast path for instant preview).
+    pub typst_binary_probed: bool,
     /// Whether `typst` / `tinymist` binaries have been lazily probed yet (avoids startup spawns).
     pub typst_toolchain_probed: bool,
     /// Detected system or user-configured `typst` executable.
@@ -138,6 +140,8 @@ pub struct ShellServices {
     pub tinymist_lsp: Option<Arc<TinymistLspClient>>,
     /// Persistent warm `typst watch` incremental preview session (sub-40ms edits).
     pub typst_watch: Option<Arc<TypstWatchSession>>,
+    /// Per-tab warm `typst watch` sessions keyed by `TabId.0` for instant tabbed preview switching.
+    pub typst_watches: HashMap<u64, Arc<TypstWatchSession>>,
     /// Active Typst document URI opened inside [`Self::tinymist_lsp`].
     pub typst_doc_uri: String,
     /// Monotonic LSP `didChange` version for the active Typst document.
@@ -256,11 +260,13 @@ impl ShellServices {
             shell_profiles,
             tinymist,
             user_settings,
+            typst_binary_probed: false,
             typst_toolchain_probed: false,
             detected_typst,
             detected_tinymist,
             tinymist_lsp,
             typst_watch: None,
+            typst_watches: HashMap::new(),
             typst_doc_uri,
             typst_doc_version: 0,
             pinned_main: None,
@@ -383,6 +389,7 @@ impl ShellServices {
         self.trust_audit = scan_workspace_risks(&canonical);
         self.spell_checker = SpellChecker::load_for_workspace(&canonical);
         self.typst_watch = None;
+        self.typst_watches.clear();
         self.typst_doc_uri = TinymistLspClient::path_to_file_uri(&canonical.join("paper.typ"));
         self.workspace_folder_name()
     }
@@ -589,13 +596,15 @@ impl ShellServices {
         self.user_settings.tinymist_binary_path = tinymist_path;
         let _ = self.user_settings.save(&self.workspace_root);
 
+        self.typst_binary_probed = true;
         self.typst_toolchain_probed = true;
         self.detected_typst = detect_typst_binary(self.user_settings.configured_typst_path());
         self.detected_tinymist =
             detect_tinymist_binary(self.user_settings.configured_tinymist_path());
 
-        // Drop old watch session so the next compile starts with the newly configured binary.
+        // Drop old watch sessions so the next compile starts with the newly configured binary.
         self.typst_watch = None;
+        self.typst_watches.clear();
 
         // Restart live bidirectional `tinymist lsp` client cleanly.
         self.tinymist_lsp = None;
@@ -673,14 +682,24 @@ impl ShellServices {
         self.spell_checker.ignore_word(word);
     }
 
+    /// Fast-path probe for ONLY the `typst` binary without blocking on `tinymist lsp` startup,
+    /// keeping the first incremental Typst preview render instantaneous.
+    pub fn ensure_typst_binary_fast(&mut self) -> Option<DetectedTool> {
+        if !self.typst_binary_probed {
+            self.typst_binary_probed = true;
+            self.detected_typst = detect_typst_binary(self.user_settings.configured_typst_path());
+        }
+        self.detected_typst.clone()
+    }
+
     /// Lazily probes `typst` and `tinymist` and starts the background `tinymist lsp` server once,
     /// keeping non-Typst sessions at minimal RAM.
     pub fn ensure_typst_toolchain(
         &mut self,
     ) -> (Option<DetectedTool>, Option<DetectedTool>, Option<u32>) {
+        let _ = self.ensure_typst_binary_fast();
         if !self.typst_toolchain_probed {
             self.typst_toolchain_probed = true;
-            self.detected_typst = detect_typst_binary(self.user_settings.configured_typst_path());
             self.detected_tinymist =
                 detect_tinymist_binary(self.user_settings.configured_tinymist_path());
             self.tinymist_lsp = self.detected_tinymist.as_ref().and_then(|tool| {
@@ -705,9 +724,98 @@ impl ShellServices {
         )
     }
 
-    /// Stops the warm `typst watch` subprocess when leaving `.typ` editing to reclaim RAM.
+    /// Stops the legacy warm `typst watch` subprocess to reclaim RAM.
     pub fn release_typst_watch(&mut self) {
-        self.typst_watch = None;
+        if let Some(w) = self.typst_watch.take() {
+            w.stop();
+        }
+    }
+
+    /// Stops and cleans up the warm `typst watch` session for a closed preview tab.
+    pub fn release_typst_watch_for_tab(&mut self, tab_id: u64) {
+        if let Some(w) = self.typst_watches.remove(&tab_id) {
+            w.stop();
+        }
+    }
+
+    /// Stops all active per-tab `typst watch` sessions.
+    pub fn release_all_typst_watches(&mut self) {
+        if let Some(w) = self.typst_watch.take() {
+            w.stop();
+        }
+        for (_, w) in self.typst_watches.drain() {
+            w.stop();
+        }
+    }
+
+    /// Updates the eager dark-mode PNG flag across all running incremental `typst watch` sessions.
+    pub fn set_all_typst_watches_dark_mode(&self, dark: bool) {
+        if let Some(w) = self.typst_watch.as_ref() {
+            w.set_dark_mode(dark);
+        }
+        for w in self.typst_watches.values() {
+            w.set_dark_mode(dark);
+        }
+    }
+
+    /// Gets or starts a dedicated persistent warm `typst watch` session for `tab_id`, immediately
+    /// pushing `source` when already running. Returns `(session, newly_started)`.
+    pub fn get_or_start_typst_watch_for_tab(
+        &mut self,
+        tab_id: u64,
+        source: &str,
+        working_dir: Option<&Path>,
+        dark_mode: bool,
+    ) -> (Option<Arc<TypstWatchSession>>, bool) {
+        if let Some(existing) = self.typst_watches.get(&tab_id).cloned()
+            && existing.is_running()
+        {
+            existing.set_dark_mode(dark_mode);
+            existing.update_source(source);
+            self.sync_typst_source_to_lsp(source);
+            return (Some(existing), false);
+        }
+        let Some(typst_tool) = self.ensure_typst_binary_fast() else {
+            return (None, false);
+        };
+        // Cap warm watch sessions to keep RAM tight.
+        if self.typst_watches.len() >= 4
+            && let Some(&evict_id) = self.typst_watches.keys().find(|&&k| k != tab_id)
+            && let Some(old) = self.typst_watches.remove(&evict_id)
+        {
+            old.stop();
+        }
+        let effective_dir = working_dir
+            .filter(|d| d.is_dir())
+            .unwrap_or(self.workspace_root.as_path());
+        let ppi = self.user_settings.typst_preview_ppi;
+        let Ok(session) = TypstWatchSession::start_with_dark_mode(
+            &typst_tool.path,
+            Some(effective_dir),
+            source,
+            ppi,
+            &self.net_gate,
+            dark_mode,
+        ) else {
+            return (None, false);
+        };
+        let arc = Arc::new(session);
+        self.typst_watches.insert(tab_id, Arc::clone(&arc));
+        self.sync_typst_source_to_lsp(source);
+        (Some(arc), true)
+    }
+
+    /// Pushes an edit to an ALREADY-running warm `typst watch` session for `tab_id` (zero spawn,
+    /// sub-millisecond channel send for instant incremental recompile).
+    pub fn push_edit_to_typst_tab(&mut self, tab_id: u64, source: &str) -> bool {
+        if let Some(existing) = self.typst_watches.get(&tab_id)
+            && existing.is_running()
+        {
+            existing.update_source(source);
+            self.sync_typst_source_to_lsp(source);
+            return true;
+        }
+        false
     }
 
     /// Ensures a persistent warm `typst watch` incremental preview session is running and returns
@@ -800,13 +908,14 @@ impl ShellServices {
         }
     }
 
-    /// Clears Tinymist compiler caches (`tinymist.clearCache`) and resets the warm watch session.
+    /// Clears Tinymist compiler caches (`tinymist.clearCache`) and resets all warm watch sessions.
     pub fn clear_typst_cache(&mut self) -> Result<(), String> {
-        self.typst_watch = None;
+        self.release_all_typst_watches();
         if let Some(lsp) = self.tinymist_lsp.as_ref()
             && lsp.is_running()
         {
-            lsp.clear_cache().map_err(|e| e.to_string())?;
+            // Best-effort LSP cache clear (do not fail if tinymist is still warming up fonts).
+            let _ = lsp.clear_cache();
         }
         Ok(())
     }

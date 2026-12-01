@@ -189,7 +189,7 @@ fn find_task_checkbox_byte_offset(line: &str) -> Option<usize> {
 
 /// Renders the native NSH `TextView` Markdown preview pane with live task toggling and KaTeX math.
 pub(crate) fn markdown_preview_pane(
-    buffer_text: Signal<String>,
+    markdown_source: Memo<String>,
     prose_metrics: Memo<ecclesia_syntax::ProseMetrics>,
     md_mode: Signal<MarkdownViewMode>,
     on_toggle_task: impl Fn(u32, bool) + Copy + 'static,
@@ -198,8 +198,6 @@ pub(crate) fn markdown_preview_pane(
         .flex_1()
         .flex_col()
         .bg(move || theme().background)
-        .border_l_1()
-        .border_color(move || theme().border)
         .child(
             view()
                 .px(px(12.0))
@@ -239,7 +237,7 @@ pub(crate) fn markdown_preview_pane(
             scroll().flex_1().child(
                 view().p_5().flex_col().child(
                     text_view()
-                        .markdown(move || Some(SharedString::from(buffer_text.get())))
+                        .markdown(move || Some(SharedString::from(markdown_source.get())))
                         .options(MarkdownOptions::default())
                         .selectable(true)
                         .code_block_actions(vec![TextViewCodeAction::new("copy")])

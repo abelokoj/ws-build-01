@@ -547,12 +547,16 @@ mod tests {
             .expect("Ctrl+Shift+M cycles markdown view");
         h.wait_for("MD: Preview")
             .expect("markdown preview only via Ctrl+Shift+M");
-        h.press_key("ctrl+shift+v")
-            .expect("Ctrl+Shift+V cycles markdown view");
-        h.wait_for("MD: Source")
-            .expect("markdown source only via Ctrl+Shift+V");
         h.press_key("ctrl+shift+m")
-            .expect("Ctrl+Shift+M back to split");
+            .expect("Ctrl+Shift+M cycles to source only");
+        h.wait_for("MD: Source")
+            .expect("markdown source only via Ctrl+Shift+M");
+        h.press_key("ctrl+shift+v")
+            .expect("Ctrl+Shift+V reopens markdown preview to side");
+        h.wait_for("Preview opened: guide.md")
+            .expect("markdown preview reopened via Ctrl+Shift+V");
+        h.wait_for("MARKDOWN LIVE PREVIEW (NSH TEXTVIEW)")
+            .expect("markdown live preview visible after Ctrl+Shift+V");
 
         // --- 8. Complete Typst & Tinymist Shortcut + Chord Suite ---
         h.press("paper.typ (Typst + Live Preview)")
@@ -1003,6 +1007,104 @@ mod tests {
             .expect("add remaining word to custom dictionary");
         h.wait_for("Spell: OK")
             .expect("zero spelling issues after adding word to dictionary");
+    }
+
+    #[test]
+    fn ctrl_k_v_tabbed_preview_works_for_typst_and_markdown_and_ctrl_j_works_when_editor_focused() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("tabbed_preview_e2e");
+        let typ_file = tmp.0.join("thesis.typ");
+        let md_file = tmp.0.join("notes.md");
+        std::fs::write(
+            &typ_file,
+            "= Instant Incremental Typst\n\nLive preview check: $a^2 + b^2 = c^2$.\n",
+        )
+        .expect("write thesis.typ");
+        std::fs::write(
+            &md_file,
+            "# Markdown Preview Tab\n\n- [ ] Verify Ctrl+K V preview tabs\n",
+        )
+        .expect("write notes.md");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("main.rs").expect("initial tab");
+
+        // 1. Open `thesis.typ` from Explorer, close its auto-preview, then re-open via `Ctrl+K V`!
+        h.wait_for("thesis.typ").expect("thesis.typ in Explorer");
+        h.press("thesis.typ").expect("open thesis.typ");
+        h.wait_for("Preview thesis.typ")
+            .expect("Typst preview tab created");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("Typst live preview header visible");
+        h.press("Close Preview thesis.typ")
+            .expect("close Typst preview tab");
+
+        // Press `Ctrl+K` then `V` -> MUST reopen Preview thesis.typ cleanly!
+        h.press_key("ctrl+k").expect("Ctrl+K prefix for Typst");
+        h.press_key("v").expect("V opens Typst preview tab");
+        h.wait_for("Preview thesis.typ")
+            .expect("Ctrl+K V reopened Typst preview tab");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("Typst preview body visible after Ctrl+K V");
+
+        // 2. Open `notes.md` from Explorer, verify BOTH preview tabs exist simultaneously in the
+        //    right-side Preview Tab Bar!
+        h.press("notes.md").expect("open notes.md");
+        h.wait_for("Preview notes.md")
+            .expect("Markdown preview tab created");
+        h.wait_for("Preview thesis.typ")
+            .expect("Typst preview tab preserved beside Markdown preview tab");
+        h.wait_for("MARKDOWN LIVE PREVIEW (NSH TEXTVIEW)")
+            .expect("Markdown live preview body visible");
+
+        // Close Markdown preview tab, then reopen via `Ctrl+K Ctrl+V` (holding Ctrl)!
+        h.press("Close Preview notes.md")
+            .expect("close Markdown preview tab");
+        h.press_key("ctrl+k").expect("Ctrl+K prefix for Markdown");
+        h.press_key("ctrl+v")
+            .expect("Ctrl+V reopens Markdown preview tab");
+        h.wait_for("Preview notes.md")
+            .expect("Ctrl+K Ctrl+V reopened Markdown preview tab");
+        h.wait_for("MARKDOWN LIVE PREVIEW (NSH TEXTVIEW)")
+            .expect("Markdown preview body visible after Ctrl+K Ctrl+V");
+
+        // Pressing `Ctrl+K V` again on an already-open Markdown preview MUST keep it visible!
+        h.press_key("ctrl+k")
+            .expect("second Ctrl+K prefix on Markdown");
+        h.press_key("v")
+            .expect("second V keeps Markdown preview visible");
+        h.wait_for("MARKDOWN LIVE PREVIEW (NSH TEXTVIEW)")
+            .expect("Markdown preview stayed visible on repeated Ctrl+K V");
+
+        // 3. Switch between preview tabs directly in the Preview Tab Bar (0ms cached switch!).
+        h.press("Preview thesis.typ")
+            .expect("click Typst preview tab in preview bar");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("switched back to Typst preview instantly");
+        h.press("Preview notes.md")
+            .expect("click Markdown preview tab in preview bar");
+        h.wait_for("MARKDOWN LIVE PREVIEW (NSH TEXTVIEW)")
+            .expect("switched back to Markdown preview instantly");
+
+        // 4. Focus inside the editor text, then verify `Ctrl+J` still toggles Bottom Terminal
+        //    (not shadowed by native editor JoinLines)!
+        h.press("# Markdown Preview Tab")
+            .expect("focus inside editor");
+        h.press_key("ctrl+j")
+            .expect("Ctrl+J toggles terminal while editor is focused");
+        h.wait_for("INTEGRATED TERMINAL (VT100 · OSC 133)")
+            .expect("terminal drawer opened via Ctrl+J with editor focus");
+        h.press_key("ctrl+j")
+            .expect("Ctrl+J closes terminal while editor is focused");
     }
 
     #[test]
