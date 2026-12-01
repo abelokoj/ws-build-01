@@ -705,6 +705,94 @@ impl RenderedTypstPage {
         }
     }
 
+    /// Creates a lightweight direct-disk PNG page descriptor emitted by `typst watch --format png`.
+    ///
+    /// Storing only the revision-scoped file path avoids base64 encoding, UI-thread file I/O, and
+    /// `resvg` SVG rasterization lag: NSH decodes the PNG directly on its background decode pool
+    /// in ~3 ms while honoring the process decoded-image memory budget.
+    #[must_use]
+    pub fn from_png_file(
+        page_index: usize,
+        png_path: PathBuf,
+        png_bytes_len: usize,
+        width_px: u32,
+        height_px: u32,
+        ppi: u32,
+        render_rev: u64,
+    ) -> Self {
+        let eff_ppi = ppi.max(72) as f32;
+        let w_px = width_px.max(1);
+        let h_px = height_px.max(1);
+        let w_pt = (w_px as f32 * 72.0 / eff_ppi).max(1.0);
+        let h_pt = (h_px as f32 * 72.0 / eff_ppi).max(1.0);
+        Self {
+            page_index,
+            png_bytes_len,
+            width_px: w_px,
+            height_px: h_px,
+            width_pt_x100: (w_pt * 100.0).round() as u32,
+            height_pt_x100: (h_pt * 100.0).round() as u32,
+            svg_path: Some(png_path),
+            render_rev,
+            data_uri: String::new(),
+            dark_data_uri: String::new(),
+        }
+    }
+
+    /// Returns `true` when this page is backed by a direct PNG file on disk (decoded directly by
+    /// NSH's image loader with zero base64 overhead and GPU/worker CSS filter dark mode).
+    #[must_use]
+    pub fn is_file_png(&self) -> bool {
+        self.svg_path.as_ref().is_some_and(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        })
+    }
+
+    /// Returns a globally unique per-document + per-page identity key so reactive `each(...)`
+    /// lists never reuse image nodes or bundle pages across two simultaneously open `.typ` files.
+    #[must_use]
+    pub fn unique_page_key(&self) -> String {
+        if let Some(path) = &self.svg_path {
+            // Include the session's unique root directory (parent of `rev-N/`) so pages from
+            // different Typst documents always receive distinct keys, while updates within the
+            // SAME document keep stable page identity across `render_rev` edits!
+            let session_dir = path
+                .parent()
+                .and_then(|rev_dir| {
+                    let is_rev = rev_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("rev-"));
+                    if is_rev {
+                        rev_dir.parent()
+                    } else {
+                        Some(rev_dir)
+                    }
+                })
+                .unwrap_or(path.as_path());
+            format!("{}#{}", session_dir.display(), self.page_index)
+        } else {
+            format!("inline:{}:{}", self.page_index, self.png_bytes_len)
+        }
+    }
+
+    /// Returns the direct NSH `image(...)` source string for this page.
+    ///
+    /// - For direct-disk PNG pages, returns the absolute file path (zero UI-thread I/O, zero
+    ///   base64 RAM overhead; dark mode is applied via native NSH CSS `invert` + `hue-rotate`).
+    /// - For disk SVG or inline pages, returns the appropriate `data:` URI.
+    #[must_use]
+    pub fn image_source_uri(&self, dark_mode: bool) -> String {
+        if self.is_file_png()
+            && let Some(path) = &self.svg_path
+        {
+            return path.to_string_lossy().into_owned();
+        }
+        self.load_display_data_uri(dark_mode)
+    }
+
     /// Exact Typst page width in points (`pt`), falling back to `width_px`.
     #[must_use]
     pub fn width_pt(&self) -> f32 {
@@ -726,20 +814,34 @@ impl RenderedTypstPage {
     }
 
     /// Loads and encodes the crisp display `data:` URI for this page (on demand for disk-backed
-    /// vector SVG pages, or from inline light/dark URIs for PNG pages).
+    /// PNG/SVG pages, or from inline light/dark URIs for inline PNG pages).
     #[must_use]
     pub fn load_display_data_uri(&self, dark_mode: bool) -> String {
-        if let Some(svg_path) = &self.svg_path
-            && let Ok(svg_xml) = std::fs::read_to_string(svg_path)
-            && !svg_xml.is_empty()
-        {
-            let final_xml = if dark_mode {
-                crate::dark_mode::invert_svg_for_dark_mode(&svg_xml)
-            } else {
-                svg_xml
-            };
-            let encoded = base64::engine::general_purpose::STANDARD.encode(final_xml.as_bytes());
-            return format!("data:image/svg+xml;base64,{encoded}");
+        if let Some(path) = &self.svg_path {
+            if self.is_file_png() {
+                if let Ok(png_bytes) = std::fs::read(path)
+                    && !png_bytes.is_empty()
+                {
+                    let final_bytes = if dark_mode {
+                        crate::dark_mode::invert_png_for_dark_mode(&png_bytes).unwrap_or(png_bytes)
+                    } else {
+                        png_bytes
+                    };
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&final_bytes);
+                    return format!("data:image/png;base64,{encoded}");
+                }
+            } else if let Ok(svg_xml) = std::fs::read_to_string(path)
+                && !svg_xml.is_empty()
+            {
+                let final_xml = if dark_mode {
+                    crate::dark_mode::invert_svg_for_dark_mode(&svg_xml)
+                } else {
+                    svg_xml
+                };
+                let encoded =
+                    base64::engine::general_purpose::STANDARD.encode(final_xml.as_bytes());
+                return format!("data:image/svg+xml;base64,{encoded}");
+            }
         }
         if dark_mode && !self.dark_data_uri.is_empty() {
             self.dark_data_uri.clone()

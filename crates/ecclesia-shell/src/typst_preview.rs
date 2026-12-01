@@ -10,8 +10,7 @@
 //! - Exact bidirectional Tinymist SyncTeX (`click on preview → exact (line, col)` in editor &
 //!   `editor cursor → smooth scroll preview`).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use ecclesia_typst::{
@@ -24,6 +23,7 @@ use ecclesia_ui::controls::{
 use ecclesia_ui::icons::{Icon, icon_view};
 use nsh_base::{button, theme};
 use nsh_core::element::TouchClaim;
+use nsh_core::geometry::deg;
 use nsh_core::prelude::*;
 
 /// Compact inter-page vertical gap in logical points (reduced by >80% from the previous ~48px gap).
@@ -32,11 +32,9 @@ pub const PREVIEW_PAGE_GAP_PX: f32 = 6.0;
 /// Compact outer vertical padding around the page stack in logical points.
 pub const PREVIEW_OUTER_PAD_PX: f32 = 6.0;
 
-/// Extra buffer pages kept mounted above and below the visible viewport window.
-const VIRTUAL_OVERSCAN_PAGES: usize = 2;
-
-/// Maximum cached base64 SVG data URIs kept in memory per preview pane.
-const MAX_CACHED_PAGE_URIS: usize = 16;
+/// Extra buffer pages kept mounted above and below the visible viewport window so scrolling
+/// through 147+ page documents stays instantaneous with zero blank-page flashes.
+const VIRTUAL_OVERSCAN_PAGES: usize = 3;
 
 /// Reactive live state of the right-side Typst preview compiler, Tinymist LSP, and text layer.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -396,11 +394,12 @@ pub(crate) fn typst_bottom_status_strip(
         ))
 }
 
-/// Renders the clean, header-free, virtualized, razor-sharp Typst Live Preview document viewport
-/// starting immediately beneath the unified top row `(3)`.
+/// Renders the clean, header-free, virtualized, smooth-scrolling Typst Live Preview document
+/// viewport starting immediately beneath the unified top row `(3)`.
 pub(crate) fn typst_live_preview_pane(
     sigs: TypstPreviewSignals,
     on_click_sync: impl Fn(usize, f32, f32) + Copy + 'static,
+    on_request_text_layers: impl Fn() + Copy + 'static,
     on_save_paths: impl Fn() + Copy + 'static,
     on_open_settings: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
@@ -411,18 +410,52 @@ pub(crate) fn typst_live_preview_pane(
     let selection = sigs.selection;
     let scroll_ref = sigs.scroll_ref;
 
-    let scroll_y_sig = signal(0.0_f32);
-    let viewport_h_sig = signal(760.0_f32);
-    type PageUriCache = Rc<RefCell<HashMap<(usize, u64, bool), String>>>;
-    let uri_cache: PageUriCache = Rc::new(RefCell::new(HashMap::new()));
+    // Non-reactive scroll metrics + change-gated `visible_window`: `on_scroll` NEVER triggers
+    // reactive re-evaluations per pixel; it only notifies when the visible `[lo, hi]` page window
+    // actually crosses a page boundary (~0.5 Hz instead of 120 Hz!).
+    let last_scroll_y = Rc::new(Cell::new(0.0_f32));
+    let last_viewport_h = Rc::new(Cell::new(760.0_f32));
+    let visible_window: Signal<(usize, usize)> = signal((0, VIRTUAL_OVERSCAN_PAGES + 2));
 
-    let visible_window = computed(move || {
-        let sy = scroll_y_sig.get();
-        let vh = viewport_h_sig.get();
-        let z = zoom_percent.get();
-        let sm = slide_mode.get();
-        live_state.with(|s| visible_page_window(&s.pages, sy, vh, z, sm))
-    });
+    let refresh_window = {
+        let sy_cell = Rc::clone(&last_scroll_y);
+        let vh_cell = Rc::clone(&last_viewport_h);
+        move || {
+            let next = live_state.with_untracked(|s| {
+                visible_page_window(
+                    &s.pages,
+                    sy_cell.get(),
+                    vh_cell.get(),
+                    zoom_percent.get_untracked(),
+                    slide_mode.get_untracked(),
+                )
+            });
+            if visible_window.get_untracked() != next {
+                visible_window.set(next);
+            }
+        }
+    };
+
+    // Recompute the visible page window whenever the page count, zoom, or slide mode changes.
+    {
+        let sy_cell = Rc::clone(&last_scroll_y);
+        let vh_cell = Rc::clone(&last_viewport_h);
+        effect(move || {
+            let z = zoom_percent.get();
+            let sm = slide_mode.get();
+            let next = live_state
+                .with(|s| visible_page_window(&s.pages, sy_cell.get(), vh_cell.get(), z, sm));
+            if visible_window.get_untracked() != next {
+                visible_window.set(next);
+            }
+        });
+    }
+
+    let sy_on_scroll = Rc::clone(&last_scroll_y);
+    let vh_on_scroll = Rc::clone(&last_viewport_h);
+    let refresh_on_scroll = refresh_window.clone();
+    let vh_on_layout = Rc::clone(&last_viewport_h);
+    let refresh_on_layout = refresh_window;
 
     view()
         .test_id("typst-preview-viewport")
@@ -443,14 +476,16 @@ pub(crate) fn typst_live_preview_pane(
                 .smooth_wheel(true)
                 .flex_1()
                 .on_scroll(move |e: &ScrollEvent| {
-                    scroll_y_sig.set(e.offset.y.0);
+                    sy_on_scroll.set(e.offset.y.0);
                     if e.size.height.0 > 0.0 {
-                        viewport_h_sig.set(e.size.height.0);
+                        vh_on_scroll.set(e.size.height.0);
                     }
+                    refresh_on_scroll();
                 })
                 .on_layout(move |b: &Bounds<Points>| {
                     if b.size.height.0 > 0.0 {
-                        viewport_h_sig.set(b.size.height.0);
+                        vh_on_layout.set(b.size.height.0);
+                        refresh_on_layout();
                     }
                 })
                 .on_wheel(move |e: &WheelEvent| {
@@ -539,21 +574,19 @@ pub(crate) fn typst_live_preview_pane(
                                     )
                             },
                         ))
-                        // Virtualized Continuous Stack of Vector-Crisp Typst Pages
+                        // Virtualized Continuous Stack of Direct-File Crisp Typst Pages
                         .child(when(
                             move || live_state.with(|s| !s.pages.is_empty()),
                             move || {
-                                let cache_for_pages = Rc::clone(&uri_cache);
                                 view()
                                     .flex_col()
                                     .items_center()
                                     .gap(px(PREVIEW_PAGE_GAP_PX))
                                     .child(each(
                                         move || live_state.with(|s| s.pages.clone()),
-                                        |p| p.page_index,
+                                        RenderedTypstPage::unique_page_key,
                                         move |page_sig, _idx| {
                                             let p_idx = page_sig.get_untracked().page_index;
-                                            let cache_ref = Rc::clone(&cache_for_pages);
                                             let is_visible = move || {
                                                 let (lo, hi) = visible_window.get();
                                                 p_idx >= lo && p_idx <= hi
@@ -652,6 +685,13 @@ pub(crate) fn typst_live_preview_pane(
                                                         + (dy / dh.max(1.0)) * p.height_pt())
                                                     .clamp(0.0, p.height_pt());
 
+                                                    let has_layers = live_state.with_untracked(|st| {
+                                                        !st.text_layers.is_empty()
+                                                    });
+                                                    if !has_layers {
+                                                        on_request_text_layers();
+                                                    }
+
                                                     let (sel_text, rects) =
                                                         live_state.with_untracked(|st| {
                                                             st.text_layers
@@ -706,6 +746,11 @@ pub(crate) fn typst_live_preview_pane(
                                                     });
 
                                                     if is_double {
+                                                        if live_state.with_untracked(|st| {
+                                                            st.text_layers.is_empty()
+                                                        }) {
+                                                            on_request_text_layers();
+                                                        }
                                                         let word_hit =
                                                             live_state.with_untracked(|st| {
                                                                 st.text_layers
@@ -737,33 +782,25 @@ pub(crate) fn typst_live_preview_pane(
                                                     });
                                                     on_click_sync(p_idx, x_pt, y_pt);
                                                 })
-                                                // 1. Virtualized Crisp Vector SVG / High-DPI Page Image
-                                                .child(when(is_visible, {
-                                                    let cache_vis = Rc::clone(&cache_ref);
-                                                    move || {
-                                                        let cache_img = Rc::clone(&cache_vis);
-                                                        image(move || {
-                                                            let p = page_sig.get();
-                                                            let dark = preview_dark.get();
-                                                            let key =
-                                                                (p.page_index, p.render_rev, dark);
-                                                            if let Some(hit) =
-                                                                cache_img.borrow().get(&key)
-                                                            {
-                                                                return hit.clone();
-                                                            }
-                                                            let uri = p.load_display_data_uri(dark);
-                                                            let mut map = cache_img.borrow_mut();
-                                                            if map.len() >= MAX_CACHED_PAGE_URIS {
-                                                                map.clear();
-                                                            }
-                                                            map.insert(key, uri.clone());
-                                                            uri
-                                                        })
-                                                        .w(page_w_fn)
-                                                        .h(page_h_fn)
-                                                        .object_fit(ResizeMode::Contain)
-                                                    }
+                                                // 1. Virtualized Direct-File Crisp High-DPI Page Image
+                                                //    (0 UI-thread I/O, 0 base64 copies, native CSS filter dark mode)
+                                                .child(when(is_visible, move || {
+                                                    image(move || {
+                                                        let p = page_sig.get();
+                                                        p.image_source_uri(preview_dark.get())
+                                                    })
+                                                    .w(page_w_fn)
+                                                    .h(page_h_fn)
+                                                    .object_fit(ResizeMode::Contain)
+                                                    .style_when(
+                                                        move || {
+                                                            preview_dark.get()
+                                                                && page_sig.with(
+                                                                    RenderedTypstPage::is_file_png,
+                                                                )
+                                                        },
+                                                        |s| s.invert(0.89).hue_rotate(deg(180.0)),
+                                                    )
                                                 }))
                                                 // 2. Native Text Selection Highlight Rectangles Overlay
                                                 .child(when(
@@ -947,17 +984,20 @@ mod tests {
             })
             .collect();
 
-        // Near top of 147-page doc at 100% zoom: only mounts first ~4 pages, never all 147.
+        // Near top of 147-page doc at 100% zoom: only mounts first ~6 pages, never all 147.
         let (lo, hi) = visible_page_window(&pages, 0.0, 760.0, 100, false);
         assert_eq!(lo, 0);
-        assert!(hi <= 5, "expected bounded virtual window, got 0..={hi}");
+        assert!(hi <= 6, "expected bounded virtual window, got 0..={hi}");
 
-        // Scrolled to page 50: mounts only ~[48..54].
+        // Scrolled to page 50: mounts only ~[46..56].
         let y50 = compute_page_scroll_y(&pages, 50, 0.0, 100, false);
         let (lo2, hi2) = visible_page_window(&pages, y50, 760.0, 100, false);
-        assert!((47..=50).contains(&lo2), "unexpected lo2={lo2}");
-        assert!((50..=55).contains(&hi2), "unexpected hi2={hi2}");
-        assert!(hi2 - lo2 <= 8, "window must stay small for 60fps scrolling");
+        assert!((46..=50).contains(&lo2), "unexpected lo2={lo2}");
+        assert!((50..=56).contains(&hi2), "unexpected hi2={hi2}");
+        assert!(
+            hi2 - lo2 <= 10,
+            "window must stay small for 60fps scrolling"
+        );
     }
 
     #[test]

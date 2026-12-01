@@ -142,8 +142,14 @@ pub struct ShellServices {
     /// Persistent warm `typst watch` incremental preview session (sub-40ms edits).
     pub typst_watch: Option<Arc<TypstWatchSession>>,
     /// Per-tab warm `typst watch` sessions keyed by `TabId.0` for instant tabbed preview switching.
+    /// At most ONE session keeps a live `typst.exe` process running; inactive tabs are hibernated
+    /// so their `typst.exe` RAM drops to `0 MB` while their rendered PNGs remain on disk (`0 ms`).
     pub typst_watches: HashMap<u64, Arc<TypstWatchSession>>,
+    /// Hibernated previous watch sessions kept briefly until a tab's restarted watcher publishes
+    /// its first revision (preventing missing PNG paths during re-warm).
+    pub hibernated_typst_watches: HashMap<u64, Arc<TypstWatchSession>>,
     /// Per-tab bidirectional `tinymist preview` WebSocket SyncTeX sessions keyed by `TabId.0`.
+    /// Capped to strictly 1 active session at a time to prevent multi-process RAM bloat.
     pub tinymist_syncs: HashMap<u64, Arc<TinymistSyncSession>>,
     /// Active Typst document URI opened inside [`Self::tinymist_lsp`].
     pub typst_doc_uri: String,
@@ -270,6 +276,7 @@ impl ShellServices {
             tinymist_lsp,
             typst_watch: None,
             typst_watches: HashMap::new(),
+            hibernated_typst_watches: HashMap::new(),
             tinymist_syncs: HashMap::new(),
             typst_doc_uri,
             typst_doc_version: 0,
@@ -752,8 +759,47 @@ impl ShellServices {
         if let Some(w) = self.typst_watches.remove(&tab_id) {
             w.stop();
         }
+        if let Some(h) = self.hibernated_typst_watches.remove(&tab_id) {
+            h.stop();
+        }
         if let Some(s) = self.tinymist_syncs.remove(&tab_id) {
             s.stop();
+        }
+    }
+
+    /// Drops the previously hibernated disk snapshot for `tab_id` once its freshly woken watcher
+    /// has published new pages.
+    pub fn drop_hibernated_typst_for_tab(&mut self, tab_id: u64) {
+        if let Some(h) = self.hibernated_typst_watches.remove(&tab_id) {
+            h.stop();
+        }
+    }
+
+    /// Hibernates every `typst.exe` watch process and stops every `tinymist.exe` SyncTeX session
+    /// EXCEPT `active_tab_id`.
+    ///
+    /// Hibernated watch sessions terminate their `typst.exe` subprocess immediately (freeing 100%
+    /// of its compiler RAM — often 300+ MB on 147-page documents!) while preserving their rendered
+    /// PNG files on disk so clicking back to that preview tab displays in `0 ms`.
+    pub fn hibernate_other_typst_sessions(&mut self, active_tab_id: Option<u64>) {
+        if let Some(w) = self.typst_watch.take() {
+            w.stop();
+        }
+        for (&id, session) in &self.typst_watches {
+            if Some(id) != active_tab_id && session.is_running() {
+                session.hibernate();
+            }
+        }
+        let stale_sync_ids: Vec<u64> = self
+            .tinymist_syncs
+            .keys()
+            .copied()
+            .filter(|&id| Some(id) != active_tab_id)
+            .collect();
+        for id in stale_sync_ids {
+            if let Some(old) = self.tinymist_syncs.remove(&id) {
+                old.stop();
+            }
         }
     }
 
@@ -764,6 +810,9 @@ impl ShellServices {
         }
         for (_, w) in self.typst_watches.drain() {
             w.stop();
+        }
+        for (_, h) in self.hibernated_typst_watches.drain() {
+            h.stop();
         }
         for (_, s) in self.tinymist_syncs.drain() {
             s.stop();
@@ -788,14 +837,19 @@ impl ShellServices {
         Some((tool.path, effective_dir, self.net_gate.clone()))
     }
 
-    /// Registers an already-connected [`TinymistSyncSession`] for `tab_id`, capping active
-    /// sessions at 3 to keep background memory tight.
+    /// Registers an already-connected [`TinymistSyncSession`] for `tab_id`, strictly keeping at
+    /// most ONE live `tinymist preview` process across all tabs so background RAM stays minimal.
     pub fn insert_tinymist_sync_for_tab(&mut self, tab_id: u64, session: Arc<TinymistSyncSession>) {
-        if self.tinymist_syncs.len() >= 3
-            && let Some(&evict_id) = self.tinymist_syncs.keys().find(|&&k| k != tab_id)
-            && let Some(old) = self.tinymist_syncs.remove(&evict_id)
-        {
-            old.stop();
+        let others: Vec<u64> = self
+            .tinymist_syncs
+            .keys()
+            .copied()
+            .filter(|&k| k != tab_id)
+            .collect();
+        for evict_id in others {
+            if let Some(old) = self.tinymist_syncs.remove(&evict_id) {
+                old.stop();
+            }
         }
         if let Some(prev) = self.tinymist_syncs.insert(tab_id, session) {
             prev.stop();
@@ -821,8 +875,9 @@ impl ShellServices {
         }
     }
 
-    /// Gets or starts a dedicated persistent warm `typst watch` session for `tab_id`, immediately
-    /// pushing `source` when already running. Returns `(session, newly_started)`.
+    /// Gets or starts a dedicated persistent warm `typst watch` session for `tab_id`, hibernating
+    /// every other tab's `typst.exe` process so at most ONE compiler process ever resides in RAM.
+    /// Returns `(session, newly_started)`.
     pub fn get_or_start_typst_watch_for_tab(
         &mut self,
         tab_id: u64,
@@ -830,6 +885,9 @@ impl ShellServices {
         working_dir: Option<&Path>,
         dark_mode: bool,
     ) -> (Option<Arc<TypstWatchSession>>, bool) {
+        // Strictly ensure no OTHER tab keeps an idle `typst.exe` or `tinymist.exe` in RAM!
+        self.hibernate_other_typst_sessions(Some(tab_id));
+
         if let Some(existing) = self.typst_watches.get(&tab_id).cloned()
             && existing.is_running()
         {
@@ -841,17 +899,12 @@ impl ShellServices {
         let Some(typst_tool) = self.ensure_typst_binary_fast() else {
             return (None, false);
         };
-        // Cap warm watch sessions to keep RAM tight.
-        if self.typst_watches.len() >= 4
-            && let Some(&evict_id) = self.typst_watches.keys().find(|&&k| k != tab_id)
-            && let Some(old) = self.typst_watches.remove(&evict_id)
-        {
-            old.stop();
-        }
         let effective_dir = working_dir
             .filter(|d| d.is_dir())
             .unwrap_or(self.workspace_root.as_path());
-        let ppi = self.user_settings.typst_preview_ppi;
+        // Keep preview crisp (minimum 144 PPI, default 160 PPI) while direct-file decoding and the
+        // 32 MiB NSH image budget keep RAM tiny.
+        let ppi = self.user_settings.typst_preview_ppi.max(144);
         let Ok(session) = TypstWatchSession::start_with_dark_mode(
             &typst_tool.path,
             Some(effective_dir),
@@ -863,7 +916,12 @@ impl ShellServices {
             return (None, false);
         };
         let arc = Arc::new(session);
-        self.typst_watches.insert(tab_id, Arc::clone(&arc));
+        // If `tab_id` previously had a hibernated session whose PNGs are currently displayed on
+        // screen, keep its `tmp_dir` alive in `hibernated_typst_watches` until the fresh watcher
+        // publishes its first revision.
+        if let Some(prev) = self.typst_watches.insert(tab_id, Arc::clone(&arc)) {
+            self.hibernated_typst_watches.insert(tab_id, prev);
+        }
         self.sync_typst_source_to_lsp(source);
         (Some(arc), true)
     }

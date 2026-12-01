@@ -208,6 +208,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let preview_scroll_ref = element_ref();
     let suppress_editor_sync = signal(false);
     let synctex_starting_tabs = signal(HashSet::<u64>::new());
+    let text_layer_loading_tabs = signal(HashSet::<u64>::new());
     let editor_focus_rev = signal(0_u64);
     let editor_font_size = signal(13.0_f32);
     let typst_zoom = signal(100_u32);
@@ -416,9 +417,70 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     };
     apply_current_theme();
 
-    // Instant incremental live preview backed by dedicated per-tab persistent warm `typst watch`
-    // (vector SVG, zero polling via Condvar wakeup, 0ms cached tab switch) + bidirectional
-    // Tinymist WebSocket SyncTeX + background PDF text-layer extraction for selectable text.
+    // Lazily extracts selectable PDF text layers for `tab_id` off the UI thread (deduplicated per
+    // tab so large 147-page documents never spawn repeated cold PDF compiles on every edit).
+    let request_text_layers_for_tab = move |tab_id: workbench::TabId| {
+        if text_layer_loading_tabs.with_untracked(|set| set.contains(&tab_id.0)) {
+            return;
+        }
+        let Some(typst_bin) =
+            services.with_mut(|mut s| s.ensure_typst_binary_fast().map(|tool| tool.path))
+        else {
+            return;
+        };
+        let tab_info = wb.with_untracked(|w| {
+            w.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+                let dir = match &t.kind {
+                    TabKind::File { path: Some(pb) } => std::path::Path::new(pb)
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .map(std::path::Path::to_path_buf),
+                    _ => None,
+                };
+                (t.content.clone(), dir)
+            })
+        });
+        let Some((src_now, wdir)) = tab_info else {
+            return;
+        };
+        let gate = services.with(|s| s.net_gate.clone());
+        text_layer_loading_tabs.update(|set| {
+            set.insert(tab_id.0);
+        });
+        spawn(async move {
+            let layers = blocking(move || {
+                extract_typst_pdf_text_layers(&typst_bin, &src_now, wdir.as_deref(), &gate)
+            })
+            .await
+            .unwrap_or_default();
+            text_layer_loading_tabs.update(|set| {
+                set.remove(&tab_id.0);
+            });
+            if !layers.is_empty() && preview_area.with_untracked(|p| p.has_tab(tab_id)) {
+                preview_area.update(|p| {
+                    if let Some(entry) = p.typst_states.get_mut(&tab_id) {
+                        entry.text_layers = layers.clone();
+                    }
+                });
+                if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
+                    typst_live.update(|st| {
+                        st.text_layers = layers;
+                    });
+                }
+            }
+        });
+    };
+
+    let request_text_layers_for_active_preview = move || {
+        if let Some(tid) = preview_area.with_untracked(|p| p.active_source_id) {
+            request_text_layers_for_tab(tid);
+        }
+    };
+
+    // Instant incremental live preview backed by a single active persistent warm `typst watch`
+    // (direct-file high-DPI PNG with hibernation on background tabs, zero polling via Condvar
+    // wakeup, 0ms cached tab switch) + bidirectional Tinymist WebSocket SyncTeX + lazy PDF text
+    // extraction for selectable preview text.
     let start_typst_preview_for_tab = move |tab_id: workbench::TabId, source: String| {
         let (file_path, file_dir): (Option<PathBuf>, Option<PathBuf>) = wb.with_untracked(|w| {
             w.tabs
@@ -604,9 +666,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             // incremental compile renders immediately without dropping frames or timing out.
             if newly_started {
                 let det_for_pump = detected_tool;
-                let dir_for_text = file_dir.clone();
                 spawn(async move {
                     let mut last_rev = 0_u64;
+                    let mut extracted_initial_text = false;
                     loop {
                         let s_clone = Arc::clone(&watch_session);
                         let outcome = blocking(move || {
@@ -629,7 +691,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             }
                             let count = res.pages.len();
                             let ms = res.compile_time_ms;
-                            let typst_bin_for_text = res.binary_used.clone();
+                            if count > 0 {
+                                // New revision PNGs are live on disk; safely free any previous
+                                // hibernated session directory for this tab.
+                                services
+                                    .with_mut(|mut s| s.drop_hibernated_typst_for_tab(tab_id.0));
+                            }
                             preview_area.update(|p| {
                                 let entry = p.typst_states.entry(tab_id).or_default();
                                 entry.watch_active = true;
@@ -654,49 +721,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 }
                             }
 
-                            // Extract selectable text layers asynchronously in the background so
-                            // dragging/double-clicking text on Typst preview pages works like VS Code
-                            // without adding a single millisecond to live SVG render latency.
-                            if count > 0 {
-                                let latest_src = wb.with_untracked(|w| {
-                                    w.tabs
-                                        .iter()
-                                        .find(|t| t.id == tab_id)
-                                        .map(|t| t.content.clone())
-                                });
-                                let gate = services.with(|s| s.net_gate.clone());
-                                let wdir = dir_for_text.clone();
-                                if let Some(src_now) = latest_src {
-                                    spawn(async move {
-                                        let layers = blocking(move || {
-                                            extract_typst_pdf_text_layers(
-                                                &typst_bin_for_text,
-                                                &src_now,
-                                                wdir.as_deref(),
-                                                &gate,
-                                            )
-                                        })
-                                        .await
-                                        .unwrap_or_default();
-                                        if !layers.is_empty()
-                                            && preview_area.with_untracked(|p| p.has_tab(tab_id))
-                                        {
-                                            preview_area.update(|p| {
-                                                if let Some(entry) = p.typst_states.get_mut(&tab_id)
-                                                {
-                                                    entry.text_layers = layers.clone();
-                                                }
-                                            });
-                                            if preview_area.with_untracked(|p| {
-                                                p.active_source_id == Some(tab_id)
-                                            }) {
-                                                typst_live.update(|st| {
-                                                    st.text_layers = layers;
-                                                });
-                                            }
-                                        }
-                                    });
-                                }
+                            // For concise documents (<= 25 pages), extract selectable text layers
+                            // once on first compile; for large 147+ page documents, defer PDF text
+                            // extraction lazily until the user drags/double-clicks text on the
+                            // preview so scrolling & live edits never spawn extra `typst.exe` work.
+                            if count > 0 && count <= 25 && !extracted_initial_text {
+                                extracted_initial_text = true;
+                                request_text_layers_for_tab(tab_id);
                             }
                         }
                     }
@@ -779,6 +810,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     };
 
     let select_preview_tab = move |tab_id: workbench::TabId| {
+        preview_selection.set(PreviewSelectionState::default());
         preview_area.update(|p| {
             if p.has_tab(tab_id) {
                 p.active_source_id = Some(tab_id);
@@ -792,15 +824,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         });
         match kind {
             Some(PreviewKind::Typst) => {
+                // Hibernate every OTHER tab's `typst.exe` & `tinymist.exe` immediately so RAM
+                // stays minimal while the target tab's disk-cached PNGs render in 0ms!
+                services.with_mut(|mut s| s.hibernate_other_typst_sessions(Some(tab_id.0)));
                 let cached = preview_area.with_untracked(|p| p.typst_state_for(tab_id));
                 typst_live.set(cached);
+                preview_scroll_ref.scroll_to(nsh_core::geometry::point(px(0.0), px(0.0)), false);
             }
-            Some(PreviewKind::Markdown)
-                if md_mode.get_untracked() == MarkdownViewMode::SourceOnly =>
-            {
-                md_mode.set(MarkdownViewMode::Split);
+            Some(PreviewKind::Markdown) => {
+                services.with_mut(|mut s| s.hibernate_other_typst_sessions(None));
+                if md_mode.get_untracked() == MarkdownViewMode::SourceOnly {
+                    md_mode.set(MarkdownViewMode::Split);
+                }
             }
-            Some(PreviewKind::Markdown) | None => {}
+            None => {}
         }
     };
 
@@ -858,11 +895,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     });
                     active_lang.set(SharedString::from("typst"));
                 }
+                preview_selection.set(PreviewSelectionState::default());
                 preview_area.update(|p| {
                     p.open_or_focus(tid, title.clone(), PreviewKind::Typst);
                 });
                 let cached = preview_area.with_untracked(|p| p.typst_state_for(tid));
                 typst_live.set(cached);
+                preview_scroll_ref.scroll_to(nsh_core::geometry::point(px(0.0), px(0.0)), false);
                 let src = buffer_text.get_untracked();
                 start_typst_preview_for_tab(tid, src);
                 toast_status.set(SharedString::from(format!("Preview opened: {title}")));
@@ -3790,6 +3829,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                 typst_live_preview_pane(
                                                                     preview_sigs,
                                                                     on_click_preview_sync,
+                                                                    request_text_layers_for_active_preview,
                                                                     save_toolchain_paths,
                                                                     move || {
                                                                         dispatch(

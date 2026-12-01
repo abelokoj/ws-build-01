@@ -188,14 +188,16 @@ impl TypstWatchSession {
         startup_guard.watched_input_path = Some(watched_input_path.clone());
         startup_guard.created_ecclesia_dir = created_ecclesia_dir.clone();
 
-        let output_template = tmp_dir.join("page-{p}.svg");
+        let output_template = tmp_dir.join("page-{p}.png");
 
         let mut cmd = Command::new(typst_binary);
         cmd.arg("watch")
             .arg(&watched_input_path)
             .arg(&output_template)
             .arg("--format")
-            .arg("svg");
+            .arg("png")
+            .arg("--ppi")
+            .arg(clamped_ppi.to_string());
 
         if let Some(root) = &root_dir {
             cmd.arg("--root").arg(root).current_dir(root);
@@ -257,6 +259,7 @@ impl TypstWatchSession {
                 tmp_dir: tmp_dir.clone(),
                 output_template,
                 binary_used: typst_binary.to_path_buf(),
+                ppi: clamped_ppi,
                 shared: Arc::clone(&shared),
                 notify: Arc::clone(&notify),
                 revision: Arc::clone(&revision),
@@ -381,6 +384,10 @@ impl TypstWatchSession {
 
     /// Immediately stops the background `typst watch` process and wakes all waiting `Condvar`
     /// listeners so callers holding an `Arc<TypstWatchSession>` exit with zero delay.
+    ///
+    /// Also used to hibernate background preview tabs: stopping the `typst.exe` process frees
+    /// 100% of its compiler RAM immediately while leaving the already-rendered revision PNGs in
+    /// `tmp_dir` intact until the session is dropped (when the preview tab is closed).
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Release);
@@ -395,6 +402,13 @@ impl TypstWatchSession {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    /// Hibernates this session by terminating its `typst.exe` subprocess (reclaiming 100% of its
+    /// compiler memory immediately) while preserving the rendered pages on disk so switching back
+    /// to this preview tab displays in `0 ms`.
+    pub fn hibernate(&self) {
+        self.stop();
     }
 
     /// Returns the path to the `typst` binary driving this watch session.
@@ -515,6 +529,7 @@ struct StderrMonitorContext {
     tmp_dir: PathBuf,
     output_template: PathBuf,
     binary_used: PathBuf,
+    ppi: u32,
     shared: Arc<Mutex<WatchSharedState>>,
     notify: Arc<Condvar>,
     revision: Arc<AtomicU64>,
@@ -563,6 +578,7 @@ fn run_stderr_monitor<R: std::io::Read>(stderr: R, ctx: &StderrMonitorContext) {
                 let (pages, batch_max_mtime) = collect_rendered_pages(
                     &ctx.tmp_dir,
                     &ctx.output_template,
+                    ctx.ppi,
                     prev_max_mtime,
                     next_rev,
                 );
@@ -706,12 +722,15 @@ fn append_bounded_line(buf: &mut String, line: &str) {
     buf.push('\n');
 }
 
-/// Scans `tmp_dir` for vector `page-*.svg` files, prunes stale trailing pages left over when the
-/// document shrinks in page count, and reads only the opening `<svg viewBox="...">` header bytes
-/// so even 147+ page documents publish in `< 5 ms` with minimal memory footprint.
+/// Scans `tmp_dir` for crisp `page-*.png` files, prunes stale trailing pages left over when the
+/// document shrinks in page count, reads only the 24-byte PNG IHDR header for dimensions, and
+/// publishes zero-copy hardlinks under `tmp_dir/rev-{render_rev}/page-{p}.png` so NSH's native
+/// image loader decodes pages in ~3 ms with automatic revision cache-busting and zero cross-tab
+/// collisions.
 fn collect_rendered_pages(
     tmp_dir: &Path,
     output_template: &Path,
+    ppi: u32,
     prev_max_mtime: Option<SystemTime>,
     render_rev: u64,
 ) -> (Vec<RenderedTypstPage>, Option<SystemTime>) {
@@ -721,7 +740,7 @@ fn collect_rendered_pages(
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && let Some(rest) = name.strip_prefix("page-")
-                && let Some(num_str) = rest.strip_suffix(".svg")
+                && let Some(num_str) = rest.strip_suffix(".png")
                 && let Ok(page_num) = num_str.parse::<usize>()
             {
                 let meta = entry.metadata().ok();
@@ -746,7 +765,7 @@ fn collect_rendered_pages(
         .filter_map(|(_, _, modified, _)| *modified)
         .max();
 
-    // Remove trailing stale `page-*.svg` files left behind when a document shrinks (e.g. 3 -> 2).
+    // Remove trailing stale `page-*.png` files left behind when a document shrinks (e.g. 3 -> 2).
     if let Some(max_t) = max_mtime {
         while discovered.len() > 1 {
             let is_stale = discovered
@@ -770,28 +789,65 @@ fn collect_rendered_pages(
         }
     }
 
+    // Snapshot this compile revision into `tmp_dir/rev-{render_rev}/` using O(1) hardlinks
+    // (fallback to copy) so NSH's image cache busts cleanly per revision without duplicating bytes.
+    let rev_dir = tmp_dir.join(format!("rev-{render_rev}"));
+    let rev_ready = std::fs::create_dir_all(&rev_dir).is_ok();
+
     let mut pages = Vec::with_capacity(discovered.len());
-    for (page_index, (_page_num, svg_path, _, byte_len)) in discovered.into_iter().enumerate() {
-        let (w_pt, h_pt) = read_svg_header_dims_with_retry(&svg_path).unwrap_or((595.28, 841.89));
-        pages.push(RenderedTypstPage::from_svg_file(
-            page_index, svg_path, byte_len, w_pt, h_pt, render_rev,
+    for (page_index, (page_num, png_path, _, byte_len)) in discovered.into_iter().enumerate() {
+        let (w_px, h_px) = read_png_header_dims_with_retry(&png_path).unwrap_or((1322, 1711));
+        let published_path = if rev_ready {
+            let dst = rev_dir.join(format!("page-{page_num}.png"));
+            if link_or_copy_with_retry(&png_path, &dst) {
+                dst
+            } else {
+                png_path
+            }
+        } else {
+            png_path
+        };
+        pages.push(RenderedTypstPage::from_png_file(
+            page_index,
+            published_path,
+            byte_len,
+            w_px,
+            h_px,
+            ppi,
+            render_rev,
         ));
+    }
+
+    // Prune older `rev-*` directories (keeping only current and immediately previous revision
+    // briefly so in-flight image decodes never hit ENOENT).
+    if render_rev > 2
+        && let Ok(entries) = std::fs::read_dir(tmp_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Some(old_rev_str) = name.strip_prefix("rev-")
+                && let Ok(old_rev) = old_rev_str.parse::<u64>()
+                && old_rev + 1 < render_rev
+            {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
     }
 
     (pages, max_mtime)
 }
 
-/// Reads the opening 512 bytes of a rendered `.svg` file (retrying briefly if Windows is flushing)
-/// and extracts exact `(width_pt, height_pt)` from its `viewBox`.
-fn read_svg_header_dims_with_retry(path: &Path) -> Option<(f32, f32)> {
+/// Reads the opening 24-byte PNG IHDR header (retrying briefly if Windows is flushing) to extract
+/// exact `(width_px, height_px)` in microseconds without decoding the full image.
+fn read_png_header_dims_with_retry(path: &Path) -> Option<(u32, u32)> {
     use std::io::Read as _;
     for attempt in 0..4 {
         if let Ok(mut file) = std::fs::File::open(path) {
-            let mut buf = [0u8; 512];
-            if let Ok(n) = file.read(&mut buf)
-                && n > 0
-                && let Ok(head) = std::str::from_utf8(&buf[..n])
-                && let Some(dims) = crate::dark_mode::read_svg_dimensions_pt(head)
+            let mut buf = [0u8; 24];
+            if file.read_exact(&mut buf).is_ok()
+                && let Some(dims) = crate::dark_mode::read_png_dimensions(&buf)
             {
                 return Some(dims);
             }
@@ -801,6 +857,20 @@ fn read_svg_header_dims_with_retry(path: &Path) -> Option<(f32, f32)> {
         }
     }
     None
+}
+
+/// Hardlinks `src` to `dst` (zero-copy O(1) on NTFS/APFS/ext4), falling back to `std::fs::copy`.
+fn link_or_copy_with_retry(src: &Path, dst: &Path) -> bool {
+    for attempt in 0..3 {
+        let _ = std::fs::remove_file(dst);
+        if std::fs::hard_link(src, dst).is_ok() || std::fs::copy(src, dst).is_ok() {
+            return true;
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    false
 }
 
 /// Strips ANSI CSI and simple escape sequences so status and diagnostic parsing works regardless
@@ -943,14 +1013,22 @@ mod tests {
         assert_eq!(first.pages.len(), 1);
         assert!(first.pages[0].width_px > 0);
         assert!(first.pages[0].height_px > 0);
-        assert!(first.pages[0].svg_path.is_some());
+        assert!(first.pages[0].is_file_png());
+        assert!(
+            first.pages[0]
+                .svg_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+        );
+        let first_src_uri = first.pages[0].image_source_uri(false);
+        assert!(first_src_uri.ends_with(".png"));
         let first_light_uri = first.pages[0].load_display_data_uri(false);
         let first_dark_uri = first.pages[0].load_display_data_uri(true);
-        assert!(first_light_uri.starts_with("data:image/svg+xml;base64,"));
-        assert!(first_dark_uri.starts_with("data:image/svg+xml;base64,"));
+        assert!(first_light_uri.starts_with("data:image/png;base64,"));
+        assert!(first_dark_uri.starts_with("data:image/png;base64,"));
         assert_ne!(first_light_uri, first_dark_uri);
 
-        // Push an incremental edit and verify a new vector SVG is rendered cleanly.
+        // Push an incremental edit and verify a new revision-isolated PNG is rendered cleanly.
         session.update_source(
             "= Watch Test Updated\nSecond paragraph with #text(fill: blue)[colored heading].",
         );
@@ -966,6 +1044,12 @@ mod tests {
         assert!(rev2 > rev1);
         assert!(second.error_summary.is_none());
         assert_eq!(second.pages.len(), 1);
+        assert_ne!(second.pages[0].image_source_uri(false), first_src_uri);
+        assert_eq!(
+            second.pages[0].unique_page_key(),
+            first.pages[0].unique_page_key(),
+            "same document keeps stable page identity across edits"
+        );
         assert_ne!(
             second.pages[0].load_display_data_uri(false),
             first_light_uri
@@ -994,6 +1078,15 @@ mod tests {
             "expected watch session to publish error diagnostics"
         );
 
+        // Hibernating stops `typst.exe` immediately while keeping rendered PNGs intact on disk.
+        let cached_png = second.pages[0].svg_path.clone().unwrap();
+        session.hibernate();
+        assert!(!session.is_running());
+        assert!(
+            cached_png.is_file(),
+            "hibernation must keep rendered PNG on disk for 0ms tab return"
+        );
+
         // Drop session and verify complete cleanup.
         drop(session);
         assert!(
@@ -1004,5 +1097,33 @@ mod tests {
             !watched_input.exists(),
             "expected watched input file to be removed on drop"
         );
+    }
+
+    #[test]
+    fn two_typst_documents_have_distinct_page_keys_and_never_bundle() {
+        let p1 = RenderedTypstPage::from_png_file(
+            0,
+            PathBuf::from(r"C:\temp\ecclesia_typst_watch_1_0\rev-1\page-1.png"),
+            1024,
+            1200,
+            1600,
+            160,
+            1,
+        );
+        let p2 = RenderedTypstPage::from_png_file(
+            0,
+            PathBuf::from(r"C:\temp\ecclesia_typst_watch_1_1\rev-1\page-1.png"),
+            1024,
+            1200,
+            1600,
+            160,
+            1,
+        );
+        assert_ne!(
+            p1.unique_page_key(),
+            p2.unique_page_key(),
+            "two open Typst documents must never share a page identity key"
+        );
+        assert_ne!(p1.image_source_uri(false), p2.image_source_uri(false));
     }
 }

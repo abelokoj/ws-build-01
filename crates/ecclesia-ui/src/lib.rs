@@ -6,4 +6,5 @@
 
 pub mod controls;
 pub mod icons;
+pub mod scrollbar;
 pub mod theme;

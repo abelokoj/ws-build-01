@@ -57,7 +57,7 @@ impl Default for UserSettings {
         Self {
             typst_binary_path: String::new(),
             tinymist_binary_path: String::new(),
-            typst_preview_ppi: 110,
+            typst_preview_ppi: 160,
             typst_auto_compile: true,
             typst_preview_dark_mode: false,
             typst_icon_size_px: TYPST_ICON_SIZE_DEFAULT,

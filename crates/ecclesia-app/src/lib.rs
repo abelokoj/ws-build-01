@@ -135,9 +135,18 @@ pub fn App() -> impl IntoElement {
         })
 }
 
+/// Bounds NSH's process-wide decoded image & encoded file caches so scrolling through 147+ page
+/// Typst previews stays ultra-lean (~32 MiB decoded pixel budget + 8 MiB encoded cache, down from
+/// the 256 MiB + 32 MiB desktop default).
+pub fn configure_lean_image_memory_budget() {
+    nsh_core::image::budget().set_limit(32 << 20);
+    nsh_core::image::loader::loader().set_encoded_limit(8 << 20);
+}
+
 /// Constructs the NSH [`Root`] with Ecclesia Editor's OKLCH theme tokens pre-applied before first paint.
 #[must_use]
 pub fn root() -> Root {
+    configure_lean_image_memory_budget();
     let choice = ThemeChoice::default();
     Root::of::<App>()
         .tokens(tokens_for(choice))
@@ -1195,12 +1204,21 @@ mod tests {
                 .expect("overlay page badge test_id on page 1");
         }
 
-        // 5. EcclesiaPDF-grade scrollbar theme dimensions (16px wide, 96px min thumb).
-        let sb = ecclesia_ui::theme::ecclesia_scrollbar_theme();
-        assert_eq!(sb.min_thumb_length, px(96.0));
+        // 5. Bounded global scrollbar dimensions (16px wide, ~3-4 cm thumb: 104-148 px).
         assert_eq!(ecclesia_ui::theme::SCROLLBAR_TRACK_WIDTH_PX, 16.0);
+        assert_eq!(ecclesia_ui::theme::SCROLLBAR_MIN_THUMB_PX, 104.0);
+        assert_eq!(ecclesia_ui::theme::SCROLLBAR_MAX_THUMB_PX, 148.0);
+        let short_thumb = ecclesia_ui::theme::compute_bounded_thumb_length(800.0, 800.0, 960.0);
+        assert!((104.0..=148.0).contains(&short_thumb));
+        assert_eq!(
+            ecclesia_ui::theme::compute_bounded_thumb_length(800.0, 800.0, 700.0),
+            0.0
+        );
 
-        // 6. Optical 82% icon normalization verified across every toolbar icon.
+        // 6. Lean decoded image memory budget (32 MiB cap, down from 256 MiB desktop default).
+        assert_eq!(nsh_core::image::budget().limit(), 32 << 20);
+
+        // 7. Optical 82% icon normalization verified across every toolbar icon.
         let (_, _, vw, vh) = ecclesia_ui::icons::Icon::ZoomIn.normalized_view_box();
         assert!((vw - vh).abs() < 0.01 && vw > 8.0 && vw <= 32.0);
     }

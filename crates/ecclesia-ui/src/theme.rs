@@ -4,7 +4,7 @@
 //! and optional accent overrides; light, dark, and high-contrast variants derive deterministically from
 //! calibrated lightness ladders and are verified by automated WCAG contrast tests.
 
-use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarTheme, Theme, set_scrollbar_theme};
+use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarTheme, Theme};
 use nsh_core::element::{Tokens, set_color_scheme, set_tokens};
 use nsh_core::geometry::px;
 use nsh_core::platform::Appearance;
@@ -12,12 +12,10 @@ use nsh_core::prelude::SharedString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-/// Vertical scrollbar track width in logical points (matches `EcclesiaPDF`'s `WIDTH = 16.0`).
-pub const SCROLLBAR_TRACK_WIDTH_PX: f32 = 16.0;
-
-/// Minimum scrollbar thumb length in logical points (matches `EcclesiaPDF`'s `MIN_THUMB = 96.0`)
-/// so the thumb remains large and effortless to grab even in 147+ page documents.
-pub const SCROLLBAR_MIN_THUMB_PX: f32 = 96.0;
+pub use crate::scrollbar::{
+    SCROLLBAR_MAX_THUMB_PX, SCROLLBAR_MIN_THUMB_PX, SCROLLBAR_TRACK_WIDTH_PX,
+    compute_bounded_thumb_length, install_global_scrollbar,
+};
 
 /// Default monospace code font stack with bundled hinted `Maple Mono NF` first.
 pub const DEFAULT_CODE_FONT_STACK: &str = "\"Maple Mono NF\", \"JetBrains Mono\", \"Cascadia Code\", \"SF Mono\", ui-monospace, monospace";
@@ -909,11 +907,12 @@ pub fn ecclesia_scrollbar_theme() -> ScrollbarTheme {
 }
 
 /// Applies `choice` immediately across the live NSH reactive tree without restarting, and installs
-/// EcclesiaPDF-grade scrollbars across both the main editor and preview scroll viewports.
+/// Ecclesia's bounded-length (`16 px` wide, `104–148 px` / ~3–4 cm thumb) global scrollbar across
+/// both the main editor and preview scroll viewports.
 pub fn apply(choice: ThemeChoice) {
     set_tokens(tokens_for(choice));
     set_color_scheme(choice.appearance);
-    set_scrollbar_theme(Some(ecclesia_scrollbar_theme()));
+    install_global_scrollbar();
 }
 
 #[cfg(test)]
