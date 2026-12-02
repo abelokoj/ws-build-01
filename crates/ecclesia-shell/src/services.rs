@@ -1,8 +1,9 @@
 //! Live runtime backend service registry wiring all 18 Ecclesia engine crates into the NSH shell.
 
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,10 +23,15 @@ use ecclesia_security::{
 };
 use ecclesia_terminal::{ShellProfile, TerminalBuffer, detect_available_profiles};
 use ecclesia_typst::{
-    DetectedTool, ExportFormat, LspCompletionItem, LspHoverInfo, PdfStandard,
-    SubprocessTypstBackend, TinymistConfig, TinymistLspClient, TinymistSyncSession,
-    TypstCompilerBackend as _, TypstWatchSession, detect_tinymist_binary, detect_typst_binary,
-    list_available_typst_fonts,
+    BibEntry, CompilerDriverKind, DetectedTool, ExportFormat, ExportOptions, ExportTarget,
+    FormatterMode, HoverPeriscopeMode, LintWhen, LspCodeAction, LspCompletionItem, LspHoverInfo,
+    LspLocation, OwnedTypstSnippet, PdfStandard, ProjectResolutionMode, ProjectResolutionState,
+    ReviewCommentStore, SemanticTokensMode, SnapshotHistoryStore, SubprocessTypstBackend,
+    TinymistConfig, TinymistLockDatabase, TinymistLspClient, TinymistSyncSession,
+    TypstCompilerBackend as _, TypstWatchSession, build_compile_args_with_options,
+    detect_tinymist_binary, detect_typst_binary, export_speedscope_json,
+    list_available_typst_fonts, load_workspace_typst_snippets, lookup_typst_doc,
+    parse_bibtex_entries, parse_hayagriva_entries,
 };
 use nsh_core::prelude::*;
 
@@ -157,6 +163,14 @@ pub struct ShellServices {
     pub typst_doc_version: i32,
     /// Currently pinned main Typst entry file (`tinymist.pinMain`).
     pub pinned_main: Option<PathBuf>,
+    /// Local inline review comments store (`.ecclesia/review_comments.json`).
+    pub review_comments: ReviewCommentStore,
+    /// Local per-file document snapshot history store (`.ecclesia/snapshot_history.json`).
+    pub snapshot_history: SnapshotHistoryStore,
+    /// Workspace-defined custom Typst snippets loaded from `.ecclesia/snippets/` and `.vscode/`.
+    pub user_typst_snippets: Vec<OwnedTypstSnippet>,
+    /// Parsed `tinymist.lock` multi-file project graph when present in `workspace_root`.
+    pub tinymist_lock: Option<TinymistLockDatabase>,
     /// Workspace Trust (Restricted Mode) database (`ecclesia-security`).
     pub trust_store: WorkspaceTrustStore,
     /// Workspace security risk scan snapshot (`ecclesia-security`).
@@ -244,6 +258,10 @@ impl ShellServices {
 
         let user_settings = UserSettings::load(&workspace_root);
         let spell_checker = SpellChecker::load_for_workspace(&workspace_root);
+        let review_comments = ReviewCommentStore::load(&workspace_root).unwrap_or_default();
+        let snapshot_history = SnapshotHistoryStore::load(&workspace_root).unwrap_or_default();
+        let user_typst_snippets = load_workspace_typst_snippets(&workspace_root);
+        let tinymist_lock = load_tinymist_lock(&workspace_root);
         let tinymist = TinymistConfig::default();
         // Keep startup RAM & latency minimal: defer probing external `typst`/`tinymist` binaries
         // and spawning `tinymist lsp` until the user actually opens a `.typ` tab, Typst Studio, or Settings.
@@ -281,6 +299,10 @@ impl ShellServices {
             typst_doc_uri,
             typst_doc_version: 0,
             pinned_main: None,
+            review_comments,
+            snapshot_history,
+            user_typst_snippets,
+            tinymist_lock,
             trust_store,
             trust_audit,
             policy: EnterprisePolicy::default(),
@@ -399,6 +421,10 @@ impl ShellServices {
             .set_decision(&canonical, None, TrustDecision::Trusted, 1_730_000_000);
         self.trust_audit = scan_workspace_risks(&canonical);
         self.spell_checker = SpellChecker::load_for_workspace(&canonical);
+        self.review_comments = ReviewCommentStore::load(&canonical).unwrap_or_default();
+        self.snapshot_history = SnapshotHistoryStore::load(&canonical).unwrap_or_default();
+        self.user_typst_snippets = load_workspace_typst_snippets(&canonical);
+        self.tinymist_lock = load_tinymist_lock(&canonical);
         self.typst_watch = None;
         for (_, w) in self.typst_watches.drain() {
             w.stop();
@@ -1092,7 +1118,334 @@ impl ShellServices {
         tab_title: &str,
         action: TypstExportAction,
     ) -> Result<PathBuf, String> {
+        let exports_dir = self.workspace_root.join("exports");
+        std::fs::create_dir_all(&exports_dir).map_err(|e| e.to_string())?;
+        let stem = Path::new(tab_title)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("document");
+
+        let options = ecclesia_typst::ExportOptions::default();
+        let format = action.to_export_format(self.user_settings.typst_preview_ppi, &options);
+        let suffix = action.output_filename_suffix(false);
+        let out_path = exports_dir.join(format!("{stem}{suffix}"));
+
+        self.export_typst_with_options(source, format, &options, &out_path)
+    }
+
+    /// Formats a path relative to `workspace_root` when possible.
+    #[must_use]
+    pub fn relative_display_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.workspace_root)
+            .map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
+    }
+
+    /// Reloads `<workspace_root>/tinymist.lock` into [`Self::tinymist_lock`] if present.
+    pub fn reload_tinymist_lock(&mut self) {
+        self.tinymist_lock = load_tinymist_lock(&self.workspace_root);
+    }
+
+    /// Resolves the effective Typst main entry file for `active_file`.
+    ///
+    /// Precedence matches Tinymist:
+    /// 1. Explicitly pinned main file ([`Self::pinned_main`]).
+    /// 2. Matching document entry in [`Self::tinymist_lock`] via [`ProjectResolutionState`].
+    /// 3. `active_file` itself.
+    #[must_use]
+    pub fn resolve_typst_entry_for_file(&self, active_file: Option<&Path>) -> Option<PathBuf> {
+        let mut state = match &self.tinymist_lock {
+            Some(db) => ProjectResolutionState::with_lock_database(
+                ProjectResolutionMode::LockDatabase,
+                db.clone(),
+            ),
+            None => ProjectResolutionState::new(self.tinymist.project_resolution),
+        };
+        if let Some(pinned) = &self.pinned_main {
+            let resolved_pinned = if pinned.is_absolute() {
+                pinned.clone()
+            } else {
+                self.workspace_root.join(pinned)
+            };
+            state.pin_main(resolved_pinned);
+        }
+
+        if let Some(active) = active_file {
+            let resolved_active = if active.is_absolute() {
+                active.to_path_buf()
+            } else {
+                self.workspace_root.join(active)
+            };
+            Some(state.effective_main(&resolved_active))
+        } else if let Some(pinned) = state.pinned_main() {
+            Some(pinned.to_path_buf())
+        } else {
+            self.tinymist_lock
+                .as_ref()
+                .and_then(|db| db.entries().first().map(|entry| entry.main.clone()))
+        }
+    }
+
+    /// Scans `workspace_root` and its immediate subdirectories (bounded to 12 files, `<= 2 MiB`
+    /// each) for `.bib`, `.yml`, and `.yaml` bibliography files and parses them via
+    /// [`parse_bibtex_entries`] and [`parse_hayagriva_entries`].
+    #[must_use]
+    pub fn collect_workspace_bib_entries(&self) -> Vec<BibEntry> {
+        const MAX_BIB_FILES: usize = 12;
+        const MAX_BIB_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+        let mut candidate_files: Vec<PathBuf> = Vec::new();
+        let mut immediate_subdirs: Vec<PathBuf> = Vec::new();
+
+        if let Ok(read_dir) = std::fs::read_dir(&self.workspace_root) {
+            for entry in read_dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                if path.is_dir() {
+                    if !is_skipped_scan_dir(&name) {
+                        immediate_subdirs.push(path);
+                    }
+                } else if is_bib_or_hayagriva_path(&path) {
+                    candidate_files.push(path);
+                }
+            }
+        }
+
+        immediate_subdirs.sort();
+        for subdir in immediate_subdirs {
+            if let Ok(read_dir) = std::fs::read_dir(&subdir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && is_bib_or_hayagriva_path(&path) {
+                        candidate_files.push(path);
+                    }
+                }
+            }
+        }
+
+        candidate_files.sort();
+
+        let mut entries = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut scanned_files = 0usize;
+
+        for path in candidate_files {
+            if scanned_files >= MAX_BIB_FILES {
+                break;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_BIB_FILE_BYTES {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            scanned_files += 1;
+
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            let parsed = match ext.as_deref() {
+                Some("bib") => parse_bibtex_entries(&raw),
+                Some("yml" | "yaml") => parse_hayagriva_entries(&raw),
+                _ => Vec::new(),
+            };
+            for item in parsed {
+                if seen_keys.insert(item.key.clone()) {
+                    entries.push(item);
+                }
+            }
+        }
+
+        entries
+    }
+
+    /// Discovers project-local `.ttf`/`.otf`/`.ttc` font files under `workspace_root` (up to
+    /// depth 3, bounded to 64 fonts) alongside system & bundled Typst fonts from
+    /// [`list_available_typst_fonts`]. Returns `(project_fonts, system_fonts)`.
+    #[must_use]
+    pub fn list_project_and_system_fonts(&mut self) -> (Vec<String>, Vec<String>) {
+        let project_fonts = discover_project_fonts(&self.workspace_root);
+        let system_fonts = match self.ensure_typst_binary_fast() {
+            Some(typst) => list_available_typst_fonts(&typst.path, Some(&self.workspace_root)),
+            None => Vec::new(),
+        };
+        (project_fonts, system_fonts)
+    }
+
+    /// Compiles `source` to `output_path` using [`build_compile_args_with_options`], supporting
+    /// `PDF`, `PNG`, `SVG`, `HTML`, `Bundle`, `Markdown`, `LaTeX`, `Docx`, `Text`, `Pdfpc`,
+    /// `AnsiHighlight`, and `Query`, while honoring [`Self::net_gate`] Air-Gapped Offline Mode,
+    /// [`Self::pinned_main`], and [`Self::workspace_root`].
+    pub fn export_typst_with_options(
+        &mut self,
+        source: &str,
+        format: ExportFormat,
+        options: &ExportOptions,
+        output_path: &Path,
+    ) -> Result<PathBuf, String> {
         let _ = self.ensure_typst_toolchain();
+
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+
+        let (entry_path, temp_input) = if let Some(pinned) = &self.pinned_main
+            && pinned.is_file()
+        {
+            (pinned.clone(), None)
+        } else {
+            let tmp_input = self
+                .workspace_root
+                .join(".ecclesia")
+                .join(format!("export_opt_{}.typ", std::process::id()));
+            if let Some(parent) = tmp_input.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&tmp_input, source).map_err(|e| e.to_string())?;
+            (tmp_input.clone(), Some(tmp_input))
+        };
+
+        let mut effective_config = self.tinymist.clone();
+        if let Some(lock_entry) = self
+            .tinymist_lock
+            .as_ref()
+            .and_then(|db| db.resolve_for_file(&entry_path))
+        {
+            if effective_config.root_path.is_none()
+                && let Some(root) = &lock_entry.root
+            {
+                effective_config.root_path = Some(root.clone());
+            }
+            for font_dir in &lock_entry.font_paths {
+                if !effective_config.font_paths.contains(font_dir) {
+                    effective_config.font_paths.push(font_dir.clone());
+                }
+            }
+        }
+        if effective_config.root_path.is_none() && self.workspace_root.is_dir() {
+            effective_config.root_path = Some(self.workspace_root.clone());
+        }
+
+        let invocation = match build_compile_args_with_options(
+            &effective_config,
+            &entry_path,
+            &format,
+            output_path,
+            options,
+        ) {
+            Ok(inv) => inv,
+            Err(err) => {
+                if let Some(tmp) = temp_input {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return Err(err.to_string());
+            }
+        };
+
+        let binary = if let Some(server_override) = &effective_config.server_path {
+            server_override.clone()
+        } else {
+            match invocation.driver {
+                CompilerDriverKind::TypstCli => self
+                    .detected_typst
+                    .as_ref()
+                    .or(self.detected_tinymist.as_ref())
+                    .map(|t| t.path.clone())
+                    .ok_or_else(|| {
+                        if let Some(ref tmp) = temp_input {
+                            let _ = std::fs::remove_file(tmp);
+                        }
+                        "System `typst` binary not found (configure in Settings)".to_owned()
+                    })?,
+                CompilerDriverKind::TinymistCli => self
+                    .detected_tinymist
+                    .as_ref()
+                    .map(|t| t.path.clone())
+                    .ok_or_else(|| {
+                        if let Some(ref tmp) = temp_input {
+                            let _ = std::fs::remove_file(tmp);
+                        }
+                        "System `tinymist` binary not found (required for this export format/options; configure in Settings)".to_owned()
+                    })?,
+            }
+        };
+
+        let mut cmd = Command::new(&binary);
+        cmd.args(&invocation.args).stdin(Stdio::null());
+        if self.workspace_root.is_dir() {
+            cmd.current_dir(&self.workspace_root);
+        }
+        configure_background_command(&mut cmd);
+        if self.net_gate.mode() == NetworkMode::Offline {
+            apply_offline_env(&mut cmd);
+        }
+
+        let output = cmd.output();
+        if let Some(tmp) = temp_input {
+            let _ = std::fs::remove_file(tmp);
+        }
+
+        let output =
+            output.map_err(|e| format!("Failed to execute `{}`: {e}", binary.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(if stderr.is_empty() {
+                format!(
+                    "Compiler `{}` exited with status {:?}",
+                    binary.display(),
+                    output.status.code()
+                )
+            } else {
+                stderr
+            });
+        }
+
+        if matches!(format, ExportFormat::Query { .. }) {
+            std::fs::write(output_path, &output.stdout).map_err(|e| e.to_string())?;
+        }
+
+        Ok(output_path.to_path_buf())
+    }
+
+    /// Profiles compilation of `source` via `tinymist.getDocumentTrace` (falling back to a timed
+    /// [`SubprocessTypstBackend::compile_document`] run serialized with [`export_speedscope_json`]),
+    /// writes `<workspace_root>/exports/profile.speedscope.json`, and returns `(path, summary_text)`.
+    pub fn profile_typst_document(&mut self, source: &str) -> Result<(PathBuf, String), String> {
+        let _ = self.ensure_typst_toolchain();
+
+        let exports_dir = self.workspace_root.join("exports");
+        std::fs::create_dir_all(&exports_dir).map_err(|e| e.to_string())?;
+        let profile_path = exports_dir.join("profile.speedscope.json");
+
+        // 1. Prefer live `tinymist.getDocumentTrace` when the LSP is running and returns a valid
+        //    Speedscope JSON document.
+        if let Some(lsp) = self.tinymist_lsp.clone().filter(|l| l.is_running()) {
+            self.sync_typst_source_to_lsp(source);
+            if let Some(trace) =
+                lsp.request_document_trace(&self.typst_doc_uri, Duration::from_secs(3))
+                && !trace.trim().is_empty()
+                && serde_json::from_str::<serde_json::Value>(&trace)
+                    .ok()
+                    .is_some_and(|v| v.get("profiles").is_some() || v.get("$schema").is_some())
+            {
+                std::fs::write(&profile_path, &trace).map_err(|e| e.to_string())?;
+                let summary = format!(
+                    "Captured Tinymist trace ({} bytes) -> {}",
+                    trace.len(),
+                    self.relative_display_path(&profile_path)
+                );
+                return Ok((profile_path, summary));
+            }
+        }
+
+        // 2. Fallback: timed compile via `SubprocessTypstBackend::compile_document` +
+        //    `export_speedscope_json` from its `profile_samples`.
         let typst_bin = self
             .detected_typst
             .as_ref()
@@ -1104,77 +1457,683 @@ impl ShellServices {
             .map(|t| t.path.clone())
             .unwrap_or_else(|| typst_bin.clone());
 
-        let exports_dir = self.workspace_root.join("exports");
-        std::fs::create_dir_all(&exports_dir).map_err(|e| e.to_string())?;
-        let stem = Path::new(tab_title)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("document");
-
-        let tmp_input = self
-            .workspace_root
-            .join(".ecclesia")
-            .join(format!("export_src_{}.typ", std::process::id()));
-        if let Some(parent) = tmp_input.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let ecclesia_dir = self.workspace_root.join(".ecclesia");
+        std::fs::create_dir_all(&ecclesia_dir).map_err(|e| e.to_string())?;
+        let tmp_input = ecclesia_dir.join(format!("profile_src_{}.typ", std::process::id()));
+        let tmp_pdf = ecclesia_dir.join(format!("profile_out_{}.pdf", std::process::id()));
         std::fs::write(&tmp_input, source).map_err(|e| e.to_string())?;
 
-        let (format, out_path) = match action {
-            TypstExportAction::Pdf17 => (
-                ExportFormat::Pdf(PdfStandard::Pdf17),
-                exports_dir.join(format!("{stem}.pdf")),
-            ),
-            TypstExportAction::PdfA2b => (
-                ExportFormat::Pdf(PdfStandard::PdfA2b),
-                exports_dir.join(format!("{stem}-a2b.pdf")),
-            ),
-            TypstExportAction::PdfA3b => (
-                ExportFormat::Pdf(PdfStandard::PdfA3b),
-                exports_dir.join(format!("{stem}-a3b.pdf")),
-            ),
-            TypstExportAction::PdfUa1 => (
-                ExportFormat::Pdf(PdfStandard::PdfUa1),
-                exports_dir.join(format!("{stem}-ua1.pdf")),
-            ),
-            TypstExportAction::Png => (
-                ExportFormat::Png {
-                    ppi: self.user_settings.typst_preview_ppi,
-                    merged: false,
-                },
-                exports_dir.join(format!("{stem}-{{p}}.png")),
-            ),
-            TypstExportAction::Svg => (
-                ExportFormat::Svg { merged: false },
-                exports_dir.join(format!("{stem}-{{p}}.svg")),
-            ),
-            TypstExportAction::Html => {
-                (ExportFormat::Html, exports_dir.join(format!("{stem}.html")))
-            }
-            TypstExportAction::Markdown => (
-                ExportFormat::Markdown,
-                exports_dir.join(format!("{stem}.md")),
-            ),
-            TypstExportAction::Text => (
-                ExportFormat::PlainText,
-                exports_dir.join(format!("{stem}.txt")),
-            ),
-        };
+        let mut effective_config = self.tinymist.clone();
+        if effective_config.root_path.is_none() && self.workspace_root.is_dir() {
+            effective_config.root_path = Some(self.workspace_root.clone());
+        }
 
         let backend = SubprocessTypstBackend::new(self.net_gate.clone())
             .with_typst_binary(typst_bin)
             .with_tinymist_binary(tinymist_bin);
-        let result = backend.compile_document(&tmp_input, &self.tinymist, &format, &out_path);
+        let compile_res = backend.compile_document(
+            &tmp_input,
+            &effective_config,
+            &ExportFormat::Pdf(PdfStandard::Pdf17),
+            &tmp_pdf,
+        );
         let _ = std::fs::remove_file(&tmp_input);
+        let _ = std::fs::remove_file(&tmp_pdf);
 
-        result.map(|_| out_path).map_err(|e| e.to_string())
+        let compile_output = compile_res.map_err(|e| e.to_string())?;
+        let speedscope_json =
+            export_speedscope_json("document.typ", &compile_output.profile_samples)
+                .map_err(|e| e.to_string())?;
+        std::fs::write(&profile_path, &speedscope_json).map_err(|e| e.to_string())?;
+
+        let summary = format!(
+            "Compiled in {} ms ({} sample(s), {} diagnostic(s)) -> {}",
+            compile_output.compile_time_ms,
+            compile_output.profile_samples.len(),
+            compile_output.diagnostics.len(),
+            self.relative_display_path(&profile_path)
+        );
+        Ok((profile_path, summary))
     }
 
-    /// Formats a path relative to `workspace_root` when possible.
+    /// Pushes updated Tinymist LSP configuration (`hoverPeriscope`, `formatterMode`,
+    /// `exportTarget`, `lint`, `semanticTokens`) via `workspace/didChangeConfiguration` when the
+    /// live [`Self::tinymist_lsp`] server is running.
+    pub fn push_lsp_configuration(&self) {
+        let Some(lsp) = self.tinymist_lsp.as_ref().filter(|l| l.is_running()) else {
+            return;
+        };
+
+        let hover_periscope = match &self.tinymist.hover_periscope {
+            HoverPeriscopeMode::Disable => serde_json::Value::String("disable".to_owned()),
+            HoverPeriscopeMode::Enable => serde_json::Value::String("enable".to_owned()),
+            HoverPeriscopeMode::Custom {
+                y_above,
+                y_below,
+                scale,
+            } => serde_json::json!({
+                "enable": true,
+                "yAbove": y_above,
+                "yBelow": y_below,
+                "scale": scale,
+            }),
+        };
+        let formatter_mode = match self.tinymist.formatter_mode {
+            FormatterMode::Disable => "disable",
+            FormatterMode::Typstyle => "typstyle",
+            FormatterMode::Typstfmt => "typstfmt",
+        };
+        let export_target = match self.tinymist.export_target {
+            ExportTarget::Paged => "paged",
+            ExportTarget::Html => "html",
+            ExportTarget::Bundle => "bundle",
+        };
+        let lint_when = match self.tinymist.lint_when {
+            LintWhen::OnType => "onType",
+            LintWhen::OnSave => "onSave",
+        };
+        let semantic_tokens = match self.tinymist.semantic_tokens {
+            SemanticTokensMode::Enable => "enable",
+            SemanticTokensMode::Disable => "disable",
+        };
+
+        let settings = serde_json::json!({
+            "hoverPeriscope": hover_periscope,
+            "formatterMode": formatter_mode,
+            "formatterPrintWidth": self.tinymist.formatter_print_width,
+            "formatterIndentSize": self.tinymist.formatter_indent_size,
+            "formatterProseWrap": self.tinymist.formatter_prose_wrap,
+            "exportTarget": export_target,
+            "lint": {
+                "enabled": self.tinymist.lint_enabled,
+                "when": lint_when,
+            },
+            "semanticTokens": semantic_tokens,
+        });
+        lsp.update_configuration(settings);
+    }
+
+    /// Queries rich hover documentation (including Tinymist Periscope SVG preview URIs) at
+    /// 0-based `(line, col)`, falling back to offline built-in Typst command documentation from
+    /// `source` if the LSP returns no hover.
     #[must_use]
-    pub fn relative_display_path(&self, path: &Path) -> String {
-        path.strip_prefix(&self.workspace_root)
-            .map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
+    pub fn query_lsp_hover_rich(
+        lsp: &Arc<TinymistLspClient>,
+        uri: &str,
+        source: &str,
+        line: u32,
+        col: u32,
+    ) -> Option<LspHoverInfo> {
+        if lsp.is_running()
+            && let Some(hover) = lsp.request_hover(uri, line, col, Duration::from_millis(250))
+        {
+            return Some(hover);
+        }
+        extract_typst_hover_fallback(source, line, col)
+    }
+
+    /// Queries go-to-definition (`textDocument/definition`) at 0-based `(line, col)`.
+    #[must_use]
+    pub fn query_lsp_definition(
+        lsp: &Arc<TinymistLspClient>,
+        uri: &str,
+        line: u32,
+        col: u32,
+    ) -> Option<LspLocation> {
+        if !lsp.is_running() {
+            return None;
+        }
+        lsp.request_definition(uri, line, col, Duration::from_millis(250))
+    }
+
+    /// Queries code actions and quick-fixes (`textDocument/codeAction`) for the given 0-based range.
+    #[must_use]
+    pub fn query_lsp_code_actions(
+        lsp: &Arc<TinymistLspClient>,
+        uri: &str,
+        start_line: u32,
+        start_col: u32,
+        end_line: u32,
+        end_col: u32,
+    ) -> Vec<LspCodeAction> {
+        if !lsp.is_running() {
+            return Vec::new();
+        }
+        lsp.request_code_actions(
+            uri,
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+            Duration::from_millis(250),
+        )
+    }
+
+    /// Queries Tinymist's `tinymist.getResources("/package/by-namespace")` endpoint and returns
+    /// sorted `(namespace, name, versions)` tuples for installed/cached Typst packages.
+    #[must_use]
+    pub fn query_lsp_packages(lsp: &Arc<TinymistLspClient>) -> Vec<(String, String, Vec<String>)> {
+        if !lsp.is_running() {
+            return Vec::new();
+        }
+        let Some(value) =
+            lsp.request_resources("/package/by-namespace", Duration::from_millis(400))
+        else {
+            return Vec::new();
+        };
+        parse_lsp_packages_resource(&value)
+    }
+
+    /// Persists [`Self::user_settings`] to `.ecclesia/settings.json` and pushes updated Typst LSP
+    /// configuration via [`Self::push_lsp_configuration`].
+    pub fn save_typst_experience_settings(&mut self) {
+        let _ = self.user_settings.save(&self.workspace_root);
+        self.push_lsp_configuration();
+    }
+
+    /// Adds an inline review comment anchored to `(start_line, start_col)..(end_line, end_col)`
+    /// in `file_key` and persists [`Self::review_comments`] to `.ecclesia/review_comments.json`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_review_comment(
+        &mut self,
+        file_key: &str,
+        start_line: u32,
+        start_col: u32,
+        end_line: u32,
+        end_col: u32,
+        quote: &str,
+        body: &str,
+    ) {
+        let author = self
+            .identities
+            .first()
+            .map_or("Author", |id| id.git_user_name.as_str())
+            .to_owned();
+        let _ = self.review_comments.add_comment(
+            file_key, start_line, start_col, end_line, end_col, quote, author, body,
+        );
+        let _ = self.review_comments.save(&self.workspace_root);
+    }
+
+    /// Records a deduplicated point-in-time document snapshot for `file_key` and persists
+    /// [`Self::snapshot_history`] to `.ecclesia/snapshot_history.json`.
+    pub fn record_document_snapshot(&mut self, file_key: &str, label: &str, content: &str) {
+        if self
+            .snapshot_history
+            .record_snapshot(file_key, label, content)
+            .is_some()
+        {
+            let _ = self.snapshot_history.save(&self.workspace_root);
+        }
+    }
+}
+
+fn load_tinymist_lock(workspace_root: &Path) -> Option<TinymistLockDatabase> {
+    const MAX_LOCK_BYTES: u64 = 4 * 1024 * 1024;
+    let lock_path = workspace_root.join("tinymist.lock");
+    let meta = std::fs::metadata(&lock_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LOCK_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&lock_path).ok()?;
+    TinymistLockDatabase::parse(&raw, workspace_root).ok()
+}
+
+fn is_skipped_scan_dir(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "target" | "node_modules")
+}
+
+fn is_bib_or_hayagriva_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("bib")
+                || ext.eq_ignore_ascii_case("yml")
+                || ext.eq_ignore_ascii_case("yaml")
+        })
+}
+
+fn is_font_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("ttf")
+                || ext.eq_ignore_ascii_case("otf")
+                || ext.eq_ignore_ascii_case("ttc")
+        })
+}
+
+fn discover_project_fonts(workspace_root: &Path) -> Vec<String> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_PROJECT_FONTS: usize = 64;
+
+    fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+        if depth > MAX_DEPTH || out.len() >= MAX_PROJECT_FONTS {
+            return;
+        }
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<(String, PathBuf, bool)> = read_dir
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = e.path();
+                let is_dir = path.is_dir();
+                if is_dir && is_skipped_scan_dir(&name) {
+                    return None;
+                }
+                Some((name, path, is_dir))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+        for (_, path, is_dir) in entries {
+            if out.len() >= MAX_PROJECT_FONTS {
+                break;
+            }
+            if is_dir {
+                if depth < MAX_DEPTH {
+                    walk(root, &path, depth + 1, out);
+                }
+            } else if is_font_file_path(&path) {
+                let display = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(display);
+            }
+        }
+    }
+
+    let mut fonts = Vec::new();
+    walk(workspace_root, workspace_root, 0, &mut fonts);
+    fonts.sort();
+    fonts.dedup();
+    fonts
+}
+
+fn configure_background_command(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn apply_offline_env(cmd: &mut Command) {
+    cmd.env("TYPST_OFFLINE", "1")
+        .env("HTTP_PROXY", "http://127.0.0.1:0")
+        .env("HTTPS_PROXY", "http://127.0.0.1:0")
+        .env("ALL_PROXY", "http://127.0.0.1:0")
+        .env("http_proxy", "http://127.0.0.1:0")
+        .env("https_proxy", "http://127.0.0.1:0")
+        .env("all_proxy", "http://127.0.0.1:0")
+        .env("NO_PROXY", "")
+        .env("no_proxy", "");
+}
+
+fn extract_typst_hover_fallback(source: &str, line: u32, col: u32) -> Option<LspHoverInfo> {
+    let line_str = source.lines().nth(line as usize)?;
+    let target_u16 = col as usize;
+    let mut u16_acc = 0usize;
+    let mut cursor_byte = line_str.len();
+    for (byte_idx, ch) in line_str.char_indices() {
+        if u16_acc >= target_u16 {
+            cursor_byte = byte_idx;
+            break;
+        }
+        u16_acc += ch.len_utf16();
+    }
+
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'#');
+    let bytes = line_str.as_bytes();
+    let mut start = cursor_byte.min(bytes.len());
+    let mut end = start;
+
+    if start == bytes.len() && start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+
+    if start >= end {
+        return None;
+    }
+    let token = line_str[start..end].trim_matches('.');
+    if token.is_empty() {
+        return None;
+    }
+
+    let entry = lookup_typst_doc(token)?;
+    let markdown = format!(
+        "```typst\n{}\n```\n\n{}\n\n{}",
+        entry.signature, entry.summary, entry.details
+    );
+    let contents = format!("{}\n\n{}", entry.signature, entry.summary);
+    Some(LspHoverInfo {
+        contents,
+        markdown,
+        periscope_svg_uri: None,
+        range_start_line: Some(line),
+        range_end_line: Some(line),
+    })
+}
+
+fn parse_lsp_packages_resource(val: &serde_json::Value) -> Vec<(String, String, Vec<String>)> {
+    let mut grouped: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+
+    let mut insert_pkg = |namespace: &str, name: &str, version: Option<&str>| {
+        let ns = namespace.trim();
+        let pkg = name.trim();
+        if ns.is_empty() || pkg.is_empty() {
+            return;
+        }
+        let versions = grouped.entry((ns.to_owned(), pkg.to_owned())).or_default();
+        if let Some(v) = version.map(str::trim).filter(|v| !v.is_empty()) {
+            versions.insert(v.to_owned());
+        }
+    };
+
+    if let Some(obj) = val.as_object() {
+        for (namespace, ns_val) in obj {
+            if let Some(arr) = ns_val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if let Some((name, ver)) = s.split_once(':') {
+                            insert_pkg(namespace, name, Some(ver));
+                        } else {
+                            insert_pkg(namespace, s, None);
+                        }
+                    } else if let Some(pkg_obj) = item.as_object() {
+                        let Some(name) = pkg_obj.get("name").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let effective_ns = pkg_obj
+                            .get("namespace")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(namespace.as_str());
+                        if let Some(ver) =
+                            pkg_obj.get("version").and_then(serde_json::Value::as_str)
+                        {
+                            insert_pkg(effective_ns, name, Some(ver));
+                        } else if let Some(vers) = pkg_obj
+                            .get("versions")
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            if vers.is_empty() {
+                                insert_pkg(effective_ns, name, None);
+                            }
+                            for v in vers {
+                                if let Some(vs) = v.as_str() {
+                                    insert_pkg(effective_ns, name, Some(vs));
+                                }
+                            }
+                        } else {
+                            insert_pkg(effective_ns, name, None);
+                        }
+                    }
+                }
+            } else if let Some(pkg_map) = ns_val.as_object() {
+                for (name, pkg_val) in pkg_map {
+                    if let Some(vers) = pkg_val.as_array() {
+                        if vers.is_empty() {
+                            insert_pkg(namespace, name, None);
+                        }
+                        for v in vers {
+                            if let Some(vs) = v.as_str() {
+                                insert_pkg(namespace, name, Some(vs));
+                            } else if let Some(vs) =
+                                v.get("version").and_then(serde_json::Value::as_str)
+                            {
+                                insert_pkg(namespace, name, Some(vs));
+                            }
+                        }
+                    } else if let Some(vs) = pkg_val.as_str() {
+                        insert_pkg(namespace, name, Some(vs));
+                    } else if let Some(ver) =
+                        pkg_val.get("version").and_then(serde_json::Value::as_str)
+                    {
+                        insert_pkg(namespace, name, Some(ver));
+                    } else if let Some(vers) = pkg_val
+                        .get("versions")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for v in vers {
+                            if let Some(vs) = v.as_str() {
+                                insert_pkg(namespace, name, Some(vs));
+                            }
+                        }
+                    } else {
+                        insert_pkg(namespace, name, None);
+                    }
+                }
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            let Some(pkg_obj) = item.as_object() else {
+                continue;
+            };
+            let Some(name) = pkg_obj.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let namespace = pkg_obj
+                .get("namespace")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("preview");
+            if let Some(ver) = pkg_obj.get("version").and_then(serde_json::Value::as_str) {
+                insert_pkg(namespace, name, Some(ver));
+            } else if let Some(vers) = pkg_obj
+                .get("versions")
+                .and_then(serde_json::Value::as_array)
+            {
+                for v in vers {
+                    if let Some(vs) = v.as_str() {
+                        insert_pkg(namespace, name, Some(vs));
+                    }
+                }
+            } else {
+                insert_pkg(namespace, name, None);
+            }
+        }
+    }
+
+    grouped
+        .into_iter()
+        .map(|((ns, name), vers)| (ns, name, vers.into_iter().collect()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_ws(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_shell_services_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    #[test]
+    fn initializes_wave1_stores_and_resolves_pinned_lock_and_active_entries() {
+        let ws = temp_ws("lock_and_init");
+        fs::write(
+            ws.join("tinymist.lock"),
+            r#"
+[[document]]
+id = "thesis"
+main = "main.typ"
+root = "."
+files = ["chapters/ch1.typ"]
+"#,
+        )
+        .unwrap();
+
+        let mut svc = ShellServices::initialize(ws.clone(), true);
+        assert!(svc.tinymist_lock.is_some());
+
+        // Lock database resolves chapter to main.typ.
+        let resolved_ch1 = svc
+            .resolve_typst_entry_for_file(Some(&ws.join("chapters").join("ch1.typ")))
+            .expect("resolve ch1");
+        assert_eq!(resolved_ch1, ws.join("main.typ"));
+
+        // Unlisted file falls back to active_file.
+        let standalone = ws.join("notes.typ");
+        assert_eq!(
+            svc.resolve_typst_entry_for_file(Some(&standalone)),
+            Some(standalone)
+        );
+
+        // Pinned main takes precedence over tinymist.lock and active_file.
+        let pinned = ws.join("override.typ");
+        svc.pinned_main = Some(pinned.clone());
+        assert_eq!(
+            svc.resolve_typst_entry_for_file(Some(&ws.join("chapters").join("ch1.typ"))),
+            Some(pinned)
+        );
+
+        // Removing tinymist.lock and calling reload clears it cleanly.
+        fs::remove_file(ws.join("tinymist.lock")).unwrap();
+        svc.reload_tinymist_lock();
+        assert!(svc.tinymist_lock.is_none());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn collects_workspace_bib_entries_and_discovers_project_fonts() {
+        let ws = temp_ws("bib_and_fonts");
+        fs::create_dir_all(ws.join("refs")).unwrap();
+        fs::create_dir_all(ws.join("assets").join("fonts")).unwrap();
+        fs::write(
+            ws.join("refs.bib"),
+            "@book{knuth1984,\n  title = {The TeXbook},\n  author = {Donald E. Knuth},\n  year = {1984},\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("refs").join("extra.yaml"),
+            "typst2022:\n  type: article\n  title: \"Composable Typesetting\"\n  author:\n    - \"Laurenz\"\n  date: 2022\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("assets").join("fonts").join("CustomSerif.otf"),
+            b"OTTO",
+        )
+        .unwrap();
+        fs::write(ws.join("Body.ttf"), b"\0\x01\0\0").unwrap();
+
+        let svc = ShellServices::initialize(ws.clone(), true);
+        let bibs = svc.collect_workspace_bib_entries();
+        assert_eq!(bibs.len(), 2);
+        assert!(bibs.iter().any(|b| b.key == "knuth1984"));
+        assert!(bibs.iter().any(|b| b.key == "typst2022"));
+
+        let project_fonts = discover_project_fonts(&ws);
+        assert_eq!(
+            project_fonts,
+            vec![
+                "Body.ttf".to_owned(),
+                "assets/fonts/CustomSerif.otf".to_owned()
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn persists_review_comments_snapshots_and_reloads_on_workspace_switch() {
+        let ws1 = temp_ws("review_ws1");
+        let ws2 = temp_ws("review_ws2");
+
+        let mut svc = ShellServices::initialize(ws1.clone(), true);
+        svc.add_review_comment("paper.typ", 2, 0, 2, 12, "Intro text", "Tighten wording");
+        svc.record_document_snapshot("paper.typ", "Draft 1", "= Title\nHello\n");
+        assert_eq!(svc.review_comments.comments_for_file("paper.typ").len(), 1);
+        assert_eq!(
+            svc.snapshot_history.snapshots_for_file("paper.typ").len(),
+            1
+        );
+
+        // Switching to ws2 loads empty stores for ws2.
+        let _ = svc.open_workspace_folder(ws2.clone());
+        assert!(svc.review_comments.all_comments().is_empty());
+        assert!(
+            svc.snapshot_history
+                .snapshots_for_file("paper.typ")
+                .is_empty()
+        );
+
+        // Switching back to ws1 restores persisted comments & snapshots.
+        let _ = svc.open_workspace_folder(ws1.clone());
+        assert_eq!(svc.review_comments.comments_for_file("paper.typ").len(), 1);
+        assert_eq!(
+            svc.snapshot_history.snapshots_for_file("paper.typ").len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&ws1);
+        let _ = fs::remove_dir_all(&ws2);
+    }
+
+    #[test]
+    fn parses_tinymist_package_resource_shapes_and_offline_hover_fallback() {
+        let payload = serde_json::json!({
+            "preview": [
+                { "name": "cetz", "version": "0.3.2" },
+                { "name": "cetz", "version": "0.3.1" },
+                { "name": "touying", "versions": ["0.6.1"] }
+            ],
+            "local": {
+                "my-thesis": ["1.0.0"]
+            }
+        });
+        let pkgs = parse_lsp_packages_resource(&payload);
+        assert_eq!(
+            pkgs,
+            vec![
+                (
+                    "local".to_owned(),
+                    "my-thesis".to_owned(),
+                    vec!["1.0.0".to_owned()]
+                ),
+                (
+                    "preview".to_owned(),
+                    "cetz".to_owned(),
+                    vec!["0.3.1".to_owned(), "0.3.2".to_owned()]
+                ),
+                (
+                    "preview".to_owned(),
+                    "touying".to_owned(),
+                    vec!["0.6.1".to_owned()]
+                ),
+            ]
+        );
+
+        let hover = extract_typst_hover_fallback("#figure(image(\"a.png\"))", 0, 3)
+            .expect("offline fallback doc for #figure");
+        assert!(hover.contents.contains("figure"));
     }
 }

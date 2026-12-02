@@ -1,7 +1,7 @@
 //! Interactive drawers for all 10 built-in Vivaldi-inspired Side Panels wired to real backend crates.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use ecclesia_modal::InputProfile;
 use ecclesia_search::{
@@ -11,16 +11,20 @@ use ecclesia_syntax::{
     WordGoal, analyze_prose, compute_fold_ranges, extract_outline, find_rainbow_brackets,
 };
 use ecclesia_text::Rope;
+use ecclesia_typst::TinymistLockDatabase;
 use ecclesia_ui::controls::{
     ButtonVariant, action_button, pill_badge, search_input, sidebar_button,
 };
 use ecclesia_ui::icons::{Icon, icon_view};
-use nsh_base::{button, theme};
+use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 use crate::commands::CommandId;
 use crate::services::{FolderTreeRow, NoteSummaryItem, ServiceHandle};
-use crate::typst_studio::{TypstExportAction, TypstStudioContext, typst_studio_view};
+use crate::typst_modals::{AssetPreviewInfo, is_previewable_asset_path};
+use crate::typst_studio::{
+    TypstExportAction, TypstStudioAction, TypstStudioContext, typst_studio_view,
+};
 use crate::workbench::{
     PanelBehavior, SidePanel, StackColor, TabId, TabKind, TileLayout, WorkbenchState, WorkspaceId,
 };
@@ -50,6 +54,7 @@ pub(crate) struct PanelContext {
     pub rope_state: Signal<Rope>,
     pub spell_check_enabled: Signal<bool>,
     pub spell_rev: Signal<u64>,
+    pub active_asset_preview: Signal<Option<AssetPreviewInfo>>,
     pub typst_studio: TypstStudioContext,
 }
 
@@ -66,6 +71,8 @@ pub(crate) fn side_panel_drawer(
     on_typst_export: impl Fn(TypstExportAction) + Copy + 'static,
     on_refresh_fonts: impl Fn() + Copy + 'static,
     on_open_note: impl Fn(NoteSummaryItem) + Copy + 'static,
+    on_jump_to_line: impl Fn(u32, u32) + Copy + 'static,
+    on_studio_action: impl Fn(TypstStudioAction) + Copy + 'static,
 ) -> impl IntoElement {
     let cx_body = cx;
     let is_floating = move || cx.wb.with(|w| w.panel_behavior == PanelBehavior::Floating);
@@ -108,7 +115,7 @@ pub(crate) fn side_panel_drawer(
         )
         // Scrollable Drawer Body
         .child(
-            scroll().flex_1().child(
+            scroll().smooth_wheel(true).flex_1().child(
                 view()
                     .flex_col()
                     .p_3()
@@ -170,6 +177,8 @@ pub(crate) fn side_panel_drawer(
                                     move || dispatch(CommandId::DecreaseTypstIconSize),
                                     move || dispatch(CommandId::ResetTypstIconSize),
                                     move || dispatch(CommandId::IncreaseTypstIconSize),
+                                    on_jump_to_line,
+                                    on_studio_action,
                                 )
                             }
                         },
@@ -238,23 +247,179 @@ fn explorer_panel(
 ) -> impl IntoElement {
     let cx_tree = cx;
     let cx_header = cx;
+    let cx_main = cx;
+    let cx_create = cx;
+
+    let new_file_open = signal(false);
+    let new_file_name = signal(String::new());
+
+    let active_main_typst = computed(move || resolve_explorer_main_typst_path(&cx_main));
+
+    let submit_new_file = move || {
+        let raw = new_file_name.get_untracked();
+        let trimmed = raw.trim();
+        let candidate = if trimmed.is_empty() {
+            "untitled.typ"
+        } else {
+            trimmed
+        };
+        let Some(rel_path) = sanitize_new_workspace_rel_path(candidate) else {
+            cx_create.toast_status.set(SharedString::from(
+                "Invalid file path (use a relative path inside the workspace)",
+            ));
+            return;
+        };
+        let full_path = cx_create
+            .services
+            .with(|s| s.workspace_root.join(&rel_path));
+        if let Some(parent) = full_path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            cx_create.toast_status.set(SharedString::from(format!(
+                "Failed to create folder: {err}"
+            )));
+            return;
+        }
+        let created_new = if full_path.exists() {
+            false
+        } else {
+            if let Err(err) = std::fs::write(&full_path, "") {
+                cx_create
+                    .toast_status
+                    .set(SharedString::from(format!("Failed to create file: {err}")));
+                return;
+            }
+            true
+        };
+        // Expand any newly created ancestor folders so the file is visible in the tree.
+        let root = cx_create.services.with(|s| s.workspace_root.clone());
+        let mut cur = full_path.parent().map(Path::to_path_buf);
+        cx_create.expanded_dirs.update(|exp| {
+            while let Some(dir) = cur.take() {
+                if dir == root || !dir.starts_with(&root) {
+                    break;
+                }
+                exp.insert(dir.clone());
+                cur = dir.parent().map(Path::to_path_buf);
+            }
+        });
+        cx_create.workspace_root_rev.update(|rev| *rev += 1);
+        new_file_open.set(false);
+        new_file_name.set(String::new());
+
+        let file_name = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(candidate)
+            .to_owned();
+        open_file_path_in_explorer(&cx_create, &full_path, &file_name, dispatch);
+        if created_new {
+            cx_create
+                .toast_status
+                .set(SharedString::from(format!("Created {file_name}")));
+        }
+    };
+
     view()
         .flex_col()
         .gap_2()
         .child(
-            view().flex_row().items_center().gap_1().child(
-                text(move || {
-                    let _rev = cx_header.workspace_root_rev.get();
-                    let name = cx_header.services.with(|s| s.workspace_folder_name());
-                    format!("WORKSPACE: {}", name.to_uppercase())
-                })
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().muted_foreground)
-                .min_w(px(0.0))
-                .flex_shrink(1.0),
-            ),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    text(move || {
+                        let _rev = cx_header.workspace_root_rev.get();
+                        let name = cx_header.services.with(|s| s.workspace_folder_name());
+                        format!("WORKSPACE: {}", name.to_uppercase())
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().muted_foreground)
+                    .min_w(px(0.0))
+                    .flex_1(),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            let opening = !new_file_open.get_untracked();
+                            new_file_open.set(opening);
+                            if opening && new_file_name.with_untracked(String::is_empty) {
+                                new_file_name.set("untitled.typ".to_owned());
+                            }
+                        })
+                        .accessibility_label("New File in Workspace")
+                        .selected(move || new_file_open.get())
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .selected_style(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.84))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon_view(Icon::Plus, 11.0))
+                        .child(
+                            text("New File")
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().secondary_foreground),
+                        ),
+                ),
         )
+        .child(when(
+            move || new_file_open.get(),
+            move || {
+                view()
+                    .p(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(move || theme().background)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        input()
+                            .value(move || new_file_name.get())
+                            .on_change(move |val: &str| new_file_name.set(val.to_owned()))
+                            .on_submit(move |_: &str| submit_new_file())
+                            .placeholder("chapter.typ or notes.md")
+                            .placeholder_color(|| color(theme().muted_foreground))
+                            .caret_color(|| color(theme().primary))
+                            .auto_focus(true)
+                            .flex_1()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .text_xs()
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(action_button(
+                        "Add",
+                        ButtonVariant::Primary,
+                        submit_new_file,
+                    ))
+                    .child(
+                        button()
+                            .on_press(move || {
+                                new_file_open.set(false);
+                                new_file_name.set(String::new());
+                            })
+                            .accessibility_label("Cancel New File")
+                            .px(px(5.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(move || theme().accent))
+                            .child(icon_view(Icon::Close, 11.0)),
+                    )
+            },
+        ))
         .child(sidebar_button(
             "Open Folder... (Ctrl+K O)",
             ButtonVariant::Secondary,
@@ -279,10 +444,26 @@ fn explorer_panel(
                 let row = row_sig.get_untracked();
                 let indent_px = 8.0 + (row.depth as f32) * 12.0;
                 let path_for_click = row.path.clone();
+                let path_for_main_badge = row.path.clone();
+                let path_for_pin_selected = row.path.clone();
+                let path_for_pin_click = row.path.clone();
                 let name_for_click = row.name.clone();
+                let name_for_pin_a11y = row.name.clone();
                 let is_dir = row.is_dir;
+                let is_typst_file = !is_dir && is_typst_file_path(&row.path);
                 let cx_open = cx;
-                button()
+                let cx_pin = cx;
+
+                let is_main_typst = move || {
+                    is_typst_file
+                        && active_main_typst.with(|main_opt| {
+                            main_opt
+                                .as_deref()
+                                .is_some_and(|mp| paths_match_typst_entry(&path_for_main_badge, mp))
+                        })
+                };
+
+                let main_row_btn = button()
                     .on_press(move || {
                         if is_dir {
                             let target = path_for_click.clone();
@@ -292,68 +473,18 @@ fn explorer_panel(
                                 }
                             });
                         } else {
-                            let path_str = path_for_click.display().to_string();
-                            let existing = cx_open.wb.with(|w| {
-                                w.tabs.iter().find_map(|t| match &t.kind {
-                                    TabKind::File { path: Some(p) } if *p == path_str => Some(t.id),
-                                    _ => None,
-                                })
-                            });
-                            cx_open.home_open.set(false);
-                            cx_open.hex_mode.set(false);
-                            if let Some(tid) = existing {
-                                activate_tab_in_context(&cx_open, tid);
-                            } else if let Ok(bytes) = std::fs::read(&path_for_click) {
-                                let decoded = ecclesia_text::decode_bytes(&bytes);
-                                let content = decoded.text;
-                                let lang = ecclesia_editor::detect_language(
-                                    Some(name_for_click.as_str()),
-                                    &content,
-                                )
-                                .unwrap_or("text")
-                                .to_owned();
-                                let is_typst = crate::preview_tabs::is_typst_document(
-                                    &lang,
-                                    name_for_click.as_str(),
-                                );
-                                let is_md = crate::preview_tabs::is_markdown_document(
-                                    &lang,
-                                    name_for_click.as_str(),
-                                    false,
-                                );
-                                flush_live_buffer_to_workbench(&cx_open);
-                                cx_open.wb.update(|w| {
-                                    w.open_tab(
-                                        name_for_click.clone(),
-                                        lang.clone(),
-                                        content.clone(),
-                                        TabKind::File {
-                                            path: Some(path_str),
-                                        },
-                                        is_typst,
-                                    );
-                                    if is_typst {
-                                        w.set_tile_layout(TileLayout::Vertical);
-                                    }
-                                });
-                                sync_active_tab_into_signals(&cx_open);
-                                if is_typst
-                                    || (is_md
-                                        && cx_open
-                                            .services
-                                            .with(|s| s.user_settings.markdown_auto_preview))
-                                {
-                                    dispatch(CommandId::OpenPreviewToSide);
-                                }
-                                cx_open
-                                    .toast_status
-                                    .set(SharedString::from(format!("Opened {name_for_click}")));
-                            }
+                            open_file_path_in_explorer(
+                                &cx_open,
+                                &path_for_click,
+                                &name_for_click,
+                                dispatch,
+                            );
                         }
                     })
-                    .w_full()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .pl(px(indent_px))
-                    .pr(px(8.0))
+                    .pr(px(6.0))
                     .py(px(4.0))
                     .rounded(px(6.0))
                     .flex_row()
@@ -377,8 +508,98 @@ fn explorer_panel(
                         text(move || row_sig.get().name)
                             .text_xs()
                             .text_left()
-                            .text_color(move || theme().foreground),
+                            .text_color(move || theme().foreground)
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0),
                     )
+                    .child(when(is_main_typst, move || {
+                        view()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(move || theme().primary)
+                            .flex_shrink(0.0)
+                            .child(
+                                text("MAIN")
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(move || theme().primary_foreground),
+                            )
+                    }));
+
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(main_row_btn)
+                    .child(when(
+                        move || is_typst_file,
+                        move || {
+                            let path_for_pin = path_for_pin_click.clone();
+                            let path_for_sel = path_for_pin_selected.clone();
+                            let pin_a11y =
+                                format!("Pin {name_for_pin_a11y} as Main Typst entry file");
+                            button()
+                                .on_press(move || {
+                                    let pin_result = cx_pin.services.with_mut(|mut s| {
+                                        let already_pinned =
+                                            s.pinned_main.as_deref().is_some_and(|existing| {
+                                                paths_match_typst_entry(&path_for_pin, existing)
+                                            });
+                                        if already_pinned {
+                                            s.pinned_main = None;
+                                            if let Some(lsp) = s.tinymist_lsp.as_ref() {
+                                                let _ = lsp.pin_main(None);
+                                            }
+                                            None
+                                        } else {
+                                            let rel = s.relative_display_path(&path_for_pin);
+                                            s.pinned_main = Some(path_for_pin.clone());
+                                            if let Some(lsp) = s.tinymist_lsp.as_ref() {
+                                                let _ = lsp.pin_main(Some(&path_for_pin));
+                                            }
+                                            Some(rel)
+                                        }
+                                    });
+                                    cx_pin.typst_studio.pinned_main.set(pin_result.clone());
+                                    match pin_result {
+                                        Some(rel) => cx_pin.toast_status.set(SharedString::from(
+                                            format!("Pinned Main Typst file: {rel}"),
+                                        )),
+                                        None => cx_pin
+                                            .toast_status
+                                            .set(SharedString::from("Unpinned Main Typst file")),
+                                    }
+                                })
+                                .accessibility_label(pin_a11y)
+                                .selected(move || {
+                                    let _pin_sig = cx_pin.typst_studio.pinned_main.get();
+                                    cx_pin.services.with(|s| {
+                                        s.pinned_main.as_deref().is_some_and(|existing| {
+                                            paths_match_typst_entry(&path_for_sel, existing)
+                                        })
+                                    })
+                                })
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .flex_shrink(0.0)
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .hover(|s| s.bg(move || theme().accent))
+                                .selected_style(|s| {
+                                    s.bg(move || theme().secondary)
+                                        .border_1()
+                                        .border_color(move || theme().primary)
+                                })
+                                .active(|s| s.opacity(0.82))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
+                                .child(icon_view(Icon::Pin, 11.0))
+                        },
+                    ))
             },
         )))
         .child(section_label("QUICK SAMPLES"))
@@ -1178,4 +1399,182 @@ pub(crate) fn activate_tab_in_context(cx: &PanelContext, tab_id: TabId) {
     flush_live_buffer_to_workbench(cx);
     cx.wb.update(|w| w.activate_tab(tab_id));
     sync_active_tab_into_signals(cx);
+}
+
+/// Opens a workspace file in the workbench (activating an existing tab if already open)
+/// and triggers auto-preview for `.typ` (and configured `.md`) files.
+fn open_file_path_in_explorer(
+    cx: &PanelContext,
+    path: &Path,
+    name: &str,
+    dispatch: impl Fn(CommandId) + Copy + 'static,
+) {
+    if is_previewable_asset_path(path) {
+        let root = cx.services.with(|s| s.workspace_root.clone());
+        if let Some(info) = AssetPreviewInfo::from_path(path, Some(&root)) {
+            cx.home_open.set(false);
+            cx.hex_mode.set(false);
+            cx.active_asset_preview.set(Some(info));
+            cx.toast_status
+                .set(SharedString::from(format!("Previewing asset: {name}")));
+            return;
+        }
+    }
+    cx.active_asset_preview.set(None);
+    let path_str = path.display().to_string();
+    let existing = cx.wb.with(|w| {
+        w.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::File { path: Some(p) } if *p == path_str => Some(t.id),
+            _ => None,
+        })
+    });
+    cx.home_open.set(false);
+    cx.hex_mode.set(false);
+    if let Some(tid) = existing {
+        activate_tab_in_context(cx, tid);
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let decoded = ecclesia_text::decode_bytes(&bytes);
+    let content = decoded.text;
+    let lang = ecclesia_editor::detect_language(Some(name), &content)
+        .unwrap_or("text")
+        .to_owned();
+    let is_typst = crate::preview_tabs::is_typst_document(&lang, name);
+    let is_md = crate::preview_tabs::is_markdown_document(&lang, name, false);
+    flush_live_buffer_to_workbench(cx);
+    cx.wb.update(|w| {
+        w.open_tab(
+            name.to_owned(),
+            lang.clone(),
+            content.clone(),
+            TabKind::File {
+                path: Some(path_str),
+            },
+            is_typst,
+        );
+        if is_typst {
+            w.set_tile_layout(TileLayout::Vertical);
+        }
+    });
+    sync_active_tab_into_signals(cx);
+    if is_typst || (is_md && cx.services.with(|s| s.user_settings.markdown_auto_preview)) {
+        dispatch(CommandId::OpenPreviewToSide);
+    }
+    cx.toast_status
+        .set(SharedString::from(format!("Opened {name}")));
+}
+
+/// Resolves the active pinned or `tinymist.lock` main `.typ` entry path for the Explorer `MAIN` badge.
+fn resolve_explorer_main_typst_path(cx: &PanelContext) -> Option<PathBuf> {
+    let pinned_label = cx.typst_studio.pinned_main.get();
+    let _rev = cx.workspace_root_rev.get();
+    cx.services.with(|s| {
+        if let Some(pinned) = s.pinned_main.as_ref() {
+            return Some(pinned.clone());
+        }
+        if let Some(label) = pinned_label.as_deref().filter(|v| !v.trim().is_empty()) {
+            let candidate = PathBuf::from(label);
+            return Some(if candidate.is_absolute() {
+                candidate
+            } else {
+                s.workspace_root.join(candidate)
+            });
+        }
+        let lock_path = s.workspace_root.join("tinymist.lock");
+        let raw = std::fs::read_to_string(&lock_path).ok()?;
+        let db = TinymistLockDatabase::parse(&raw, &s.workspace_root).ok()?;
+        db.entries().first().map(|doc| doc.main.clone())
+    })
+}
+
+/// Returns `true` when `path` has a `.typ` or `.typst` extension.
+#[must_use]
+fn is_typst_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("typ") || ext.eq_ignore_ascii_case("typst"))
+}
+
+/// Produces a normalized comparison key for matching Explorer tree paths against pinned/lockfile paths.
+#[must_use]
+fn normalize_typst_path_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = canonical.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let unified = stripped.replace('\\', "/");
+    if cfg!(windows) {
+        unified.to_ascii_lowercase()
+    } else {
+        unified
+    }
+}
+
+/// Returns `true` when `row_path` refers to the same file as `main_path`.
+#[must_use]
+fn paths_match_typst_entry(row_path: &Path, main_path: &Path) -> bool {
+    normalize_typst_path_key(row_path) == normalize_typst_path_key(main_path)
+}
+
+/// Validates a relative path typed into the Explorer's inline `New File` box, rejecting
+/// empty names, absolute paths, trailing slashes, and `..` parent traversal.
+#[must_use]
+fn sanitize_new_workspace_rel_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_typst_file_extensions_case_insensitively() {
+        assert!(is_typst_file_path(Path::new("paper.typ")));
+        assert!(is_typst_file_path(Path::new("chapters/CH1.TYP")));
+        assert!(is_typst_file_path(Path::new("notes.typst")));
+        assert!(!is_typst_file_path(Path::new("README.md")));
+        assert!(!is_typst_file_path(Path::new("main.rs")));
+    }
+
+    #[test]
+    fn matches_normalized_typst_entry_paths() {
+        assert!(paths_match_typst_entry(
+            Path::new(r"C:\thesis\main.typ"),
+            Path::new("C:/thesis/main.typ")
+        ));
+        assert!(!paths_match_typst_entry(
+            Path::new("C:/thesis/ch1.typ"),
+            Path::new("C:/thesis/main.typ")
+        ));
+    }
+
+    #[test]
+    fn sanitizes_new_workspace_file_paths_safely() {
+        assert_eq!(
+            sanitize_new_workspace_rel_path("chapters/ch2.typ"),
+            Some(PathBuf::from("chapters").join("ch2.typ"))
+        );
+        assert_eq!(sanitize_new_workspace_rel_path(""), None);
+        assert_eq!(sanitize_new_workspace_rel_path("../escape.typ"), None);
+        assert_eq!(sanitize_new_workspace_rel_path("/abs/path.typ"), None);
+        assert_eq!(sanitize_new_workspace_rel_path("folder/"), None);
+    }
 }

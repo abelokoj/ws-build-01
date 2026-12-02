@@ -40,8 +40,8 @@ pub use sandbox::{
     UiTreeItem, is_sensitive_env_var,
 };
 pub use snippets::{
-    ExpandedSnippet, SnippetContext, SnippetDefinition, SnippetParseError, TabstopSpan,
-    expand_snippet, parse_vscode_snippets_json,
+    ActiveTabstop, ExpandedSnippet, SnippetContext, SnippetDefinition, SnippetParseError,
+    SnippetSession, TabstopSpan, expand_snippet, parse_vscode_snippets_json,
 };
 pub use vscode_theme::{
     ImportedTheme, RgbaColor, SemanticTokenStyle, ThemeImportError, ThemeKind, TokenColorRule,

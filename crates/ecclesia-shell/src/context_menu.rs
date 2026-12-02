@@ -29,6 +29,9 @@ pub(crate) struct EditorContextMenuState {
     pub selection_words: usize,
     /// Character count inside the current selection (0 when no selection).
     pub selection_chars: usize,
+    /// Whether the active editor buffer is a Typst (`.typ`) document, enabling the
+    /// `TYPST FORMAT & TOOLS` section in the context menu.
+    pub is_typst: bool,
 }
 
 /// Action emitted when the user clicks an item in the editor right-click context menu.
@@ -58,9 +61,18 @@ pub(crate) fn editor_context_menu_view(
     on_close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let snap = state.get_untracked();
-    let left_x = snap.x.clamp(12.0, 860.0);
+    let left_x = snap.x.clamp(12.0, 828.0);
     let top_y = snap.y.clamp(42.0, 260.0);
-    let scope_badge = if snap.has_selection {
+    let scope_badge = if snap.is_typst {
+        if snap.has_selection {
+            format!(
+                "Typst · Selection · {}w / {}ch",
+                snap.selection_words, snap.selection_chars
+            )
+        } else {
+            "Typst · Document / Caret".to_owned()
+        }
+    } else if snap.has_selection {
         format!(
             "Selection · {}w / {}ch",
             snap.selection_words, snap.selection_chars
@@ -94,8 +106,8 @@ pub(crate) fn editor_context_menu_view(
                 .absolute()
                 .left(px(left_x))
                 .top(px(top_y))
-                .w(px(284.0))
-                .max_h(px(470.0))
+                .w(px(316.0))
+                .max_h(px(480.0))
                 .flex_col()
                 .rounded(px(10.0))
                 .bg(move || theme().popover)
@@ -133,7 +145,7 @@ pub(crate) fn editor_context_menu_view(
                         ),
                 )
                 .child(
-                    scroll().flex_1().child(
+                    scroll().smooth_wheel(true).flex_1().child(
                         view()
                             .flex_col()
                             .p(px(6.0))
@@ -195,6 +207,102 @@ pub(crate) fn editor_context_menu_view(
                                         .child(menu_item_dynamic(ignore_label, "", move || {
                                             on_action(ContextMenuAction::IgnoreWord(
                                                 word_for_ignore.clone(),
+                                            ));
+                                        }))
+                                },
+                            ))
+                            // 1b. Typst Authoring Format & Tinymist LSP Tools (only for `.typ` buffers)
+                            .child(when(
+                                move || state.with(|s| s.is_typst),
+                                move || {
+                                    view()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .pb(px(4.0))
+                                        .mb(px(4.0))
+                                        .border_b_1()
+                                        .border_color(move || theme().border)
+                                        .child(menu_heading("TYPST FORMAT & TOOLS"))
+                                        .child(menu_item(
+                                            "Bold (*...*)",
+                                            "Alt+Shift+B",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleBold,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Italic (_..._)",
+                                            "Alt+Shift+I",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleItalic,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Underline (#underline[...])",
+                                            "Alt+Shift+U",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleUnderline,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Highlight (#highlight[...])",
+                                            "Alt+Shift+H",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleHighlight,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Inline Math ($...$)",
+                                            "Alt+Shift+M",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstInsertMath,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Insert Matrix (mat(...))",
+                                            "",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstInsertMatrix,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Paste Image from Clipboard",
+                                            "",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstPasteClipboardImage,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item("Go to Definition", "F12", move || {
+                                            on_action(ContextMenuAction::ShellCmd(
+                                                CommandId::TypstGoToDefinition,
+                                            ));
+                                        }))
+                                        .child(menu_item(
+                                            "Code Actions / Quick Fixes",
+                                            "Ctrl+.",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstCodeActions,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item("Add Review Comment", "", move || {
+                                            on_action(ContextMenuAction::ShellCmd(
+                                                CommandId::TypstAddReviewComment,
                                             ));
                                         }))
                                 },

@@ -19,8 +19,9 @@ use crate::context_menu::EditorContextMenuState;
 use crate::typst_assist::TypstAssistState;
 
 /// First-class Typst language configuration registered with `nsh_base::editor` so `Ctrl+/`
-/// toggles `//` line comments, `Alt+Shift+A` toggles `/* */` block comments, `$` / `[` / `{` / `(`
-/// auto-close cleanly, and hyphenated identifiers (`line-height`) select as whole words.
+/// toggles `//` line comments, `Alt+Shift+A` toggles `/* */` block comments, `$` / `[` / `{` /
+/// `(` / `` ` `` / `*` / `_` auto-close and wrap selections cleanly, and hyphenated identifiers
+/// (`line-height`) select as whole words.
 static TYPST_EDITOR_LANGUAGE: EditorLanguage = EditorLanguage::new("Typst")
     .aliases(&["typst", "typ"])
     .extensions(&["typ"])
@@ -34,6 +35,8 @@ static TYPST_EDITOR_LANGUAGE: EditorLanguage = EditorLanguage::new("Typst")
         ('"', '"'),
         ('$', '$'),
         ('`', '`'),
+        ('*', '*'),
+        ('_', '_'),
     ])
     .word_chars("-")
     .tab_size(2);
@@ -148,6 +151,21 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "mod+alt+e",
     "mod+shift+b",
     "f5",
+    "shift+f5",
+    "alt+shift+b",
+    "alt+shift+i",
+    "alt+shift+u",
+    "alt+shift+h",
+    "alt+shift+s",
+    "alt+shift+m",
+    "alt+shift+c",
+    "alt+shift+]",
+    "alt+shift+[",
+    "alt+shift+l",
+    "ctrl+alt+s",
+    "ctrl+alt+m",
+    "f12",
+    "mod+.",
     "mod+=",
     "mod+shift+=",
     "mod+-",
@@ -175,6 +193,7 @@ pub(crate) fn register_shell_shortcuts(
     handles: ShortcutHandles,
     dispatch: impl Fn(CommandId) + Copy + 'static,
     on_select_tab_index: impl Fn(usize) + Copy + 'static,
+    on_escape_extra: impl Fn() -> bool + Copy + 'static,
 ) {
     let bind = move |key: &'static str, cmd: CommandId| {
         on_key_with(key, ALWAYS_OVERRIDE, move |_| {
@@ -268,7 +287,25 @@ pub(crate) fn register_shell_shortcuts(
     bind("mod+alt+e", CommandId::ExportTypstPdf);
     bind("mod+shift+b", CommandId::CompileTypstNow);
     bind("f5", CommandId::CompileTypstNow);
+    bind("shift+f5", CommandId::TypstPresentMode);
     bind("mod+shift+m", CommandId::CycleMarkdownViewMode);
+
+    // Typst inline formatting, smart headings/lists, math concealing, matrices & LSP parity
+    // (`typst-companion` / `typst-math` / Tinymist — zero collisions across Win/macOS/Linux).
+    bind("alt+shift+b", CommandId::TypstToggleBold);
+    bind("alt+shift+i", CommandId::TypstToggleItalic);
+    bind("alt+shift+u", CommandId::TypstToggleUnderline);
+    bind("alt+shift+h", CommandId::TypstToggleHighlight);
+    bind("alt+shift+s", CommandId::TypstToggleStrike);
+    bind("alt+shift+m", CommandId::TypstInsertMath);
+    bind("alt+shift+c", CommandId::TypstToggleInlineCode);
+    bind("alt+shift+]", CommandId::TypstHeadingUp);
+    bind("alt+shift+[", CommandId::TypstHeadingDown);
+    bind("alt+shift+l", CommandId::TypstCycleList);
+    bind("ctrl+alt+s", CommandId::TypstToggleMathConceal);
+    bind("ctrl+alt+m", CommandId::TypstInsertMatrix);
+    bind("f12", CommandId::TypstGoToDefinition);
+    bind("mod+.", CommandId::TypstCodeActions);
 
     // `Ctrl+Shift+V`: Standard VS Code "Open Preview" (works for both Typst & Markdown!).
     bind("mod+shift+v", CommandId::OpenPreviewToSide);
@@ -298,6 +335,10 @@ pub(crate) fn register_shell_shortcuts(
                 api.focus();
             }
         };
+        if on_escape_extra() {
+            focus_editor();
+            return;
+        }
         if handles.chord_pending.get_untracked() {
             handles.chord_pending.set(false);
             handles

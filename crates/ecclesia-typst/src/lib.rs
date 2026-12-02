@@ -27,11 +27,15 @@ pub mod backend;
 pub mod completions;
 pub mod config;
 pub mod dark_mode;
+pub mod editing;
 pub mod export;
 pub mod lsp_client;
+pub mod math_conceal;
 pub mod pdf_text;
 pub mod preview_sync;
 pub mod project;
+pub mod review;
+pub mod snippets;
 pub mod synctex;
 pub mod tools;
 pub mod watch;
@@ -55,15 +59,32 @@ pub use config::{
     SymbolCompletionMode, SyntaxOnlyMode, ThemePolarity, TinymistConfig,
 };
 pub use dark_mode::{
-    invert_png_for_dark_mode, invert_svg_for_dark_mode, read_png_dimensions, read_svg_dimensions_pt,
+    invert_png_for_dark_mode, invert_png_preserving_images, invert_svg_for_dark_mode,
+    read_png_dimensions, read_svg_dimensions_pt,
+};
+pub use editing::{
+    EditPlan, EditPosition, EditRange, InlineFormatKind, ListEditConfig, OrderedMarker, TextEdit,
+    adjust_heading_level, cycle_typst_list, generate_typst_matrix_snippet, handle_smart_backspace,
+    handle_smart_ctrl_enter, handle_smart_enter, handle_smart_tab, is_in_raw_or_math_block,
+    is_typst_list_line, renumber_ordered_lists, toggle_inline_wrap, wrap_inline_math,
 };
 pub use export::{
-    CommandCategory, CompileInvocation, CompilerDriverKind, ExportError, ExportFormat, PdfStandard,
-    QueryFormat, TinymistCommand, build_compile_args,
+    CommandCategory, CompileInvocation, CompilerDriverKind, ExportError, ExportFormat,
+    ExportOptions, PdfStandard, QueryFormat, TinymistCommand, build_compile_args,
+    build_compile_args_with_options,
 };
 pub use lsp_client::{
-    LspCompletionItem, LspDiagnosticItem, LspHoverInfo, LspTextEdit, TinymistLspClient,
-    apply_lsp_text_edits,
+    LspCodeAction, LspColorInfo, LspCompileStatus, LspCompletionItem, LspDiagnosticItem,
+    LspDocumentLink, LspDocumentSymbol, LspFoldingRange, LspHoverInfo, LspInlayHint, LspLocation,
+    LspOutlineItem, LspSemanticToken, LspSignatureHelp, LspSignatureInformation,
+    LspSignatureParameter, LspTextEdit, LspWorkspaceLabel, TINYMIST_CLEAR_CACHE_COMMAND,
+    TinymistLspClient, apply_lsp_text_edits, decode_semantic_tokens_data,
+};
+pub use math_conceal::{
+    CustomMathSymbol, MathConcealConfig, MathConcealMode, MathConcealSpan, MathSpanStyle,
+    MathSymCategory, TypstColorSwatch, compute_math_conceals, extract_typst_color_swatches,
+    filter_conceals_for_active_lines, lookup_math_symbol, math_symbol_count, to_blackboard_bold,
+    to_calligraphic, to_fraktur, to_unicode_subscript, to_unicode_superscript,
 };
 pub use pdf_text::{
     PageTextLayer, SelectionHighlightRect, TextRun, extract_typst_pdf_text_layers,
@@ -73,6 +94,15 @@ pub use preview_sync::{PageRect, PreviewLayoutMode, PreviewSpatialIndex, SourceS
 pub use project::{
     LockDocumentEntry, ProjectError, ProjectResolutionState, ResolutionSource,
     ResolvedProjectEntry, TinymistLockDatabase, resolve_output_path, scan_typst_dependencies,
+};
+pub use review::{
+    CommentReply, DocumentSnapshot, MAX_SNAPSHOTS_PER_FILE, ReviewComment, ReviewCommentStore,
+    ReviewStoreError, SnapshotDiffSummary, SnapshotHistoryStore,
+};
+pub use snippets::{
+    BUILTIN_TYPST_SNIPPETS, OwnedTypstSnippet, SnippetScope, TypstCursorContext, TypstSnippetSpec,
+    detect_typst_context, extract_snippet_trigger_at_cursor, find_exact_typst_snippet,
+    load_workspace_typst_snippets, match_typst_snippets, parse_vscode_code_snippets_json,
 };
 pub use synctex::{EditorJumpTarget, PreviewJumpTarget, TinymistSyncSession};
 pub use tools::{

@@ -50,6 +50,30 @@ pub struct UserSettings {
     pub show_whitespaces: bool,
     /// Show gutter line numbers.
     pub show_line_numbers: bool,
+    /// Enable inline Typst math concealing (`typst-math` parity).
+    pub typst_math_conceal_enabled: bool,
+    /// Inline math concealing tier (`"off" | "basic" | "medium" | "complex"`).
+    pub typst_math_conceal_mode: String,
+    /// Lines above/below the active caret/selection to reveal raw Typst math source.
+    pub typst_math_reveal_offset: u32,
+    /// Automatically renumber Typst numeric ordered lists (`1. `, `2. `) after list edits.
+    pub typst_auto_renumber_lists: bool,
+    /// Preferred Typst ordered list marker style (`"numbered" | "plus"`).
+    pub typst_ordered_list_marker: String,
+    /// Align nested Typst sublists under their parent item's content column.
+    pub typst_list_adaptive_indent: bool,
+    /// Opt-in Writer-mode `Ctrl+B`/`Ctrl+I`/`Ctrl+U` prose formatting shortcuts in `.typ`/`.md`.
+    pub typst_prose_shortcuts: bool,
+    /// Automatically expand Typst math snippets while typing inside `$...$` math blocks.
+    pub typst_auto_expand_math_snippets: bool,
+    /// Render Tinymist Hover Periscope inline SVG previews inside hover tooltips.
+    pub typst_hover_periscope: bool,
+    /// Preserve raster images when rendering the Typst preview in Dark Mode.
+    pub typst_preserve_images_in_dark: bool,
+    /// Enable smooth scrolling in the editor and live preview panes.
+    pub typst_smooth_scrolling: bool,
+    /// Relative or template directory used when pasting clipboard images (`"$root/assets"`).
+    pub typst_on_paste_dir: String,
 }
 
 impl Default for UserSettings {
@@ -68,6 +92,18 @@ impl Default for UserSettings {
             spell_check_enabled: true,
             show_whitespaces: false,
             show_line_numbers: true,
+            typst_math_conceal_enabled: true,
+            typst_math_conceal_mode: "complex".to_owned(),
+            typst_math_reveal_offset: 0,
+            typst_auto_renumber_lists: true,
+            typst_ordered_list_marker: "numbered".to_owned(),
+            typst_list_adaptive_indent: false,
+            typst_prose_shortcuts: false,
+            typst_auto_expand_math_snippets: false,
+            typst_hover_periscope: true,
+            typst_preserve_images_in_dark: true,
+            typst_smooth_scrolling: true,
+            typst_on_paste_dir: "$root/assets".to_owned(),
         }
     }
 }
@@ -132,10 +168,56 @@ impl UserSettings {
         self.typst_icon_size_px
             .clamp(TYPST_ICON_SIZE_MIN, TYPST_ICON_SIZE_MAX)
     }
+
+    /// Builds an [`ecclesia_typst::MathConcealConfig`] from the user's persisted Typst math
+    /// concealing settings.
+    #[must_use]
+    pub fn math_conceal_config(&self) -> ecclesia_typst::MathConcealConfig {
+        let mode = match self
+            .typst_math_conceal_mode
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "off" => ecclesia_typst::MathConcealMode::Off,
+            "basic" => ecclesia_typst::MathConcealMode::Basic,
+            "medium" => ecclesia_typst::MathConcealMode::Medium,
+            _ => ecclesia_typst::MathConcealMode::Complex,
+        };
+        ecclesia_typst::MathConcealConfig {
+            enabled: self.typst_math_conceal_enabled,
+            mode,
+            reveal_offset: self.typst_math_reveal_offset,
+            ..ecclesia_typst::MathConcealConfig::default()
+        }
+    }
+
+    /// Builds an [`ecclesia_typst::ListEditConfig`] from the user's persisted smart list
+    /// editing settings.
+    #[must_use]
+    pub fn list_edit_config(&self) -> ecclesia_typst::ListEditConfig {
+        let ordered_marker = match self
+            .typst_ordered_list_marker
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "plus" | "+" => ecclesia_typst::OrderedMarker::Plus,
+            _ => ecclesia_typst::OrderedMarker::Numbered,
+        };
+        ecclesia_typst::ListEditConfig {
+            auto_renumber: self.typst_auto_renumber_lists,
+            ordered_marker,
+            adaptive_indent: self.typst_list_adaptive_indent,
+            ..ecclesia_typst::ListEditConfig::default()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use ecclesia_typst::{MathConcealMode, OrderedMarker};
+
     use super::*;
 
     #[test]
@@ -157,10 +239,77 @@ mod tests {
             spell_check_enabled: true,
             show_whitespaces: true,
             show_line_numbers: true,
+            typst_math_conceal_enabled: false,
+            typst_math_conceal_mode: "medium".to_owned(),
+            typst_math_reveal_offset: 2,
+            typst_auto_renumber_lists: false,
+            typst_ordered_list_marker: "plus".to_owned(),
+            typst_list_adaptive_indent: true,
+            typst_prose_shortcuts: true,
+            typst_auto_expand_math_snippets: true,
+            typst_hover_periscope: false,
+            typst_preserve_images_in_dark: false,
+            typst_smooth_scrolling: false,
+            typst_on_paste_dir: "$root/images".to_owned(),
         };
         settings.save(&dir).expect("save settings");
         let loaded = UserSettings::load(&dir);
         assert_eq!(loaded, settings);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_json_deserializes_new_typst_defaults() {
+        let legacy = r#"{"dark_mode": false, "typst_preview_ppi": 144}"#;
+        let parsed: UserSettings = serde_json::from_str(legacy).expect("parse legacy settings");
+        assert!(!parsed.dark_mode);
+        assert_eq!(parsed.typst_preview_ppi, 144);
+        assert!(parsed.typst_math_conceal_enabled);
+        assert_eq!(parsed.typst_math_conceal_mode, "complex");
+        assert_eq!(parsed.typst_math_reveal_offset, 0);
+        assert!(parsed.typst_auto_renumber_lists);
+        assert_eq!(parsed.typst_ordered_list_marker, "numbered");
+        assert!(!parsed.typst_list_adaptive_indent);
+        assert!(!parsed.typst_prose_shortcuts);
+        assert!(!parsed.typst_auto_expand_math_snippets);
+        assert!(parsed.typst_hover_periscope);
+        assert!(parsed.typst_preserve_images_in_dark);
+        assert!(parsed.typst_smooth_scrolling);
+        assert_eq!(parsed.typst_on_paste_dir, "$root/assets");
+    }
+
+    #[test]
+    fn math_conceal_and_list_edit_config_helpers_map_fields() {
+        let mut settings = UserSettings::default();
+        let conceal = settings.math_conceal_config();
+        assert!(conceal.enabled);
+        assert_eq!(conceal.mode, MathConcealMode::Complex);
+        assert_eq!(conceal.reveal_offset, 0);
+
+        let list = settings.list_edit_config();
+        assert!(list.auto_renumber);
+        assert_eq!(list.ordered_marker, OrderedMarker::Numbered);
+        assert!(!list.adaptive_indent);
+
+        settings.typst_math_conceal_enabled = false;
+        settings.typst_math_conceal_mode = "BASIC".to_owned();
+        settings.typst_math_reveal_offset = 3;
+        let conceal_basic = settings.math_conceal_config();
+        assert!(!conceal_basic.enabled);
+        assert_eq!(conceal_basic.mode, MathConcealMode::Basic);
+        assert_eq!(conceal_basic.reveal_offset, 3);
+
+        settings.typst_math_conceal_mode = "off".to_owned();
+        assert_eq!(settings.math_conceal_config().mode, MathConcealMode::Off);
+        settings.typst_math_conceal_mode = "medium".to_owned();
+        assert_eq!(settings.math_conceal_config().mode, MathConcealMode::Medium);
+
+        settings.typst_auto_renumber_lists = false;
+        settings.typst_ordered_list_marker = "plus".to_owned();
+        settings.typst_list_adaptive_indent = true;
+        let list_plus = settings.list_edit_config();
+        assert!(!list_plus.auto_renumber);
+        assert_eq!(list_plus.ordered_marker, OrderedMarker::Plus);
+        assert!(list_plus.adaptive_indent);
     }
 }

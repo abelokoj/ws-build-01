@@ -95,6 +95,7 @@ pub fn ecclesia_builtin_scrollbar(of: &BuiltInScrollbar) -> Option<AnyElement> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DragState {
     from_offset: f32,
+    dragging: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -133,7 +134,7 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         move |e: &ScrollEvent| {
             let mut next = *e;
             if let Some(prev) = metrics.get_untracked()
-                && drag.get_untracked().is_some()
+                && drag.get_untracked().is_some_and(|d| d.dragging)
             {
                 match axis {
                     Axis::Horizontal => next.offset.x = prev.offset.x,
@@ -183,7 +184,7 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         travel * (offset / max_scroll).clamp(0.0, 1.0)
     };
 
-    let scroll_to_offset = move |offset: f32| {
+    let scroll_to_offset = move |offset: f32, animated: bool| {
         let Some(now) = metrics.get_untracked() else {
             return;
         };
@@ -192,8 +193,10 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
             Axis::Horizontal => to.x = px(offset),
             Axis::Vertical => to.y = px(offset),
         }
-        NodeRef(target).scroll_to(to, false);
-        metrics.set(Some(ScrollEvent { offset: to, ..now }));
+        NodeRef(target).scroll_to(to, animated);
+        if !animated {
+            metrics.set(Some(ScrollEvent { offset: to, ..now }));
+        }
     };
 
     let offset_for_thumb_pos = move |pos: f32| -> f32 {
@@ -211,6 +214,7 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         let max_scroll = untracked(range);
         drag.set(Some(DragState {
             from_offset: from.clamp(0.0, max_scroll),
+            dragging: true,
         }));
     };
 
@@ -220,20 +224,25 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         let next_offset = offset_for_thumb_pos(along_pt - t_len * 0.5);
         drag.set(Some(DragState {
             from_offset: next_offset,
+            dragging: false,
         }));
-        scroll_to_offset(next_offset);
+        scroll_to_offset(next_offset, true);
     };
 
     let drag_by = move |delta: f32| {
-        let Some(d) = drag.get_untracked() else {
+        let Some(mut d) = drag.get_untracked() else {
             return;
         };
+        if !d.dragging {
+            d.dragging = true;
+            drag.set(Some(d));
+        }
         let (travel, max_scroll) = untracked(|| ((rail.get() - thumb_len()).max(0.0), range()));
         if travel <= 0.0 || max_scroll <= 0.0 {
             return;
         }
         let next_offset = (d.from_offset + delta * max_scroll / travel).clamp(0.0, max_scroll);
-        scroll_to_offset(next_offset);
+        scroll_to_offset(next_offset, false);
     };
 
     let release = move || {

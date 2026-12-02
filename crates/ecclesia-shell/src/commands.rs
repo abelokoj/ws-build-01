@@ -110,6 +110,66 @@ pub enum CommandId {
     TypstPreviewZoomOut,
     /// Reset Typst output preview zoom to 100% (`Ctrl+0`).
     TypstPreviewZoomReset,
+    /// Toggle Typst strong/bold emphasis (`*text*`, `Alt+Shift+B`).
+    TypstToggleBold,
+    /// Toggle Typst italic emphasis (`_text_`, `Alt+Shift+I`).
+    TypstToggleItalic,
+    /// Toggle Typst underline (`#underline[text]`, `Alt+Shift+U`).
+    TypstToggleUnderline,
+    /// Toggle Typst highlight (`#highlight[text]`, `Alt+Shift+H`).
+    TypstToggleHighlight,
+    /// Toggle Typst strikethrough (`#strike[text]`, `Alt+Shift+S`).
+    TypstToggleStrike,
+    /// Toggle Typst superscript (`#super[text]`).
+    TypstToggleSuper,
+    /// Toggle Typst subscript (`#sub[text]`).
+    TypstToggleSub,
+    /// Toggle Typst inline raw code (`` `text` ``, `Alt+Shift+C`).
+    TypstToggleInlineCode,
+    /// Toggle Typst inline math (`$text$`).
+    TypstToggleInlineMath,
+    /// Increase Typst heading level at the active line(s) (`Alt+Shift+]`).
+    TypstHeadingUp,
+    /// Decrease Typst heading level at the active line(s) (`Alt+Shift+[`).
+    TypstHeadingDown,
+    /// Cycle Typst list marker style (`- ` / `1. ` / `+ ` / none, `Alt+Shift+L`).
+    TypstCycleList,
+    /// Insert a Typst `#pagebreak()` directive cleanly outside raw/math blocks.
+    TypstInsertPagebreak,
+    /// Insert or wrap Typst math (`$...$` / display math, `Alt+Shift+M`).
+    TypstInsertMath,
+    /// Insert a Typst `mat(...)` matrix snippet (`Ctrl+Alt+M`).
+    TypstInsertMatrix,
+    /// Toggle inline Typst math concealing (`Ctrl+Alt+S`).
+    TypstToggleMathConceal,
+    /// Save a clipboard image to `typst_on_paste_dir` and insert `#image(...)`.
+    TypstPasteClipboardImage,
+    /// Fit Typst live preview width to the viewport.
+    TypstPreviewFitWidth,
+    /// Fit a full Typst live preview page within the viewport.
+    TypstPreviewFitPage,
+    /// Pop out the Typst live preview into a dedicated detached window/pane.
+    TypstPreviewPopOut,
+    /// Enter or exit full-screen Typst presentation / slide mode (`Shift+F5`).
+    TypstPresentMode,
+    /// Toggle rendered text search inside the Typst live preview pane.
+    TypstPreviewSearchToggle,
+    /// Cycle Typst preview layout mode (Document / Continuous / Slide).
+    TypstPreviewModeCycle,
+    /// Jump to symbol definition via Tinymist LSP (`F12`).
+    TypstGoToDefinition,
+    /// Open Tinymist LSP code actions & quick fixes (`Ctrl+.`).
+    TypstCodeActions,
+    /// Profile Typst document compilation and export a Speedscope flamegraph.
+    TypstProfileDocument,
+    /// Open the Typst multi-format Export options modal (PDF/UA, PDF/A, SVG, PNG, HTML).
+    TypstOpenExportModal,
+    /// Add an anchored review comment at the current Typst cursor/selection.
+    TypstAddReviewComment,
+    /// Save a named document revision snapshot for the active Typst file.
+    TypstSaveSnapshot,
+    /// Toggle smooth scrolling across editor and preview panes.
+    ToggleSmoothScrolling,
     /// Open Python sample buffer.
     OpenPythonSample,
     /// Toggle `oil.nvim` editable directory buffer.
@@ -550,6 +610,186 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Typst: Reset Preview Zoom (100%)",
         category: "Typst",
         shortcut: "Ctrl+0",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleBold,
+        title: "Typst: Toggle Bold (*text*)",
+        category: "Typst",
+        shortcut: "Alt+Shift+B",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleItalic,
+        title: "Typst: Toggle Italic (_text_)",
+        category: "Typst",
+        shortcut: "Alt+Shift+I",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleUnderline,
+        title: "Typst: Toggle Underline (#underline[])",
+        category: "Typst",
+        shortcut: "Alt+Shift+U",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleHighlight,
+        title: "Typst: Toggle Highlight (#highlight[])",
+        category: "Typst",
+        shortcut: "Alt+Shift+H",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleStrike,
+        title: "Typst: Toggle Strikethrough (#strike[])",
+        category: "Typst",
+        shortcut: "Alt+Shift+S",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleSuper,
+        title: "Typst: Toggle Superscript (#super[])",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleSub,
+        title: "Typst: Toggle Subscript (#sub[])",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleInlineCode,
+        title: "Typst: Toggle Inline Code (`code`)",
+        category: "Typst",
+        shortcut: "Alt+Shift+C",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleInlineMath,
+        title: "Typst: Toggle Inline Math ($expr$)",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstHeadingUp,
+        title: "Typst: Increase Heading Level",
+        category: "Typst",
+        shortcut: "Alt+Shift+]",
+    },
+    CommandSpec {
+        id: CommandId::TypstHeadingDown,
+        title: "Typst: Decrease Heading Level",
+        category: "Typst",
+        shortcut: "Alt+Shift+[",
+    },
+    CommandSpec {
+        id: CommandId::TypstCycleList,
+        title: "Typst: Cycle List Marker (Bullet / Numbered / Plus / None)",
+        category: "Typst",
+        shortcut: "Alt+Shift+L",
+    },
+    CommandSpec {
+        id: CommandId::TypstInsertPagebreak,
+        title: "Typst: Insert Pagebreak (#pagebreak())",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstInsertMath,
+        title: "Typst: Insert Math Block / Wrap Inline Math",
+        category: "Typst",
+        shortcut: "Alt+Shift+M",
+    },
+    CommandSpec {
+        id: CommandId::TypstInsertMatrix,
+        title: "Typst: Insert Matrix Snippet (mat(...))",
+        category: "Typst",
+        shortcut: "Ctrl+Alt+M",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleMathConceal,
+        title: "Typst: Toggle Inline Math Concealing",
+        category: "Typst",
+        shortcut: "Ctrl+Alt+S",
+    },
+    CommandSpec {
+        id: CommandId::TypstPasteClipboardImage,
+        title: "Typst: Paste Clipboard Image to Assets (#image(...))",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstPreviewFitWidth,
+        title: "Typst Preview: Fit Width",
+        category: "Preview",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstPreviewFitPage,
+        title: "Typst Preview: Fit Whole Page",
+        category: "Preview",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstPreviewPopOut,
+        title: "Typst Preview: Pop Out Window",
+        category: "Preview",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstPresentMode,
+        title: "Typst Preview: Toggle Presentation / Slide Mode",
+        category: "Preview",
+        shortcut: "Shift+F5",
+    },
+    CommandSpec {
+        id: CommandId::TypstPreviewSearchToggle,
+        title: "Typst Preview: Toggle Rendered Text Search",
+        category: "Preview",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstPreviewModeCycle,
+        title: "Typst Preview: Cycle Layout Mode (Document / Continuous / Slide)",
+        category: "Preview",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstGoToDefinition,
+        title: "Typst LSP: Go to Definition",
+        category: "Typst",
+        shortcut: "F12",
+    },
+    CommandSpec {
+        id: CommandId::TypstCodeActions,
+        title: "Typst LSP: Code Actions & Quick Fixes",
+        category: "Typst",
+        shortcut: "Ctrl+.",
+    },
+    CommandSpec {
+        id: CommandId::TypstProfileDocument,
+        title: "Typst: Profile Document Compilation (Speedscope Flamegraph)",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstOpenExportModal,
+        title: "Typst: Open Export Options Modal (PDF/UA, PDF/A, SVG, PNG, HTML)",
+        category: "Typst",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstAddReviewComment,
+        title: "Typst Review: Add Comment at Cursor",
+        category: "Review",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::TypstSaveSnapshot,
+        title: "Typst Review: Save Document Revision Snapshot",
+        category: "Review",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleSmoothScrolling,
+        title: "View: Toggle Smooth Scrolling",
+        category: "View",
+        shortcut: "",
     },
     CommandSpec {
         id: CommandId::OpenMarkdownSample,
@@ -1240,5 +1480,66 @@ mod tests {
     fn fuzzy_filter_ranks_matching_commands() {
         let matches = filter_commands("break");
         assert_eq!(matches[0].id, CommandId::ToggleBreakMode);
+    }
+
+    #[test]
+    fn catalog_has_unique_ids_and_titles_including_typst_parity_commands() {
+        use std::collections::HashSet;
+
+        let mut seen_ids = HashSet::new();
+        let mut seen_titles = HashSet::new();
+        for spec in COMMANDS {
+            assert!(
+                seen_ids.insert(spec.id),
+                "duplicate CommandId in COMMANDS: {:?}",
+                spec.id
+            );
+            assert!(
+                !spec.title.trim().is_empty(),
+                "empty title for {:?}",
+                spec.id
+            );
+            assert!(
+                seen_titles.insert(spec.title),
+                "duplicate title in COMMANDS: {:?}",
+                spec.title
+            );
+        }
+
+        let expected = [
+            CommandId::TypstToggleBold,
+            CommandId::TypstToggleItalic,
+            CommandId::TypstToggleUnderline,
+            CommandId::TypstToggleHighlight,
+            CommandId::TypstToggleStrike,
+            CommandId::TypstToggleSuper,
+            CommandId::TypstToggleSub,
+            CommandId::TypstToggleInlineCode,
+            CommandId::TypstToggleInlineMath,
+            CommandId::TypstHeadingUp,
+            CommandId::TypstHeadingDown,
+            CommandId::TypstCycleList,
+            CommandId::TypstInsertPagebreak,
+            CommandId::TypstInsertMath,
+            CommandId::TypstInsertMatrix,
+            CommandId::TypstToggleMathConceal,
+            CommandId::TypstPasteClipboardImage,
+            CommandId::TypstPreviewFitWidth,
+            CommandId::TypstPreviewFitPage,
+            CommandId::TypstPreviewPopOut,
+            CommandId::TypstPresentMode,
+            CommandId::TypstPreviewSearchToggle,
+            CommandId::TypstPreviewModeCycle,
+            CommandId::TypstGoToDefinition,
+            CommandId::TypstCodeActions,
+            CommandId::TypstProfileDocument,
+            CommandId::TypstOpenExportModal,
+            CommandId::TypstAddReviewComment,
+            CommandId::TypstSaveSnapshot,
+            CommandId::ToggleSmoothScrolling,
+        ];
+        for id in expected {
+            assert!(seen_ids.contains(&id), "missing {id:?} in COMMANDS");
+        }
     }
 }

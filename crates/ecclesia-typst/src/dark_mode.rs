@@ -25,6 +25,18 @@ const NEUTRAL_SATURATION_THRESHOLD: f32 = 0.05;
 /// Inverted lightness ceiling below which near-neutral pixels blend toward Ecclesia Dark slate.
 const DARK_PAPER_LIGHTNESS_THRESHOLD: f32 = 0.20;
 
+/// Chroma ceiling below which pixels are treated as neutral paper/ink and fully inverted.
+const IMAGE_CHROMA_NEUTRAL_CEIL: f32 = 0.10;
+
+/// Chroma floor above which colorful photographic/diagram pixels are preserved un-inverted.
+const IMAGE_CHROMA_PRESERVE_FLOOR: f32 = 0.24;
+
+/// HSL saturation ceiling below which low-saturation pixels remain fully inverted.
+const IMAGE_SAT_NEUTRAL_CEIL: f32 = 0.15;
+
+/// HSL saturation floor above which high-chroma artwork pixels preserve original color.
+const IMAGE_SAT_PRESERVE_FLOOR: f32 = 0.32;
+
 /// Reads `(width_px, height_px)` directly from a PNG's 8-byte signature and IHDR chunk in O(1) time.
 ///
 /// Returns `None` if `png_bytes` is shorter than 24 bytes, lacks a valid PNG signature or `IHDR`
@@ -148,6 +160,28 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 /// low-latency live preview rendering. Returns `None` if `png_bytes` cannot be decoded or encoded.
 #[must_use]
 pub fn invert_png_for_dark_mode(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    transform_png_pixels(png_bytes, invert_rgb_pixel)
+}
+
+/// Applies Smart Dark Mode inversion to neutral paper and ink pixels while preserving saturated
+/// colorful photographic, chart, and diagram artwork pixels un-inverted.
+///
+/// Matches Tinymist's `invertColors: { rest: "auto", image: "never" }` policy on rasterized PNG
+/// preview pages: pure/off-white paper maps to Ecclesia Dark slate (`#161820`), neutral black/gray
+/// ink inverts for dark readability (`#EDEDED`), and high-chroma photographic or diagram pixels
+/// retain their original RGB colors with smooth anti-aliased edge transitions.
+///
+/// Alpha channels are preserved unchanged. Returns `None` if `png_bytes` cannot be decoded or
+/// re-encoded.
+#[must_use]
+pub fn invert_png_preserving_images(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    transform_png_pixels(png_bytes, invert_rgb_pixel_preserving_images)
+}
+
+fn transform_png_pixels<F>(png_bytes: &[u8], transform_rgb: F) -> Option<Vec<u8>>
+where
+    F: Fn(u8, u8, u8) -> (u8, u8, u8),
+{
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
 
@@ -166,7 +200,7 @@ pub fn invert_png_for_dark_mode(png_bytes: &[u8]) -> Option<Vec<u8>> {
     let (out_color_type, converted_buf): (png::ColorType, Option<Vec<u8>>) = match info.color_type {
         png::ColorType::Rgba => {
             for px in pixels.as_chunks_mut::<4>().0 {
-                let (r, g, b) = invert_rgb_pixel(px[0], px[1], px[2]);
+                let (r, g, b) = transform_rgb(px[0], px[1], px[2]);
                 px[0] = r;
                 px[1] = g;
                 px[2] = b;
@@ -175,7 +209,7 @@ pub fn invert_png_for_dark_mode(png_bytes: &[u8]) -> Option<Vec<u8>> {
         }
         png::ColorType::Rgb => {
             for px in pixels.as_chunks_mut::<3>().0 {
-                let (r, g, b) = invert_rgb_pixel(px[0], px[1], px[2]);
+                let (r, g, b) = transform_rgb(px[0], px[1], px[2]);
                 px[0] = r;
                 px[1] = g;
                 px[2] = b;
@@ -218,6 +252,52 @@ pub fn invert_png_for_dark_mode(png_bytes: &[u8]) -> Option<Vec<u8>> {
     }
 
     Some(out_bytes)
+}
+
+/// Smart dark-mode transform that preserves saturated colorful artwork while inverting neutral
+/// paper/text pixels with smoothstep blending across anti-aliased edges.
+#[inline]
+fn invert_rgb_pixel_preserving_images(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    if r == g && g == b {
+        return invert_gray_pixel(r);
+    }
+
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let chroma = max - min;
+    let (h, s, l) = rgb_to_hsl(rf, gf, bf);
+
+    let chroma_t = ((chroma - IMAGE_CHROMA_NEUTRAL_CEIL)
+        / (IMAGE_CHROMA_PRESERVE_FLOOR - IMAGE_CHROMA_NEUTRAL_CEIL))
+        .clamp(0.0, 1.0);
+    let sat_t = ((s - IMAGE_SAT_NEUTRAL_CEIL)
+        / (IMAGE_SAT_PRESERVE_FLOOR - IMAGE_SAT_NEUTRAL_CEIL))
+        .clamp(0.0, 1.0);
+    let raw_t = chroma_t * sat_t;
+    let preserve_w = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+
+    if preserve_w >= 1.0 - 1e-6 {
+        return (r, g, b);
+    }
+
+    let l_dark = DARK_MIN_LIGHTNESS + (1.0 - l) * DARK_LIGHTNESS_RANGE;
+    let (inv_r, inv_g, inv_b) = hsl_to_rgb(h, s, l_dark);
+    let (inv_r, inv_g, inv_b) = apply_cool_slate_tint(inv_r, inv_g, inv_b, s, l_dark);
+
+    if preserve_w <= 1e-6 {
+        return (float_to_u8(inv_r), float_to_u8(inv_g), float_to_u8(inv_b));
+    }
+
+    let inv_w = 1.0 - preserve_w;
+    (
+        float_to_u8(inv_r * inv_w + rf * preserve_w),
+        float_to_u8(inv_g * inv_w + gf * preserve_w),
+        float_to_u8(inv_b * inv_w + bf * preserve_w),
+    )
 }
 
 /// Fast path for achromatic (`r == g == b`) pixels, matching [`invert_rgb_pixel`] exactly.
@@ -474,5 +554,47 @@ mod tests {
     #[test]
     fn returns_none_for_invalid_png_bytes() {
         assert!(invert_png_for_dark_mode(b"not a png").is_none());
+        assert!(invert_png_preserving_images(b"not a png").is_none());
+    }
+
+    #[test]
+    fn image_preserving_dark_mode_inverts_paper_and_ink_while_keeping_vivid_artwork() {
+        // 6 RGBA pixels:
+        // 0: pure white paper -> #161820
+        // 1: pure black ink -> #EDEDED
+        // 2: warm off-white paper (low chroma) -> inverted dark paper
+        // 3: vivid photographic red -> preserved exactly
+        // 4: vivid diagram green with alpha 180 -> preserved exactly with alpha 180
+        // 5: vivid chart blue -> preserved exactly
+        let input_pixels: [u8; 24] = [
+            255, 255, 255, 255, // 0: white paper
+            0, 0, 0, 255, // 1: black ink
+            252, 250, 246, 255, // 2: slightly warm off-white paper
+            220, 40, 40, 255, // 3: vivid red photo pixel
+            30, 180, 60, 180, // 4: vivid green diagram pixel (semi-transparent)
+            30, 100, 220, 255, // 5: vivid blue chart pixel
+        ];
+        let input_png = encode_test_png(6, 1, png::ColorType::Rgba, &input_pixels);
+        let dark_png = invert_png_preserving_images(&input_png).unwrap();
+        assert_eq!(read_png_dimensions(&dark_png), Some((6, 1)));
+
+        let (info, out) = decode_rgba_or_rgb(&dark_png);
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+
+        // Neutral paper & ink invert identically to smart dark mode.
+        assert_eq!(&out[0..4], &[0x16, 0x18, 0x20, 255]);
+        assert_eq!(&out[4..8], &[0xED, 0xED, 0xED, 255]);
+
+        // Warm off-white paper inverts to dark slate-like tone (all channels dark).
+        assert!(
+            out[8] < 50 && out[9] < 50 && out[10] < 55,
+            "expected off-white paper to invert dark, got {:?}",
+            &out[8..12]
+        );
+
+        // High-chroma photographic/diagram colors remain untouched.
+        assert_eq!(&out[12..16], &[220, 40, 40, 255]);
+        assert_eq!(&out[16..20], &[30, 180, 60, 180]);
+        assert_eq!(&out[20..24], &[30, 100, 220, 255]);
     }
 }

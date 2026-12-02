@@ -152,6 +152,291 @@ pub struct ExpandedSnippet {
     pub tabstops: Vec<TabstopSpan>,
 }
 
+/// One grouped interactive tabstop inside an active [`SnippetSession`].
+///
+/// Mirrored occurrences sharing the same tabstop `index` are stored together in `ranges`
+/// in ascending buffer byte order, where `ranges[0]` is the primary editable span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTabstop {
+    /// Tabstop index (`1, 2, ...` for interactive stops; `0` for final cursor exit).
+    pub index: u32,
+    /// Document-absolute `(start_byte, end_byte)` UTF-8 spans for this tabstop and its mirrors.
+    pub ranges: Vec<(usize, usize)>,
+    /// Allowed choice items for `${n|a,b,c|}` choice tabstops (empty otherwise).
+    pub choices: Vec<String>,
+}
+
+/// Pure-Rust interactive tabstop session state machine for an inserted snippet.
+///
+/// Tracks document-absolute byte ranges across edits, supports forward (`Tab`) and
+/// backward (`Shift+Tab`) navigation, and synchronizes mirrored tabstops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetSession {
+    /// Document byte offset where the expanded snippet text was inserted.
+    pub origin_byte: usize,
+    /// Grouped tabstops ordered for Tab navigation (`1, 2, ..., 0`).
+    pub stops: Vec<ActiveTabstop>,
+    /// Index of the active entry in [`Self::stops`] (`stops.len()` once cancelled/exhausted).
+    pub active_idx: usize,
+}
+
+impl SnippetSession {
+    /// Constructs a new interactive session from an [`ExpandedSnippet`] inserted at `origin_byte`.
+    ///
+    /// Shifts all [`TabstopSpan`] byte ranges by `origin_byte`, groups spans with identical
+    /// `index` in Tab order (`1, 2, ..., 0`), and appends a synthetic `$0` stop at
+    /// `origin_byte + expanded.text.len()` if `$0` was omitted.
+    #[must_use]
+    pub fn from_expanded(origin_byte: usize, expanded: &ExpandedSnippet) -> Self {
+        let mut grouped: BTreeMap<u32, ActiveTabstop> = BTreeMap::new();
+
+        for span in &expanded.tabstops {
+            let order_key = if span.index == 0 {
+                u32::MAX
+            } else {
+                span.index
+            };
+            let abs_start = origin_byte.saturating_add(span.start);
+            let abs_end = origin_byte.saturating_add(span.end);
+            let entry = grouped.entry(order_key).or_insert_with(|| ActiveTabstop {
+                index: span.index,
+                ranges: Vec::new(),
+                choices: Vec::new(),
+            });
+            entry.ranges.push((abs_start, abs_end));
+            if entry.choices.is_empty() && !span.choices.is_empty() {
+                entry.choices.clone_from(&span.choices);
+            }
+        }
+
+        let mut stops: Vec<ActiveTabstop> = grouped.into_values().collect();
+        for stop in &mut stops {
+            stop.ranges.sort_unstable();
+        }
+
+        if !stops.iter().any(|stop| stop.index == 0) {
+            let end_byte = origin_byte.saturating_add(expanded.text.len());
+            stops.push(ActiveTabstop {
+                index: 0,
+                ranges: vec![(end_byte, end_byte)],
+                choices: Vec::new(),
+            });
+        }
+
+        Self {
+            origin_byte,
+            stops,
+            active_idx: 0,
+        }
+    }
+
+    /// Returns the currently focused [`ActiveTabstop`], if the session has not been cancelled
+    /// or stepped past the final stop.
+    #[must_use]
+    pub fn active_stop(&self) -> Option<&ActiveTabstop> {
+        self.stops.get(self.active_idx)
+    }
+
+    /// Returns the document-absolute `(start_byte, end_byte)` range of the primary span
+    /// for the current tabstop.
+    #[must_use]
+    pub fn primary_range(&self) -> Option<(usize, usize)> {
+        self.active_stop()?.ranges.first().copied()
+    }
+
+    /// Returns `true` while the session is focused on an interactive tabstop (before `$0`
+    /// is reached or [`Self::cancel`] is called).
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active_stop().is_some_and(|stop| stop.index != 0)
+    }
+
+    /// Returns `true` when `byte_offset` lies within any range of the current tabstop.
+    #[must_use]
+    pub fn contains_cursor(&self, byte_offset: usize) -> bool {
+        self.active_stop().is_some_and(|stop| {
+            stop.ranges
+                .iter()
+                .any(|&(start, end)| byte_offset >= start && byte_offset <= end)
+        })
+    }
+
+    /// Advances to the next tabstop in Tab order and returns its primary byte range.
+    ///
+    /// Once the final `$0` stop is reached, its primary range is returned for final cursor
+    /// placement and [`Self::is_active`] becomes `false`. Subsequent calls return `None`.
+    pub fn next_tabstop(&mut self) -> Option<(usize, usize)> {
+        if !self.is_active() {
+            self.active_idx = self.stops.len();
+            return None;
+        }
+        self.active_idx = self.active_idx.saturating_add(1);
+        self.primary_range()
+    }
+
+    /// Moves back to the previous tabstop (`Shift+Tab`) and returns its primary byte range.
+    ///
+    /// Returns `None` if the session is inactive or already at the first tabstop.
+    pub fn prev_tabstop(&mut self) -> Option<(usize, usize)> {
+        if !self.is_active() || self.active_idx == 0 {
+            return None;
+        }
+        self.active_idx -= 1;
+        self.primary_range()
+    }
+
+    /// Adjusts all tracked tabstop ranges for a buffer edit replacing
+    /// `edit_start..(edit_start + old_len)` with `new_len` bytes.
+    ///
+    /// Returns any mirrored secondary ranges `(start, end)` belonging to the active tabstop
+    /// when the edit occurred inside the active stop's primary range, ordered in descending
+    /// byte offset order so callers can apply mirror replacements without shifting earlier offsets.
+    pub fn apply_buffer_edit(
+        &mut self,
+        edit_start: usize,
+        old_len: usize,
+        new_len: usize,
+    ) -> Vec<(usize, usize)> {
+        let edit_end = edit_start.saturating_add(old_len);
+
+        if edit_end <= self.origin_byte {
+            self.origin_byte = shift_offset(self.origin_byte, old_len, new_len);
+        } else if edit_start < self.origin_byte {
+            self.origin_byte = edit_start;
+        }
+
+        let edited_active_primary = self
+            .stops
+            .get(self.active_idx)
+            .and_then(|stop| stop.ranges.first().copied())
+            .is_some_and(|(start, end)| edit_start >= start && edit_end <= end);
+
+        for (idx, stop) in self.stops.iter_mut().enumerate() {
+            let is_active_stop = idx == self.active_idx;
+            for range in &mut stop.ranges {
+                *range = adjust_tabstop_range(
+                    range.0,
+                    range.1,
+                    edit_start,
+                    old_len,
+                    new_len,
+                    is_active_stop,
+                );
+            }
+        }
+
+        if !edited_active_primary {
+            return Vec::new();
+        }
+
+        let mut mirrors: Vec<(usize, usize)> = self
+            .stops
+            .get(self.active_idx)
+            .map(|stop| stop.ranges.iter().skip(1).copied().collect())
+            .unwrap_or_default();
+        mirrors.sort_unstable_by(|a, b| b.cmp(a));
+        mirrors
+    }
+
+    /// Synchronizes all mirrored ranges of the active tabstop to `primary_text` and updates
+    /// internal session ranges to reflect the resulting buffer state.
+    ///
+    /// Returns `(start_byte, end_byte, replacement)` edits ordered in descending byte offset
+    /// order for direct application to the document buffer.
+    pub fn sync_active_mirrors(&mut self, primary_text: &str) -> Vec<(usize, usize, String)> {
+        let Some(stop) = self.stops.get(self.active_idx) else {
+            return Vec::new();
+        };
+        if stop.ranges.len() <= 1 {
+            return Vec::new();
+        }
+
+        let mut mirrors: Vec<(usize, usize)> = stop.ranges.iter().skip(1).copied().collect();
+        mirrors.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut edits = Vec::with_capacity(mirrors.len());
+        let new_len = primary_text.len();
+        for (start, end) in mirrors {
+            let old_len = end.saturating_sub(start);
+            edits.push((start, end, primary_text.to_owned()));
+            let _ = self.apply_buffer_edit(start, old_len, new_len);
+        }
+        edits
+    }
+
+    /// Cancels the active snippet session, clearing tabstop navigation.
+    pub fn cancel(&mut self) {
+        self.active_idx = self.stops.len();
+    }
+}
+
+fn shift_offset(offset: usize, old_len: usize, new_len: usize) -> usize {
+    if new_len >= old_len {
+        offset.saturating_add(new_len - old_len)
+    } else {
+        offset.saturating_sub(old_len - new_len)
+    }
+}
+
+fn adjust_tabstop_range(
+    start: usize,
+    end: usize,
+    edit_start: usize,
+    old_len: usize,
+    new_len: usize,
+    is_active_stop: bool,
+) -> (usize, usize) {
+    let edit_end = edit_start.saturating_add(old_len);
+    let new_edit_end = edit_start.saturating_add(new_len);
+
+    // Edit completely contained inside (or exact replacement of) the active stop.
+    if is_active_stop && edit_start >= start && edit_end <= end {
+        return (start, shift_offset(end, old_len, new_len));
+    }
+
+    // Edit inside a surrounding non-active stop (e.g. outer placeholder around an inner stop).
+    if !is_active_stop
+        && start < end
+        && edit_start >= start
+        && edit_end <= end
+        && ((edit_start > start && edit_end < end)
+            || (old_len > 0 && !(edit_start == start && edit_end == end)))
+    {
+        return (start, shift_offset(end, old_len, new_len));
+    }
+
+    // Edit is completely before this range (or at start boundary of a non-active range).
+    if edit_end <= start {
+        return (
+            shift_offset(start, old_len, new_len),
+            shift_offset(end, old_len, new_len),
+        );
+    }
+
+    // Edit is completely after this range (or at end boundary of a non-active range).
+    if edit_start >= end {
+        return (start, end);
+    }
+
+    // Edit completely engulfs this range.
+    if edit_start <= start && edit_end >= end {
+        return if is_active_stop {
+            (edit_start, new_edit_end)
+        } else {
+            (edit_start, edit_start)
+        };
+    }
+
+    // Edit overlaps the leading edge of this range.
+    if edit_start < start && edit_end > start && edit_end <= end {
+        let remaining = end - edit_end;
+        return (new_edit_end, new_edit_end.saturating_add(remaining));
+    }
+
+    // Edit overlaps the trailing edge of this range.
+    (start, edit_start)
+}
+
 /// Errors returned while parsing a VS Code snippets JSONC document.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SnippetParseError {
@@ -805,5 +1090,124 @@ mod tests {
         let huge_mirror = format!("${{1:{}}}{}", "A".repeat(4096), "$1".repeat(200));
         let expanded_huge = expand_snippet(&huge_mirror, &SnippetContext::new());
         assert!(expanded_huge.text.len() <= MAX_EXPANDED_SNIPPET_BYTES);
+    }
+
+    #[test]
+    fn snippet_session_navigates_tabstops_and_synthesizes_final_zero() {
+        let expanded = expand_snippet("frac(${1:num}, ${2:den})", &SnippetContext::new());
+        assert_eq!(expanded.text, "frac(num, den)");
+
+        let mut session = SnippetSession::from_expanded(10, &expanded);
+        assert_eq!(session.origin_byte, 10);
+        assert!(session.is_active());
+        assert_eq!(session.stops.len(), 3);
+        assert_eq!(session.active_stop().map(|s| s.index), Some(1));
+        assert_eq!(session.primary_range(), Some((15, 18)));
+        assert!(session.contains_cursor(16));
+        assert!(!session.contains_cursor(20));
+        assert_eq!(session.prev_tabstop(), None);
+
+        assert_eq!(session.next_tabstop(), Some((20, 23)));
+        assert_eq!(session.active_stop().map(|s| s.index), Some(2));
+        assert!(session.is_active());
+
+        // Shift+Tab back to $1 and forward again to $2.
+        assert_eq!(session.prev_tabstop(), Some((15, 18)));
+        assert_eq!(session.next_tabstop(), Some((20, 23)));
+
+        // Advance to synthesized $0 at origin + text.len() = 24; session finishes.
+        assert_eq!(session.next_tabstop(), Some((24, 24)));
+        assert_eq!(session.active_stop().map(|s| s.index), Some(0));
+        assert!(!session.is_active());
+        assert_eq!(session.next_tabstop(), None);
+        assert_eq!(session.active_stop(), None);
+    }
+
+    #[test]
+    fn snippet_session_handles_zero_only_and_cancel() {
+        let expanded = expand_snippet("alpha ", &SnippetContext::new());
+        let session = SnippetSession::from_expanded(4, &expanded);
+        assert_eq!(session.primary_range(), Some((10, 10)));
+        assert!(!session.is_active());
+
+        let with_choices = expand_snippet("${1|ieee,apa|}: ${2:key}$0", &SnippetContext::new());
+        let mut active = SnippetSession::from_expanded(0, &with_choices);
+        assert!(active.is_active());
+        assert_eq!(
+            active.active_stop().map(|s| s.choices.as_slice()),
+            Some(&["ieee".to_owned(), "apa".to_owned()][..])
+        );
+        active.cancel();
+        assert!(!active.is_active());
+        assert_eq!(active.primary_range(), None);
+        assert_eq!(active.next_tabstop(), None);
+        assert_eq!(active.prev_tabstop(), None);
+    }
+
+    #[test]
+    fn snippet_session_tracks_buffer_edits_and_mirrors() {
+        let prefix = "// ";
+        let expanded = expand_snippet(
+            "struct ${1:Widget} {}\nimpl $1 { fn id(&self) -> ${2:usize} { $0 } }",
+            &SnippetContext::new(),
+        );
+        let mut buffer = format!("{prefix}{}", expanded.text);
+        let mut session = SnippetSession::from_expanded(prefix.len(), &expanded);
+
+        // Primary $1 and mirrored $1 both hold "Widget".
+        let stop1 = session.active_stop().unwrap();
+        assert_eq!(stop1.index, 1);
+        assert_eq!(stop1.ranges.len(), 2);
+        assert_eq!(&buffer[stop1.ranges[0].0..stop1.ranges[0].1], "Widget");
+        assert_eq!(&buffer[stop1.ranges[1].0..stop1.ranges[1].1], "Widget");
+
+        // Replace primary "Widget" with "ButtonPane" (len 6 -> 10).
+        let (p_start, p_end) = session.primary_range().unwrap();
+        let replacement = "ButtonPane";
+        buffer.replace_range(p_start..p_end, replacement);
+        let mirror_ranges = session.apply_buffer_edit(p_start, p_end - p_start, replacement.len());
+        assert_eq!(mirror_ranges.len(), 1);
+
+        // Sync mirrors into buffer and verify ranges match exact slices.
+        let mirror_edits = session.sync_active_mirrors(replacement);
+        assert_eq!(mirror_edits.len(), 1);
+        for (s, e, text) in mirror_edits {
+            buffer.replace_range(s..e, &text);
+        }
+        assert!(buffer.starts_with("// struct ButtonPane {}\nimpl ButtonPane "));
+
+        let stop1_after = session.active_stop().unwrap();
+        assert_eq!(
+            &buffer[stop1_after.ranges[0].0..stop1_after.ranges[0].1],
+            "ButtonPane"
+        );
+        assert_eq!(
+            &buffer[stop1_after.ranges[1].0..stop1_after.ranges[1].1],
+            "ButtonPane"
+        );
+
+        // Tab to $2 and verify it still slices "usize".
+        let (s2, e2) = session.next_tabstop().unwrap();
+        assert_eq!(&buffer[s2..e2], "usize");
+
+        // Insert text before origin_byte and verify all ranges shift cleanly.
+        buffer.insert_str(0, "/* hdr */ ");
+        let _ = session.apply_buffer_edit(0, 0, 10);
+        let (s2_shifted, e2_shifted) = session.primary_range().unwrap();
+        assert_eq!(&buffer[s2_shifted..e2_shifted], "usize");
+    }
+
+    #[test]
+    fn snippet_session_expands_adjacent_empty_tabstops_cleanly() {
+        let expanded = expand_snippet("\\$${1}\\$${0}", &SnippetContext::new());
+        assert_eq!(expanded.text, "$$");
+        let mut session = SnippetSession::from_expanded(5, &expanded);
+        assert_eq!(session.primary_range(), Some((6, 6)));
+
+        // Typing "x+1" inside empty $1 expands $1 to (6, 9) and shifts $0 to (10, 10).
+        let _ = session.apply_buffer_edit(6, 0, 3);
+        assert_eq!(session.primary_range(), Some((6, 9)));
+        assert_eq!(session.next_tabstop(), Some((10, 10)));
+        assert!(!session.is_active());
     }
 }

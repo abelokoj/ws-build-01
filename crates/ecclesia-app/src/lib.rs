@@ -1222,4 +1222,133 @@ mod tests {
         let (_, _, vw, vh) = ecclesia_ui::icons::Icon::ZoomIn.normalized_view_box();
         assert!((vw - vh).abs() < 0.01 && vw > 8.0 && vw <= 32.0);
     }
+
+    #[test]
+    fn typst_full_parity_math_conceal_editing_modals_studio_and_smooth_motion_e2e() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("typst_full_parity_e2e");
+        let main_typ = tmp.0.join("thesis.typ");
+        let bib_file = tmp.0.join("refs.bib");
+        std::fs::write(
+            &bib_file,
+            "@article{einstein1905,\n  author = {Albert Einstein},\n  title = {On the Electrodynamics of Moving Bodies},\n  year = {1905}\n}\n",
+        )
+        .expect("write refs.bib");
+        std::fs::write(
+            &main_typ,
+            "= Introduction <intro>\n\n- First point\n- Second point\n\n$ alpha + beta = gamma $\n\nSample prose word.\n",
+        )
+        .expect("write thesis.typ");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![main_typ],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1440.0), px(900.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("thesis.typ").expect("thesis.typ tab");
+
+        // 1. Inline Math Conceal status pill + live rendered α/β/γ glyphs + Ctrl+Alt+S toggle.
+        h.wait_for("Math: ON").expect("Math: ON status pill");
+        h.wait_for("α").expect("live inline math conceal α glyph");
+        h.wait_for("β").expect("live inline math conceal β glyph");
+        h.wait_for("γ").expect("live inline math conceal γ glyph");
+        h.press_key("ctrl+alt+s")
+            .expect("Ctrl+Alt+S disables math conceal");
+        h.wait_for("Math: OFF")
+            .expect("Math: OFF status pill after toggle");
+        h.press_key("ctrl+alt+s")
+            .expect("Ctrl+Alt+S re-enables math conceal");
+        h.wait_for("Math: ON").expect("Math: ON restored");
+
+        // 2. Typst-specific Right-Click Context Menu (`Shift+F10`) + Escape dismissal.
+        h.press_key("shift+f10")
+            .expect("Shift+F10 opens Typst context menu");
+        h.wait_for("TYPST FORMAT & TOOLS")
+            .expect("Typst context menu section");
+        h.wait_for("Bold (*...*)")
+            .expect("Bold item in Typst context menu");
+        h.wait_for("Insert Matrix (mat(...))")
+            .expect("Insert Matrix item in Typst context menu");
+        h.press_key("escape").expect("Escape closes context menu");
+
+        // 3. Interactive Matrix Generator Modal (`Ctrl+Alt+M`) + Escape dismissal.
+        h.press_key("ctrl+alt+m")
+            .expect("Ctrl+Alt+M opens matrix modal");
+        h.wait_for("Typst Matrix Generator")
+            .expect("Matrix Generator modal heading");
+        h.wait_for("LIVE TYPST PREVIEW")
+            .expect("Matrix live Typst preview heading");
+        h.press_key("escape").expect("Escape closes matrix modal");
+
+        // 4. Typst inline formatting & heading/list shortcuts (`Alt+Shift+B/I/U/H/S/M/]/[ /L`).
+        h.press_key("alt+shift+b").expect("Alt+Shift+B bold");
+        h.wait_for("Toggled bold (*...*)").expect("bold toast");
+        h.press_key("alt+shift+i").expect("Alt+Shift+I italic");
+        h.wait_for("Toggled italic (_..._)").expect("italic toast");
+        h.press_key("alt+shift+u").expect("Alt+Shift+U underline");
+        h.wait_for("Toggled underline").expect("underline toast");
+        h.press_key("alt+shift+h").expect("Alt+Shift+H highlight");
+        h.wait_for("Toggled highlight").expect("highlight toast");
+        h.press_key("alt+shift+s").expect("Alt+Shift+S strike");
+        h.wait_for("Toggled strikethrough").expect("strike toast");
+        h.press_key("alt+shift+m").expect("Alt+Shift+M inline math");
+        h.wait_for("Inserted Typst inline math")
+            .expect("inline math toast");
+        h.press_key("alt+shift+]").expect("Alt+Shift+] heading up");
+        h.press_key("alt+shift+[")
+            .expect("Alt+Shift+[ heading down");
+        h.press_key("alt+shift+l").expect("Alt+Shift+L cycle list");
+
+        // 5. Smooth Zoom In / Out / Reset (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`).
+        h.press_key("ctrl+=").expect("Ctrl+= smooth zoom in");
+        h.wait_for("Zoom: 115% (14.5pt)")
+            .expect("zoom in target toast");
+        h.press_key("ctrl+-").expect("Ctrl+- smooth zoom out");
+        h.wait_for("Zoom: 100% (13.0pt)")
+            .expect("zoom out target toast");
+        h.press_key("ctrl+0").expect("Ctrl+0 reset zoom");
+        h.wait_for("Zoom reset: 100% (13.0pt)")
+            .expect("zoom reset toast");
+
+        // 6. Settings Modal: Typst Experience & Smooth Scrolling section (`Ctrl+,`).
+        h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+        h.wait_for("Typst Experience & Smooth Scrolling")
+            .expect("Typst Experience settings section");
+        h.press_key("escape").expect("Escape closes settings");
+
+        // 7. Typst Studio Upgrades: Detypify Pad, Outline + BibTeX, Review & Snapshots, Custom Export Modal.
+        h.press("Typst Studio").expect("open Typst Studio panel");
+        h.wait_for("Draw Symbol (Detypify)")
+            .expect("Detypify draw pad toggle");
+        h.press("Outline").expect("switch to Outline tab");
+        h.wait_for("@einstein1905")
+            .expect("workspace BibTeX citation in Outline");
+        h.press("Review").expect("switch to Review & History tab");
+        h.wait_for("Save Snapshot").expect("Save Snapshot button");
+        h.press("Save Snapshot").expect("record snapshot");
+        h.wait_for("Saved Snapshot #1")
+            .expect("snapshot saved toast");
+        h.press("Export").expect("switch to Export tab");
+        h.wait_for("Custom Export Options...")
+            .expect("Custom Export Options button");
+        h.press("Custom Export Options...")
+            .expect("open interactive export modal");
+        h.wait_for("Interactive Typst Export")
+            .expect("Export modal title");
+        h.press_key("escape").expect("Escape closes export modal");
+
+        // 8. Full-Screen Presentation Mode (`Shift+F5`) + Escape exit.
+        h.press_key("shift+f5")
+            .expect("Shift+F5 opens presentation mode");
+        h.wait_for("Presentation Mode active (Esc to exit)")
+            .expect("presentation mode toast");
+        h.press_key("escape")
+            .expect("Escape exits presentation mode");
+    }
 }
