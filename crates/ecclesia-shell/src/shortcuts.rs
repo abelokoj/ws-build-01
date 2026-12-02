@@ -164,7 +164,12 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "alt+shift+l",
     "ctrl+alt+s",
     "ctrl+alt+m",
+    "ctrl+alt+c",
+    "ctrl+alt+h",
     "f12",
+    "shift+f12",
+    "shift+f2",
+    "ctrl+shift+space",
     "mod+.",
     "mod+=",
     "mod+shift+=",
@@ -304,7 +309,12 @@ pub(crate) fn register_shell_shortcuts(
     bind("alt+shift+l", CommandId::TypstCycleList);
     bind("ctrl+alt+s", CommandId::TypstToggleMathConceal);
     bind("ctrl+alt+m", CommandId::TypstInsertMatrix);
+    bind("ctrl+alt+c", CommandId::TypstPickColor);
+    bind("ctrl+alt+h", CommandId::TypstToggleHtmlPreview);
     bind("f12", CommandId::TypstGoToDefinition);
+    bind("shift+f12", CommandId::TypstFindReferences);
+    bind("shift+f2", CommandId::TypstRenameSymbol);
+    bind("ctrl+shift+space", CommandId::TypstSignatureHelp);
     bind("mod+.", CommandId::TypstCodeActions);
 
     // `Ctrl+Shift+V`: Standard VS Code "Open Preview" (works for both Typst & Markdown!).

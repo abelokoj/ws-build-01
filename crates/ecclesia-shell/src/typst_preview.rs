@@ -23,15 +23,15 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ecclesia_typst::{
-    DetectedTool, PageTextLayer, RenderedTypstPage, SelectionHighlightRect, TypstPreviewResult,
-    invert_png_preserving_images,
+    DetectedTool, InProcessCompileOutput, PageTextLayer, PreviewLinkHotspot, PreviewLinkTarget,
+    RenderedTypstPage, SelectionHighlightRect, TypstPreviewResult, invert_png_preserving_images,
 };
 use ecclesia_ui::controls::{
     ButtonVariant, action_button, compact_toolbar_icon_button, pill_badge, search_input,
     status_pill,
 };
 use ecclesia_ui::icons::{Icon, icon_view};
-use nsh_base::{button, input, theme};
+use nsh_base::{MarkdownOptions, button, input, text_view, theme};
 use nsh_core::element::TouchClaim;
 use nsh_core::geometry::{deg, point};
 use nsh_core::keymap::{OverFocused, When};
@@ -369,6 +369,8 @@ pub struct TypstLiveState {
     pub compiling: bool,
     /// Whether the persistent warm `typst watch` engine is actively running.
     pub watch_active: bool,
+    /// Whether the zero-subprocess in-process Typst 0.15.1 engine is driving this preview.
+    pub in_process_active: bool,
     /// Detected system or user-configured `typst` binary.
     pub detected_typst: Option<DetectedTool>,
     /// Detected system or user-configured `tinymist` binary.
@@ -377,8 +379,19 @@ pub struct TypstLiveState {
     pub tinymist_pid: Option<u32>,
     /// Rendered vector SVG / PNG page descriptors from the latest compile.
     pub pages: Vec<RenderedTypstPage>,
-    /// Extracted per-page selectable text layers (`pdf_text`) for drag-select & copy.
+    /// Clickable internal (`#link(<label>)`, TOC) and external URL link hotspots extracted
+    /// directly from compiled Typst layout frames.
+    pub links: Vec<PreviewLinkHotspot>,
+    /// Extracted per-page selectable text layers for drag-select, search & copy.
     pub text_layers: Vec<PageTextLayer>,
+    /// Whether the preview pane is displaying Typst's live HTML export preview (`HtmlDocument`).
+    pub html_preview_mode: bool,
+    /// Pretty-formatted raw HTML5 emitted by in-process `typst_html::html`.
+    pub html_source: String,
+    /// Structured Markdown projection of the live `HtmlDocument` rendered by NSH `TextView`.
+    pub html_preview_markdown: String,
+    /// Toggle inside HTML Preview Mode to inspect raw HTML5 source instead of rendered preview.
+    pub html_show_raw_source: bool,
     /// Compiler wall time in milliseconds of the last run.
     pub compile_time_ms: u64,
     /// Compiler error or diagnostic summary if the last compile failed.
@@ -388,6 +401,58 @@ pub struct TypstLiveState {
 }
 
 impl TypstLiveState {
+    /// Applies a finished [`InProcessCompileOutput`] (zero subprocesses) into this reactive state
+    /// without discarding last-known-good pages on transient mid-typing syntax errors.
+    pub fn apply_in_process_result(&mut self, res: InProcessCompileOutput) {
+        self.compiling = false;
+        self.in_process_active = true;
+        self.compile_time_ms = res.compile_time_ms;
+        self.diagnostic_lines = res
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let loc = d
+                    .span
+                    .as_ref()
+                    .map_or_else(String::new, |s| format!("L{}:{} ", s.line, s.col));
+                format!("[{:?}] {loc}{}", d.severity, d.message)
+            })
+            .collect();
+        if res.succeeded {
+            self.pages = res.pages;
+            self.links = res.links;
+            self.text_layers = res.text_layers;
+            self.error_text = None;
+        } else {
+            let summary = self.diagnostic_lines.join("\n");
+            self.error_text = if summary.is_empty() {
+                Some("Typst compilation error".to_owned())
+            } else {
+                Some(summary)
+            };
+        }
+    }
+
+    /// Finds the first clickable [`PreviewLinkHotspot`] containing `(x_pt, y_pt)` on `page_index`.
+    #[must_use]
+    pub fn find_link_at(
+        &self,
+        page_index: usize,
+        x_pt: f32,
+        y_pt: f32,
+    ) -> Option<PreviewLinkHotspot> {
+        const HIT_PAD_PT: f32 = 2.0;
+        self.links
+            .iter()
+            .find(|link| {
+                link.page_index == page_index
+                    && x_pt >= link.x_pt - HIT_PAD_PT
+                    && x_pt <= link.x_pt + link.w_pt + HIT_PAD_PT
+                    && y_pt >= link.y_pt - HIT_PAD_PT
+                    && y_pt <= link.y_pt + link.h_pt + HIT_PAD_PT
+            })
+            .cloned()
+    }
     /// Applies a finished [`TypstPreviewResult`] into this reactive state without discarding
     /// last-known-good pages on transient mid-typing syntax errors.
     pub fn apply_result(&mut self, res: TypstPreviewResult) {
@@ -846,12 +911,14 @@ pub(crate) fn typst_top_toolbar_controls(
     on_pop_out: impl Fn() + Copy + 'static,
     on_start_present: impl Fn() + Copy + 'static,
     on_cycle_layout: impl Fn() + Copy + 'static,
+    on_toggle_html_mode: impl Fn() + Copy + 'static,
     on_toggle_pin: impl Fn() + Copy + 'static,
     on_open_assist: impl Fn() + Copy + 'static,
     on_format_doc: impl Fn() + Copy + 'static,
     on_export_pdf: impl Fn() + Copy + 'static,
     on_recompile: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let live_state = sigs.live_state;
     let zoom_percent = sigs.zoom_percent;
     let zoom_f32 = sigs.zoom_f32;
     let preview_dark = sigs.preview_dark;
@@ -1000,6 +1067,40 @@ pub(crate) fn typst_top_toolbar_controls(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
+                ),
+        )
+        .child(
+            button()
+                .test_id("typst-html-preview-toggle")
+                .accessibility_label("Toggle Live Typst HTML Preview Mode (Ctrl+Alt+H)")
+                .selected(move || live_state.with(|s| s.html_preview_mode))
+                .on_press(on_toggle_html_mode)
+                .h(px(24.0))
+                .px(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .rounded(move || theme().radius * 0.55)
+                .hover(|s| s.bg(move || theme().sidebar_accent))
+                .selected_style(|s| s.bg(move || theme().primary))
+                .active(|s| s.opacity(0.82))
+                .child(
+                    text(move || {
+                        if live_state.with(|s| s.html_preview_mode) {
+                            "HTML"
+                        } else {
+                            "Paged"
+                        }
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if live_state.with(|s| s.html_preview_mode) {
+                            theme().primary_foreground
+                        } else {
+                            theme().foreground
+                        }
+                    }),
                 ),
         )
         // Subtle vertical divider before Group (9)
@@ -1251,9 +1352,12 @@ pub(crate) fn typst_bottom_status_strip(
 
 /// Renders the clean, header-free, virtualized, smooth-scrolling Typst Live Preview document
 /// viewport starting immediately beneath the unified top row `(3)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn typst_live_preview_pane(
     sigs: TypstPreviewSignals,
     on_click_sync: impl Fn(usize, f32, f32) + Copy + 'static,
+    on_open_external_url: impl Fn(String) + Copy + 'static,
+    on_zoom_settled: impl Fn(usize, usize, f32) + Copy + 'static,
     on_request_text_layers: impl Fn() + Copy + 'static,
     on_save_paths: impl Fn() + Copy + 'static,
     on_open_settings: impl Fn() + Copy + 'static,
@@ -1261,6 +1365,8 @@ pub(crate) fn typst_live_preview_pane(
     render_preview_viewport_core(
         sigs,
         on_click_sync,
+        on_open_external_url,
+        on_zoom_settled,
         on_request_text_layers,
         on_save_paths,
         on_open_settings,
@@ -1269,10 +1375,12 @@ pub(crate) fn typst_live_preview_pane(
 
 /// Core virtualized smooth-scrolling Typst preview viewport shared between the main tiled pane
 /// and the detached Pop-Out Preview window.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn render_preview_viewport_core(
     sigs: TypstPreviewSignals,
     on_click_sync: impl Fn(usize, f32, f32) + Copy + 'static,
+    on_open_external_url: impl Fn(String) + Copy + 'static,
+    on_zoom_settled: impl Fn(usize, usize, f32) + Copy + 'static,
     on_request_text_layers: impl Fn() + Copy + 'static,
     on_save_paths: impl Fn() + Copy + 'static,
     on_open_settings: impl Fn() + Copy + 'static,
@@ -1341,6 +1449,12 @@ fn render_preview_viewport_core(
                     next_frame().await;
                 }
                 running.set(false);
+                // Trigger zoom-exact on-demand vector re-rasterization for visible pages once
+                // the smooth zoom transition settles (crisp at 200%–300%+ zoom).
+                let settled_pct = zoom_f32.get_untracked();
+                let (lo, hi) = visible_window.get_untracked();
+                let target_px_per_pt = ((settled_pct / 100.0) * 2.0).clamp(1.5, 6.0);
+                on_zoom_settled(lo, hi, target_px_per_pt);
             });
         }
     };
@@ -1625,9 +1739,16 @@ fn render_preview_viewport_core(
                         .pr(px(22.0)) // Clear of the 16px EcclesiaPDF scrollbar
                         .gap(px(PREVIEW_PAGE_GAP_PX))
                         .flex_col()
-                        // Inline Setup Banner whenever system `typst` is not detected
+                        // Inline Setup Banner only when NEITHER in-process Typst NOR external `typst` is active
                         .child(when(
-                            move || live_state.with(|s| s.detected_typst.is_none()),
+                            move || {
+                                live_state.with(|s| {
+                                    !s.in_process_active
+                                        && s.detected_typst.is_none()
+                                        && s.pages.is_empty()
+                                        && !s.html_preview_mode
+                                })
+                            },
                             move || {
                                 view()
                                     .p_4()
@@ -1687,9 +1808,112 @@ fn render_preview_viewport_core(
                                     )
                             },
                         ))
+                        // Live Typst HTML Preview Mode (`typst.app` HtmlDocument export preview)
+                        .child(when(
+                            move || live_state.with(|s| s.html_preview_mode),
+                            move || {
+                                view()
+                                    .test_id("typst-html-preview-pane")
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded(px(8.0))
+                                    .bg(move || theme().background)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .pb_2()
+                                            .border_b_1()
+                                            .border_color(move || theme().border)
+                                            .child(pill_badge("HTML5 LIVE"))
+                                            .child(
+                                                text("Typst In-Process HTML Preview")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || theme().foreground),
+                                            )
+                                            .child(view().flex_1())
+                                            .child(action_button(
+                                                move || {
+                                                    if live_state.with(|s| s.html_show_raw_source) {
+                                                        "Rendered"
+                                                    } else {
+                                                        "Raw HTML"
+                                                    }
+                                                },
+                                                ButtonVariant::Ghost,
+                                                move || {
+                                                    live_state.update(|s| {
+                                                        s.html_show_raw_source =
+                                                            !s.html_show_raw_source;
+                                                    });
+                                                },
+                                            ))
+                                            .child(action_button(
+                                                "Copy HTML",
+                                                ButtonVariant::Secondary,
+                                                move || {
+                                                    let raw = live_state
+                                                        .with_untracked(|s| s.html_source.clone());
+                                                    drop(set_clipboard(raw));
+                                                },
+                                            )),
+                                    )
+                                    .child(when(
+                                        move || live_state.with(|s| !s.html_show_raw_source),
+                                        move || {
+                                            text_view()
+                                                .markdown(move || {
+                                                    Some(SharedString::from(live_state.with(|s| {
+                                                        if s.html_preview_markdown.is_empty() {
+                                                            "_Compiling Typst HTML preview..._"
+                                                                .to_owned()
+                                                        } else {
+                                                            s.html_preview_markdown.clone()
+                                                        }
+                                                    })))
+                                                })
+                                                .options(MarkdownOptions::default())
+                                                .selectable(true)
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || live_state.with(|s| s.html_show_raw_source),
+                                        move || {
+                                            view()
+                                                .p_2()
+                                                .rounded(px(6.0))
+                                                .bg(move || theme().sidebar)
+                                                .child(
+                                                    text(move || {
+                                                        live_state.with(|s| {
+                                                            if s.html_source.is_empty() {
+                                                                "<!-- Compiling HTML... -->"
+                                                                    .to_owned()
+                                                            } else {
+                                                                s.html_source.clone()
+                                                            }
+                                                        })
+                                                    })
+                                                    .text_xs()
+                                                    .font_family(
+                                                        ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK,
+                                                    )
+                                                    .text_color(move || theme().foreground),
+                                                )
+                                        },
+                                    ))
+                            },
+                        ))
                         // Virtualized Continuous Stack of Direct-File Crisp Typst Pages
                         .child(when(
-                            move || live_state.with(|s| !s.pages.is_empty()),
+                            move || {
+                                live_state.with(|s| !s.html_preview_mode && !s.pages.is_empty())
+                            },
                             move || {
                                 view()
                                     .flex_col()
@@ -1883,7 +2107,60 @@ fn render_preview_viewport_core(
                                                         }
                                                     }
 
-                                                    // Single click -> clear text selection & fire exact Tinymist SyncTeX!
+                                                    // Single click: first check clickable internal/external links on this page!
+                                                    if let Some(hit_link) = live_state
+                                                        .with_untracked(|st| {
+                                                            st.find_link_at(p_idx, x_pt, y_pt)
+                                                        })
+                                                    {
+                                                        selection.update(|sel| {
+                                                            sel.text.clear();
+                                                            sel.rects.clear();
+                                                        });
+                                                        match hit_link.target {
+                                                            PreviewLinkTarget::ExternalUrl(url) => {
+                                                                on_open_external_url(url);
+                                                            }
+                                                            PreviewLinkTarget::InternalPage {
+                                                                page_index: target_pg,
+                                                                y_pt: target_y,
+                                                                ..
+                                                            } => {
+                                                                let scroll_y = live_state
+                                                                    .with_untracked(|st| {
+                                                                        compute_page_scroll_y_f32(
+                                                                            &st.pages,
+                                                                            target_pg,
+                                                                            target_y,
+                                                                            zoom_f32
+                                                                                .get_untracked(),
+                                                                            slide_mode
+                                                                                .get_untracked(),
+                                                                        )
+                                                                    });
+                                                                scroll_ref.scroll_to(
+                                                                    point(px(0.0), px(scroll_y)),
+                                                                    true,
+                                                                );
+                                                                current_page.set(target_pg);
+                                                                let next_seq = jump_flash
+                                                                    .get_untracked()
+                                                                    .map_or(1, |f| {
+                                                                        f.seq.saturating_add(1)
+                                                                    });
+                                                                jump_flash.set(Some(
+                                                                    PreviewJumpFlash {
+                                                                        page_index: target_pg,
+                                                                        y_pt: target_y,
+                                                                        seq: next_seq,
+                                                                    },
+                                                                ));
+                                                            }
+                                                        }
+                                                        return;
+                                                    }
+
+                                                    // Single click -> clear text selection & fire exact SyncTeX!
                                                     selection.update(|sel| {
                                                         sel.text.clear();
                                                         sel.rects.clear();
@@ -1924,6 +2201,133 @@ fn render_preview_viewport_core(
                                                         |s| s.invert(0.89).hue_rotate(deg(180.0)),
                                                     )
                                                 }))
+                                                // 1b. Clickable Link Hotspot Subtle Indicators (`#link(...)`, TOC, `#ref`)
+                                                .child(when(
+                                                    move || {
+                                                        is_visible()
+                                                            && live_state.with(|s| {
+                                                                s.links.iter().any(|l| {
+                                                                    l.page_index == p_idx
+                                                                })
+                                                            })
+                                                    },
+                                                    move || {
+                                                        view()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .pointer_events(PointerEvents::None)
+                                                            .child(each(
+                                                                move || {
+                                                                    live_state.with(|s| {
+                                                                        s.links
+                                                                            .iter()
+                                                                            .enumerate()
+                                                                            .filter(|(_, l)| {
+                                                                                l.page_index
+                                                                                    == p_idx
+                                                                            })
+                                                                            .map(|(i, l)| {
+                                                                                (i, l.clone())
+                                                                            })
+                                                                            .collect::<Vec<_>>()
+                                                                    })
+                                                                },
+                                                                move |(i, l)| {
+                                                                    format!(
+                                                                        "link-{p_idx}-{i}-{:.1}-{:.1}",
+                                                                        l.x_pt, l.y_pt
+                                                                    )
+                                                                },
+                                                                move |item_sig, _| {
+                                                                    view()
+                                                                        .test_id(
+                                                                            "preview-link-hotspot",
+                                                                        )
+                                                                        .absolute()
+                                                                        .left(move || {
+                                                                            let (_, l) =
+                                                                                item_sig.get();
+                                                                            let p = page_sig.get();
+                                                                            let (dw, _) =
+                                                                                page_display_size_f32(
+                                                                                    &p,
+                                                                                    zoom_f32.get(),
+                                                                                    slide_mode
+                                                                                        .get(),
+                                                                                );
+                                                                            px(l.x_pt
+                                                                                / p.width_pt()
+                                                                                    .max(1.0)
+                                                                                * dw)
+                                                                        })
+                                                                        .top(move || {
+                                                                            let (_, l) =
+                                                                                item_sig.get();
+                                                                            let p = page_sig.get();
+                                                                            let (_, dh) =
+                                                                                page_display_size_f32(
+                                                                                    &p,
+                                                                                    zoom_f32.get(),
+                                                                                    slide_mode
+                                                                                        .get(),
+                                                                                );
+                                                                            px(l.y_pt
+                                                                                / p.height_pt()
+                                                                                    .max(1.0)
+                                                                                * dh)
+                                                                        })
+                                                                        .w(move || {
+                                                                            let (_, l) =
+                                                                                item_sig.get();
+                                                                            let p = page_sig.get();
+                                                                            let (dw, _) =
+                                                                                page_display_size_f32(
+                                                                                    &p,
+                                                                                    zoom_f32.get(),
+                                                                                    slide_mode
+                                                                                        .get(),
+                                                                                );
+                                                                            px((l.w_pt
+                                                                                / p.width_pt()
+                                                                                    .max(1.0)
+                                                                                * dw)
+                                                                            .max(4.0))
+                                                                        })
+                                                                        .h(move || {
+                                                                            let (_, l) =
+                                                                                item_sig.get();
+                                                                            let p = page_sig.get();
+                                                                            let (_, dh) =
+                                                                                page_display_size_f32(
+                                                                                    &p,
+                                                                                    zoom_f32.get(),
+                                                                                    slide_mode
+                                                                                        .get(),
+                                                                                );
+                                                                            px((l.h_pt
+                                                                                / p.height_pt()
+                                                                                    .max(1.0)
+                                                                                * dh)
+                                                                            .max(6.0))
+                                                                        })
+                                                                        .rounded(px(2.0))
+                                                                        .border_b_1()
+                                                                        .border_color(hsla(
+                                                                            214.0 / 360.0,
+                                                                            0.85,
+                                                                            0.55,
+                                                                            0.38,
+                                                                        ))
+                                                                        .bg(hsla(
+                                                                            214.0 / 360.0,
+                                                                            0.85,
+                                                                            0.55,
+                                                                            0.06,
+                                                                        ))
+                                                                },
+                                                            ))
+                                                    },
+                                                ))
                                                 // 2. Visual SyncTeX Jump Flash Cobalt Highlight Band
                                                 .child(when(
                                                     move || {
@@ -2526,6 +2930,8 @@ pub(crate) fn typst_popout_window_view(
         .child(render_preview_viewport_core(
             popout_sigs,
             on_click_sync,
+            |_| {},
+            |_, _, _| {},
             on_request_text_layers,
             on_save_paths,
             on_open_settings,

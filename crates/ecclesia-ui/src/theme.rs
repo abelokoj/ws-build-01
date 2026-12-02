@@ -20,9 +20,10 @@ pub use crate::scrollbar::{
 /// Default monospace code font stack with bundled hinted `Maple Mono NF` first.
 pub const DEFAULT_CODE_FONT_STACK: &str = "\"Maple Mono NF\", \"JetBrains Mono\", \"Cascadia Code\", \"SF Mono\", ui-monospace, monospace";
 
-/// Math-capable Unicode glyph font stack ensuring all 340+ Typst math symbols render cleanly on
-/// Windows (`Cambria Math` / `Segoe UI Symbol`), macOS (`STIX Two Math`), and Linux (`DejaVu Sans`).
-pub const DEFAULT_MATH_FONT_STACK: &str = "\"Cambria Math\", \"Segoe UI Symbol\", \"STIX Two Math\", \"DejaVu Sans\", \"Segoe UI\", sans-serif";
+/// Math-capable Unicode glyph font stack prioritizing bundled OFL `Fira Math` (`FiraMath-Regular.otf`)
+/// so all 580+ Typst math symbols render identically across Windows, macOS, and Linux, falling back
+/// to `Cambria Math`, `STIX Two Math`, and `DejaVu Sans`.
+pub const DEFAULT_MATH_FONT_STACK: &str = "\"Fira Math\", \"Cambria Math\", \"STIX Two Math\", \"Segoe UI Symbol\", \"DejaVu Sans\", \"Segoe UI\", sans-serif";
 
 /// Standard (WCAG AA) vs. High-Contrast (WCAG AAA) palette ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

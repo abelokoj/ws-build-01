@@ -2773,6 +2773,66 @@ pub fn extract_typst_color_swatches(source: &str) -> Vec<TypstColorSwatch> {
     swatches
 }
 
+/// Formats an updated `(r, g, b)` color preserving the original Typst literal's syntax style
+/// (`rgb("#rrggbb")`, `rgb(r, g, b)`, `luma(pct%)`, or `oklch(l%, c, hdeg)`).
+#[must_use]
+pub fn format_typst_color_literal(original_literal: &str, r: u8, g: u8, b: u8) -> String {
+    let trimmed = original_literal.trim();
+    if trimmed.starts_with("luma(") {
+        let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 2.55;
+        if trimmed.contains('%') {
+            return format!("luma({:.0}%)", luma.clamp(0.0, 100.0));
+        }
+        let byte = (luma * 2.55).round().clamp(0.0, 255.0) as u8;
+        return format!("luma({byte})");
+    }
+    if trimmed.starts_with("oklch(") {
+        let (l, c, h) = srgb_to_oklch(r, g, b);
+        return format!("oklch({:.1}%, {:.3}, {:.0}deg)", l * 100.0, c, h);
+    }
+    if trimmed.starts_with("rgb(") && !trimmed.contains('"') && !trimmed.contains('\'') {
+        if trimmed.contains('%') {
+            return format!(
+                "rgb({:.0}%, {:.0}%, {:.0}%)",
+                f32::from(r) / 2.55,
+                f32::from(g) / 2.55,
+                f32::from(b) / 2.55
+            );
+        }
+        return format!("rgb({r}, {g}, {b})");
+    }
+    format!("rgb(\"#{r:02x}{g:02x}{b:02x}\")")
+}
+
+fn srgb_to_oklch(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    fn to_linear(u: u8) -> f32 {
+        let c = f32::from(u) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let lr = to_linear(r);
+    let lg = to_linear(g);
+    let lb = to_linear(b);
+
+    let l_ = (0.412_221_46 * lr + 0.536_332_55 * lg + 0.051_445_995 * lb).cbrt();
+    let m_ = (0.211_903_5 * lr + 0.680_699_5 * lg + 0.107_396_96 * lb).cbrt();
+    let s_ = (0.088_302_46 * lr + 0.281_718_85 * lg + 0.629_978_7 * lb).cbrt();
+
+    let l = (0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_).clamp(0.0, 1.0);
+    let a = 1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_;
+    let bk = 0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_;
+
+    let c = (a * a + bk * bk).sqrt().max(0.0);
+    let mut h = bk.atan2(a).to_degrees();
+    if h < 0.0 {
+        h += 360.0;
+    }
+    (l, c, if c < 1e-4 { 0.0 } else { h })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

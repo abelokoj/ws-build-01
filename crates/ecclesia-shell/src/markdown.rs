@@ -3,7 +3,10 @@
 
 use ecclesia_ui::controls::{ButtonVariant, action_button};
 use ecclesia_ui::icons::{Icon, icon_view};
-use nsh_base::{MarkdownOptions, TextViewCodeAction, TextViewTaskPressEvent, text_view, theme};
+use nsh_base::{
+    MarkdownOptions, TextViewCodeAction, TextViewContextMenuSelectEvent, TextViewMenuItem,
+    TextViewTaskPressEvent, text_view, theme,
+};
 use nsh_core::prelude::*;
 
 /// Starter Markdown showcase demonstrating GFM tables, interactive tasks, alerts, code, and math.
@@ -234,13 +237,26 @@ pub(crate) fn markdown_preview_pane(
                 )),
         )
         .child(
-            scroll().flex_1().child(
+            scroll().smooth_wheel(true).flex_1().child(
                 view().p_5().flex_col().child(
                     text_view()
                         .markdown(move || Some(SharedString::from(markdown_source.get())))
                         .options(MarkdownOptions::default())
                         .selectable(true)
                         .code_block_actions(vec![TextViewCodeAction::new("copy")])
+                        .context_menu(vec![
+                            TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+                            TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+                            TextViewMenuItem::new(TextViewMenuItem::COPY),
+                            TextViewMenuItem::new("copyMarkdown")
+                                .with_label("Copy Markdown Source"),
+                        ])
+                        .on_context_menu_select(move |ev: &TextViewContextMenuSelectEvent| {
+                            if ev.id.as_str() == "copyMarkdown" {
+                                let src = markdown_source.get_untracked();
+                                drop(set_clipboard(src));
+                            }
+                        })
                         .on_task_press(move |ev: &TextViewTaskPressEvent| {
                             on_toggle_task(ev.index, ev.checked);
                         }),

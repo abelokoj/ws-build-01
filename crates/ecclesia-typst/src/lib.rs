@@ -29,6 +29,7 @@ pub mod config;
 pub mod dark_mode;
 pub mod editing;
 pub mod export;
+pub mod in_process;
 pub mod lsp_client;
 pub mod math_conceal;
 pub mod pdf_text;
@@ -73,6 +74,12 @@ pub use export::{
     ExportOptions, PdfStandard, QueryFormat, TinymistCommand, build_compile_args,
     build_compile_args_with_options,
 };
+pub use in_process::{
+    DEFAULT_PREVIEW_PIXEL_PER_PT, EcclesiaTypstWorld, InProcessCompileOutput, InProcessHtmlOutput,
+    InProcessJump, InProcessTypstBackend, InProcessTypstSession, MAX_RENDER_PIXEL_PER_PT,
+    MIN_RENDER_PIXEL_PER_PT, PreviewLinkHotspot, PreviewLinkTarget,
+    html_document_to_preview_markdown, link_hotspot_page_rect, list_in_process_typst_fonts,
+};
 pub use lsp_client::{
     LspCodeAction, LspColorInfo, LspCompileStatus, LspCompletionItem, LspDiagnosticItem,
     LspDocumentLink, LspDocumentSymbol, LspFoldingRange, LspHoverInfo, LspInlayHint, LspLocation,
@@ -83,8 +90,9 @@ pub use lsp_client::{
 pub use math_conceal::{
     CustomMathSymbol, MathConcealConfig, MathConcealMode, MathConcealSpan, MathSpanStyle,
     MathSymCategory, TypstColorSwatch, compute_math_conceals, extract_typst_color_swatches,
-    filter_conceals_for_active_lines, lookup_math_symbol, math_symbol_count, to_blackboard_bold,
-    to_calligraphic, to_fraktur, to_unicode_subscript, to_unicode_superscript,
+    filter_conceals_for_active_lines, format_typst_color_literal, lookup_math_symbol,
+    math_symbol_count, to_blackboard_bold, to_calligraphic, to_fraktur, to_unicode_subscript,
+    to_unicode_superscript,
 };
 pub use pdf_text::{
     PageTextLayer, SelectionHighlightRect, TextRun, extract_typst_pdf_text_layers,

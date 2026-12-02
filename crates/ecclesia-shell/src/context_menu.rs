@@ -300,6 +300,29 @@ pub(crate) fn editor_context_menu_view(
                                                 ));
                                             },
                                         ))
+                                        .child(menu_item("Rename Symbol", "Shift+F2", move || {
+                                            on_action(ContextMenuAction::ShellCmd(
+                                                CommandId::TypstRenameSymbol,
+                                            ));
+                                        }))
+                                        .child(menu_item(
+                                            "Find All References",
+                                            "Shift+F12",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstFindReferences,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Pick Color Literal",
+                                            "Ctrl+Alt+C",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstPickColor,
+                                                ));
+                                            },
+                                        ))
                                         .child(menu_item("Add Review Comment", "", move || {
                                             on_action(ContextMenuAction::ShellCmd(
                                                 CommandId::TypstAddReviewComment,

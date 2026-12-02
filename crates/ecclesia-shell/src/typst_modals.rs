@@ -20,8 +20,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ecclesia_typst::{
-    ExportFormat, ExportOptions, LspCodeAction, LspColorInfo, LspHoverInfo,
-    generate_typst_matrix_snippet, read_png_dimensions, read_svg_dimensions_pt,
+    ExportFormat, ExportOptions, LspCodeAction, LspColorInfo, LspHoverInfo, LspSignatureHelp,
+    format_typst_color_literal, generate_typst_matrix_snippet, read_png_dimensions,
+    read_svg_dimensions_pt,
 };
 use ecclesia_ui::controls::{ButtonVariant, action_button, keycap, pill_badge};
 use ecclesia_ui::icons::{Icon, icon_view};
@@ -2047,6 +2048,701 @@ fn toggle_option_row(
         )
 }
 
+// =============================================================================
+// 7. Rename Symbol Modal (`Shift+F2` -> `textDocument/rename`)
+// =============================================================================
+
+/// Reactive state backing [`rename_symbol_modal_view`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RenameSymbolState {
+    /// Whether the Rename Symbol modal is currently open.
+    pub open: bool,
+    /// Original symbol identifier under the caret.
+    pub original_name: String,
+    /// User-edited replacement identifier.
+    pub new_name: String,
+    /// 0-based line where rename was triggered.
+    pub line: u32,
+    /// 0-based UTF-16 column where rename was triggered.
+    pub col: u32,
+}
+
+/// Compact modal for renaming a Typst symbol across the active document or workspace via LSP.
+pub(crate) fn rename_symbol_modal_view(
+    state: Signal<RenameSymbolState>,
+    on_submit: impl Fn(String) + Copy + 'static,
+    on_close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    bind_escape_close(on_close);
+    let submit_now = move || {
+        let next = state.with_untracked(|s| s.new_name.trim().to_owned());
+        if !next.is_empty() {
+            on_submit(next);
+        }
+    };
+
+    view()
+        .test_id("rename-symbol-modal")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0.0, 0.0, 0.0, 0.36))
+        .child(dismiss_backdrop("Dismiss Rename Symbol Modal", on_close))
+        .child(
+            view()
+                .w(px(380.0))
+                .p_4()
+                .gap_3()
+                .rounded(px(12.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(icon_view(Icon::Type, 14.0))
+                        .child(
+                            text("Rename Symbol")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(view().flex_1())
+                        .child(keycap("Shift+F2")),
+                )
+                .child(
+                    text(move || {
+                        let orig = state.with(|s| s.original_name.clone());
+                        format!("Rename `{orig}` across workspace (Tinymist LSP + buffer)")
+                    })
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    input()
+                        .test_id("rename-symbol-input")
+                        .value(move || state.with(|s| s.new_name.clone()))
+                        .on_change(move |v: &str| {
+                            state.update(|s| s.new_name = v.to_owned());
+                        })
+                        .on_submit(move |_: &str| submit_now())
+                        .placeholder("New symbol name")
+                        .placeholder_color(|| color(theme().muted_foreground))
+                        .caret_color(|| color(theme().primary))
+                        .auto_focus(true)
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(move || theme().background)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .text_sm()
+                        .font_family(DEFAULT_CODE_FONT_STACK)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(action_button("Cancel", ButtonVariant::Ghost, on_close))
+                        .child(action_button("Rename", ButtonVariant::Primary, submit_now)),
+                ),
+        )
+}
+
+// =============================================================================
+// 8. Find All References Popover (`Shift+F12` -> `textDocument/references`)
+// =============================================================================
+
+/// One clickable symbol reference row displayed in [`references_popover_view`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceItem {
+    /// Target file path on disk (or empty when referring to an unsaved buffer).
+    pub filepath: Option<PathBuf>,
+    /// Short display filename (e.g. `"paper.typ"`).
+    pub file_label: String,
+    /// 0-based start line.
+    pub line: u32,
+    /// 0-based UTF-16 start column.
+    pub col: u32,
+    /// Trimmed source line preview snippet.
+    pub preview_line: String,
+}
+
+/// Reactive state backing [`references_popover_view`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReferencesPopoverState {
+    /// Whether the Find All References popover is visible.
+    pub open: bool,
+    /// Queried symbol name shown in the header.
+    pub symbol_name: String,
+    /// Returned reference entries.
+    pub items: Vec<ReferenceItem>,
+    /// Highlighted keyboard selection index.
+    pub selected_idx: usize,
+}
+
+/// Floating Find All References list popover with keyboard Up/Down/Enter/Esc navigation.
+pub(crate) fn references_popover_view(
+    state: Signal<ReferencesPopoverState>,
+    on_select: impl Fn(ReferenceItem) + Copy + 'static,
+    on_close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    bind_escape_close(on_close);
+    let key_opts = KeyOptions {
+        scope: KeyScope::App,
+        when: When::Always,
+        repeat: false,
+        pass_through: false,
+        for_focus: false,
+        over_focused: OverFocused::Always,
+    };
+    on_key_with("down", key_opts, move |_| {
+        state.update(|s| {
+            if !s.items.is_empty() {
+                s.selected_idx = (s.selected_idx + 1) % s.items.len();
+            }
+        });
+    });
+    on_key_with("up", key_opts, move |_| {
+        state.update(|s| {
+            if !s.items.is_empty() {
+                s.selected_idx = s.selected_idx.checked_sub(1).unwrap_or(s.items.len() - 1);
+            }
+        });
+    });
+    on_key_with("enter", key_opts, move |_| {
+        let picked = state.with_untracked(|s| s.items.get(s.selected_idx).cloned());
+        if let Some(item) = picked {
+            on_select(item);
+        }
+    });
+
+    view()
+        .test_id("references-popover")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0.0, 0.0, 0.0, 0.28))
+        .child(dismiss_backdrop("Dismiss References Popover", on_close))
+        .child(
+            view()
+                .w(px(520.0))
+                .max_h(px(420.0))
+                .p_3()
+                .gap_2()
+                .rounded(px(12.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(move || theme().border)
+                        .child(icon_view(Icon::Search, 14.0))
+                        .child(
+                            text(move || {
+                                state.with(|s| {
+                                    format!(
+                                        "References for `{}` ({})",
+                                        s.symbol_name,
+                                        s.items.len()
+                                    )
+                                })
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                        )
+                        .child(view().flex_1())
+                        .child(keycap("Shift+F12"))
+                        .child(action_button("Close", ButtonVariant::Ghost, on_close)),
+                )
+                .child(when(
+                    move || state.with(|s| s.items.is_empty()),
+                    move || {
+                        text("No references found at cursor.")
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground)
+                    },
+                ))
+                .child(scroll().smooth_wheel(true).flex_1().child(
+                    view().flex_col().gap_1().child(each(
+                        move || {
+                            state.with(|s| s.items.iter().cloned().enumerate().collect::<Vec<_>>())
+                        },
+                        |(idx, item)| {
+                            format!("{idx}-{}-{}:{}", item.file_label, item.line, item.col)
+                        },
+                        move |row_sig, _| {
+                            let (idx, item) = row_sig.get_untracked();
+                            let item_click = item.clone();
+                            button()
+                                .on_press(move || on_select(item_click.clone()))
+                                .selected(move || state.with(|s| s.selected_idx == idx))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .flex_col()
+                                .items_start()
+                                .gap(px(2.0))
+                                .hover(|s| s.bg(move || theme().accent))
+                                .selected_style(|s| {
+                                    s.bg(move || theme().secondary)
+                                        .border_1()
+                                        .border_color(move || theme().primary)
+                                })
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            text(format!(
+                                                "{}:{}:{}",
+                                                item.file_label,
+                                                item.line + 1,
+                                                item.col + 1
+                                            ))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().primary),
+                                        )
+                                        .child(view().flex_1()),
+                                )
+                                .child(
+                                    text(item.preview_line.clone())
+                                        .text_xs()
+                                        .font_family(DEFAULT_CODE_FONT_STACK)
+                                        .text_color(move || theme().foreground),
+                                )
+                        },
+                    )),
+                )),
+        )
+}
+
+// =============================================================================
+// 9. Signature Help Parameter Tooltip (`(...)` / `Ctrl+Shift+Space`)
+// =============================================================================
+
+/// Reactive state backing [`signature_help_tooltip_view`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignatureHelpState {
+    /// Whether the floating parameter hint bar is visible.
+    pub open: bool,
+    /// Parsed signature help payload from Tinymist LSP or offline Typst docs.
+    pub help: LspSignatureHelp,
+}
+
+/// Compact non-blocking floating signature help tooltip bar displayed above the active editor.
+pub(crate) fn signature_help_tooltip_view(
+    state: Signal<SignatureHelpState>,
+    on_close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .test_id("signature-help-tooltip")
+        .absolute()
+        .top(px(82.0))
+        .left(px(96.0))
+        .max_w(px(540.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .bg(move || theme().popover)
+        .border_1()
+        .border_color(move || theme().primary)
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(pill_badge("fn"))
+                .child(
+                    text(move || {
+                        state.with(|s| {
+                            let sig = s
+                                .help
+                                .signatures
+                                .get(s.help.active_signature as usize)
+                                .or_else(|| s.help.signatures.first());
+                            sig.map_or_else(String::new, |si| si.label.clone())
+                        })
+                    })
+                    .text_xs()
+                    .font_family(DEFAULT_CODE_FONT_STACK)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground)
+                    .flex_1(),
+                )
+                .child(
+                    button()
+                        .accessibility_label("Dismiss Signature Help")
+                        .on_press(on_close)
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(move || theme().accent))
+                        .child(icon_view(Icon::Close, 11.0)),
+                ),
+        )
+        .child(when(
+            move || {
+                state.with(|s| {
+                    s.help
+                        .signatures
+                        .get(s.help.active_signature as usize)
+                        .or_else(|| s.help.signatures.first())
+                        .is_some_and(|si| !si.parameters.is_empty() || si.documentation.is_some())
+                })
+            },
+            move || {
+                text(move || {
+                    state.with(|s| {
+                        let Some(sig) = s
+                            .help
+                            .signatures
+                            .get(s.help.active_signature as usize)
+                            .or_else(|| s.help.signatures.first())
+                        else {
+                            return String::new();
+                        };
+                        let active_idx =
+                            sig.active_parameter.unwrap_or(s.help.active_parameter) as usize;
+                        let active_param = sig
+                            .parameters
+                            .get(active_idx)
+                            .map(|p| format!("Active param: {}", p.label));
+                        match (active_param, sig.documentation.as_deref()) {
+                            (Some(p), Some(doc)) => format!("{p} — {doc}"),
+                            (Some(p), None) => p,
+                            (None, Some(doc)) => doc.to_owned(),
+                            (None, None) => String::new(),
+                        }
+                    })
+                })
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground)
+            },
+        ))
+}
+
+// =============================================================================
+// 10. Interactive Typst Color Picker Popover (`rgb` / `luma` / `oklch`)
+// =============================================================================
+
+/// Curated 24-color academic & design swatch palette offered inside [`color_picker_popover_view`].
+const COLOR_PICKER_SWATCHES: [(&str, u8, u8, u8); 24] = [
+    ("Ink", 18, 24, 38),
+    ("Slate", 71, 85, 105),
+    ("Stone", 120, 113, 108),
+    ("Paper", 248, 250, 252),
+    ("Crimson", 220, 38, 38),
+    ("Rose", 225, 29, 72),
+    ("Coral", 249, 115, 22),
+    ("Amber", 217, 119, 6),
+    ("Gold", 234, 179, 8),
+    ("Lime", 101, 163, 13),
+    ("Emerald", 16, 185, 129),
+    ("Teal", 13, 148, 136),
+    ("Cyan", 8, 145, 178),
+    ("Sky", 2, 132, 199),
+    ("Cobalt", 37, 99, 235),
+    ("Indigo", 79, 70, 229),
+    ("Violet", 124, 58, 237),
+    ("Purple", 147, 51, 234),
+    ("Fuchsia", 192, 38, 211),
+    ("Navy", 30, 58, 138),
+    ("Forest", 20, 83, 45),
+    ("Burgundy", 136, 19, 55),
+    ("Espresso", 69, 26, 3),
+    ("Silver", 203, 213, 225),
+];
+
+/// Reactive state backing [`color_picker_popover_view`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ColorPickerState {
+    /// Whether the interactive color picker popover is currently open.
+    pub open: bool,
+    /// Anchor X coordinate in root window points.
+    pub x: f32,
+    /// Anchor Y coordinate in root window points.
+    pub y: f32,
+    /// Exact byte span `[byte_start, byte_end)` of the color literal in the active buffer.
+    pub byte_start: usize,
+    /// Exclusive UTF-8 byte offset of the color literal in the active buffer.
+    pub byte_end: usize,
+    /// Original Typst literal text (e.g. `rgb("#2563eb")` or `oklch(62%, 0.19, 255deg)`).
+    pub original_literal: String,
+    /// Original RGB triple shown for comparison.
+    pub orig_rgb: (u8, u8, u8),
+    /// Currently selected RGB channels.
+    pub r: u8,
+    /// Green channel (`0..=255`).
+    pub g: u8,
+    /// Blue channel (`0..=255`).
+    pub b: u8,
+    /// Editable `#rrggbb` hex input string.
+    pub hex_input: String,
+}
+
+impl ColorPickerState {
+    /// Returns the formatted Typst color literal preserving the original syntax style.
+    #[must_use]
+    pub fn formatted_literal(&self) -> String {
+        format_typst_color_literal(&self.original_literal, self.r, self.g, self.b)
+    }
+
+    /// Parses `#rrggbb` or `rrggbb` and updates `r`, `g`, `b` when valid.
+    pub fn apply_hex_text(&mut self, raw: &str) {
+        self.hex_input = raw.to_owned();
+        let trimmed = raw.trim().trim_start_matches('#');
+        if trimmed.len() == 6
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&trimmed[0..2], 16),
+                u8::from_str_radix(&trimmed[2..4], 16),
+                u8::from_str_radix(&trimmed[4..6], 16),
+            )
+        {
+            self.r = r;
+            self.g = g;
+            self.b = b;
+        }
+    }
+
+    /// Sets `(r, g, b)` and synchronizes `hex_input`.
+    pub fn set_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.r = r;
+        self.g = g;
+        self.b = b;
+        self.hex_input = format!("#{r:02x}{g:02x}{b:02x}");
+    }
+}
+
+/// Interactive Typst color picker popover editing `rgb(...)`, `luma(...)`, and `oklch(...)`
+/// literals in-place with curated swatches, RGB channel steppers, and live hex editing.
+pub(crate) fn color_picker_popover_view(
+    state: Signal<ColorPickerState>,
+    on_apply: impl Fn(usize, usize, String) + Copy + 'static,
+    on_close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    bind_escape_close(on_close);
+    let snap = state.get_untracked();
+    let left_x = snap.x.clamp(24.0, 760.0);
+    let top_y = snap.y.clamp(56.0, 340.0);
+
+    let commit = move || {
+        let (bs, be, replacement) =
+            state.with_untracked(|s| (s.byte_start, s.byte_end, s.formatted_literal()));
+        on_apply(bs, be, replacement);
+    };
+
+    let mut palette_rows = view().flex_col().gap(px(4.0));
+    for chunk in COLOR_PICKER_SWATCHES.chunks(8) {
+        let mut row = view().flex_row().gap(px(4.0));
+        for &(name, r, g, b) in chunk {
+            let swatch_rgba = Rgba {
+                r: f32::from(r) / 255.0,
+                g: f32::from(g) / 255.0,
+                b: f32::from(b) / 255.0,
+                a: 1.0,
+            };
+            row = row.child(
+                button()
+                    .accessibility_label(format!("Select {name} (#{r:02x}{g:02x}{b:02x})"))
+                    .on_press(move || {
+                        state.update(|s| s.set_rgb(r, g, b));
+                    })
+                    .w(px(30.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .bg(swatch_rgba)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .hover(|s| s.opacity(0.85)),
+            );
+        }
+        palette_rows = palette_rows.child(row);
+    }
+
+    let channel_row = move |label: &'static str, channel_idx: u8| {
+        let get_val = move || {
+            state.with(|s| match channel_idx {
+                0 => s.r,
+                1 => s.g,
+                _ => s.b,
+            })
+        };
+        let nudge = move |delta: i16| {
+            state.update(|s| {
+                let cur = match channel_idx {
+                    0 => s.r,
+                    1 => s.g,
+                    _ => s.b,
+                };
+                let next = (i16::from(cur) + delta).clamp(0, 255) as u8;
+                match channel_idx {
+                    0 => s.set_rgb(next, s.g, s.b),
+                    1 => s.set_rgb(s.r, next, s.b),
+                    _ => s.set_rgb(s.r, s.g, next),
+                }
+            });
+        };
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                text(label)
+                    .w(px(16.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(stepper_button("-16", "Decrease channel by 16", move || {
+                nudge(-16);
+            }))
+            .child(stepper_button("-", "Decrease channel by 1", move || {
+                nudge(-1);
+            }))
+            .child(
+                text(move || format!("{:3}", get_val()))
+                    .w(px(34.0))
+                    .text_xs()
+                    .font_family(DEFAULT_CODE_FONT_STACK)
+                    .text_color(move || theme().foreground),
+            )
+            .child(stepper_button("+", "Increase channel by 1", move || {
+                nudge(1);
+            }))
+            .child(stepper_button("+16", "Increase channel by 16", move || {
+                nudge(16);
+            }))
+    };
+
+    view()
+        .test_id("typst-color-picker-popover")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .child(dismiss_backdrop("Dismiss Color Picker", on_close))
+        .child(
+            view()
+                .absolute()
+                .left(px(left_x))
+                .top(px(top_y))
+                .w(px(304.0))
+                .p_3()
+                .gap_2()
+                .rounded(px(12.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            view()
+                                .w(px(28.0))
+                                .h(px(20.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || {
+                                    state.with(|s| Rgba {
+                                        r: f32::from(s.r) / 255.0,
+                                        g: f32::from(s.g) / 255.0,
+                                        b: f32::from(s.b) / 255.0,
+                                        a: 1.0,
+                                    })
+                                }),
+                        )
+                        .child(
+                            text(move || state.with(ColorPickerState::formatted_literal))
+                                .text_xs()
+                                .font_family(DEFAULT_CODE_FONT_STACK)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground)
+                                .flex_1(),
+                        ),
+                )
+                .child(palette_rows)
+                .child(channel_row("R", 0))
+                .child(channel_row("G", 1))
+                .child(channel_row("B", 2))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text("Hex")
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            input()
+                                .test_id("color-picker-hex-input")
+                                .value(move || state.with(|s| s.hex_input.clone()))
+                                .on_change(move |v: &str| {
+                                    state.update(|s| s.apply_hex_text(v));
+                                })
+                                .on_submit(move |_: &str| commit())
+                                .placeholder("#2563eb")
+                                .placeholder_color(|| color(theme().muted_foreground))
+                                .caret_color(|| color(theme().primary))
+                                .flex_1()
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(move || theme().background)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .text_xs()
+                                .font_family(DEFAULT_CODE_FONT_STACK)
+                                .text_color(move || theme().foreground),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(action_button("Cancel", ButtonVariant::Ghost, on_close))
+                        .child(action_button("Apply", ButtonVariant::Primary, commit)),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2110,5 +2806,27 @@ mod tests {
 
         let gif = b"GIF89a\x40\x01\xF0\x00";
         assert_eq!(read_gif_dimensions(gif), Some((320, 240)));
+    }
+
+    #[test]
+    fn color_picker_preserves_rgb_luma_and_oklch_formats() {
+        let mut st = ColorPickerState {
+            original_literal: "rgb(\"#2563eb\")".to_owned(),
+            ..Default::default()
+        };
+        st.apply_hex_text("#10b981");
+        assert_eq!((st.r, st.g, st.b), (0x10, 0xb9, 0x81));
+        assert_eq!(st.formatted_literal(), "rgb(\"#10b981\")");
+
+        st.original_literal = "rgb(10, 20, 30)".to_owned();
+        assert_eq!(st.formatted_literal(), "rgb(16, 185, 129)");
+
+        st.original_literal = "luma(50%)".to_owned();
+        assert!(st.formatted_literal().starts_with("luma("));
+        assert!(st.formatted_literal().ends_with("%)"));
+
+        st.original_literal = "oklch(60%, 0.15, 220deg)".to_owned();
+        assert!(st.formatted_literal().starts_with("oklch("));
+        assert!(st.formatted_literal().ends_with("deg)"));
     }
 }

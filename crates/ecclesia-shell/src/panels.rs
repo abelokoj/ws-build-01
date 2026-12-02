@@ -252,6 +252,9 @@ fn explorer_panel(
 
     let new_file_open = signal(false);
     let new_file_name = signal(String::new());
+    let rename_target: Signal<Option<PathBuf>> = signal(None);
+    let rename_input: Signal<String> = signal(String::new());
+    let delete_confirm_target: Signal<Option<PathBuf>> = signal(None);
 
     let active_main_typst = computed(move || resolve_explorer_main_typst_path(&cx_main));
 
@@ -447,12 +450,23 @@ fn explorer_panel(
                 let path_for_main_badge = row.path.clone();
                 let path_for_pin_selected = row.path.clone();
                 let path_for_pin_click = row.path.clone();
+                let path_for_rename_check = row.path.clone();
+                let path_for_rename_btn = row.path.clone();
+                let path_for_rename_submit = row.path.clone();
+                let path_for_del_check = row.path.clone();
+                let path_for_del_btn = row.path.clone();
+                let path_for_del_exec = row.path.clone();
                 let name_for_click = row.name.clone();
+                let name_for_rename_init = row.name.clone();
                 let name_for_pin_a11y = row.name.clone();
+                let name_for_ren_a11y = row.name.clone();
+                let name_for_del_a11y = row.name.clone();
                 let is_dir = row.is_dir;
                 let is_typst_file = !is_dir && is_typst_file_path(&row.path);
                 let cx_open = cx;
                 let cx_pin = cx;
+                let cx_ren = cx;
+                let cx_del = cx;
 
                 let is_main_typst = move || {
                     is_typst_file
@@ -529,11 +543,15 @@ fn explorer_panel(
 
                 view()
                     .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(main_row_btn)
-                    .child(when(
+                    .flex_col()
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(main_row_btn)
+                            .child(when(
                         move || is_typst_file,
                         move || {
                             let path_for_pin = path_for_pin_click.clone();
@@ -598,6 +616,241 @@ fn explorer_panel(
                                     s.outline(px(2.0)).outline_color(move || theme().ring)
                                 })
                                 .child(icon_view(Icon::Pin, 11.0))
+                        },
+                    ))
+                    .child(
+                        button()
+                            .accessibility_label(format!("Rename {name_for_ren_a11y}"))
+                            .on_press(move || {
+                                delete_confirm_target.set(None);
+                                let already = rename_target
+                                    .with_untracked(|t| t.as_ref() == Some(&path_for_rename_btn));
+                                if already {
+                                    rename_target.set(None);
+                                } else {
+                                    rename_input.set(name_for_rename_init.clone());
+                                    rename_target.set(Some(path_for_rename_btn.clone()));
+                                }
+                            })
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(move || theme().accent))
+                            .child(icon_view(Icon::Type, 10.5)),
+                    )
+                    .child(
+                        button()
+                            .accessibility_label(format!("Delete {name_for_del_a11y}"))
+                            .on_press(move || {
+                                rename_target.set(None);
+                                let already = delete_confirm_target
+                                    .with_untracked(|t| t.as_ref() == Some(&path_for_del_btn));
+                                if already {
+                                    delete_confirm_target.set(None);
+                                } else {
+                                    delete_confirm_target.set(Some(path_for_del_btn.clone()));
+                                }
+                            })
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(move || theme().destructive))
+                            .child(icon_view(Icon::Trash, 10.5)),
+                    )
+                    )
+                    .child(when(
+                        move || {
+                            rename_target
+                                .with(|t| t.as_ref() == Some(&path_for_rename_check))
+                        },
+                        move || {
+                            let old_path = path_for_rename_submit.clone();
+                            let commit_rename = move || {
+                                let next_name = rename_input.get_untracked().trim().to_owned();
+                                if next_name.is_empty()
+                                    || next_name.contains('/')
+                                    || next_name.contains('\\')
+                                    || next_name == "."
+                                    || next_name == ".."
+                                {
+                                    cx_ren.toast_status.set(SharedString::from(
+                                        "Enter a valid single filename (no path separators)",
+                                    ));
+                                    return;
+                                }
+                                let Some(parent) = old_path.parent() else {
+                                    return;
+                                };
+                                let new_path = parent.join(&next_name);
+                                if new_path == old_path {
+                                    rename_target.set(None);
+                                    return;
+                                }
+                                if new_path.exists() {
+                                    cx_ren.toast_status.set(SharedString::from(format!(
+                                        "Target already exists: {next_name}"
+                                    )));
+                                    return;
+                                }
+                                // Fire LSP `workspace/willRenameFiles` BEFORE renaming on disk so
+                                // Tinymist can update `#import` / `#include` paths automatically.
+                                let lsp_edits = cx_ren.services.with(|s| {
+                                    s.request_will_rename_workspace_file(&old_path, &new_path)
+                                });
+                                if let Err(err) = std::fs::rename(&old_path, &new_path) {
+                                    cx_ren.toast_status.set(SharedString::from(format!(
+                                        "Rename failed: {err}"
+                                    )));
+                                    return;
+                                }
+                                let mut updated_imports = 0usize;
+                                for (uri, edits) in lsp_edits {
+                                    if let Some(target_file) =
+                                        crate::file_drop::parse_file_uri(&uri)
+                                        && let Ok(raw) = std::fs::read_to_string(&target_file)
+                                    {
+                                        let patched =
+                                            ecclesia_typst::apply_lsp_text_edits(&raw, &edits);
+                                        if patched != raw
+                                            && std::fs::write(&target_file, &patched).is_ok()
+                                        {
+                                            updated_imports += 1;
+                                        }
+                                    }
+                                }
+                                // Update any open tab pointing to `old_path`.
+                                let old_path_str = old_path.to_string_lossy().into_owned();
+                                let new_path_str = new_path.to_string_lossy().into_owned();
+                                cx_ren.wb.update(|w| {
+                                    for tab in &mut w.tabs {
+                                        if let TabKind::File {
+                                            path: Some(existing),
+                                        } = &mut tab.kind
+                                            && (*existing == old_path_str
+                                                || Path::new(existing.as_str())
+                                                    == old_path.as_path())
+                                        {
+                                            *existing = new_path_str.clone();
+                                            tab.title = next_name.clone();
+                                        }
+                                    }
+                                });
+                                // Update pinned_main if the renamed file was pinned.
+                                let mut updated_pin = None;
+                                cx_ren.services.with_mut(|mut s| {
+                                    if s.pinned_main.as_deref() == Some(old_path.as_path()) {
+                                        s.pinned_main = Some(new_path.clone());
+                                        updated_pin = Some(s.relative_display_path(&new_path));
+                                    }
+                                });
+                                if let Some(rel) = updated_pin {
+                                    cx_ren.typst_studio.pinned_main.set(Some(rel));
+                                }
+                                rename_target.set(None);
+                                cx_ren.workspace_root_rev.update(|r| *r += 1);
+                                let msg = if updated_imports > 0 {
+                                    format!(
+                                        "Renamed to {next_name} (updated {updated_imports} import file(s) via Tinymist)"
+                                    )
+                                } else {
+                                    format!("Renamed to {next_name}")
+                                };
+                                cx_ren.toast_status.set(SharedString::from(msg));
+                            };
+                            view()
+                                .test_id("explorer-inline-rename")
+                                .w_full()
+                                .mt(px(2.0))
+                                .p(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(move || theme().background)
+                                .border_1()
+                                .border_color(move || theme().primary)
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    input()
+                                        .value(move || rename_input.get())
+                                        .on_change(move |v: &str| rename_input.set(v.to_owned()))
+                                        .on_submit({
+                                            let commit_submit = commit_rename.clone();
+                                            move |_: &str| commit_submit()
+                                        })
+                                        .auto_focus(true)
+                                        .flex_1()
+                                        .h(px(22.0))
+                                        .px(px(6.0))
+                                        .text_xs()
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(action_button("Save", ButtonVariant::Primary, commit_rename))
+                                .child(action_button("Esc", ButtonVariant::Ghost, move || {
+                                    rename_target.set(None);
+                                }))
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            delete_confirm_target
+                                .with(|t| t.as_ref() == Some(&path_for_del_check))
+                        },
+                        move || {
+                            let del_path = path_for_del_exec.clone();
+                            view()
+                                .test_id("explorer-inline-delete-confirm")
+                                .w_full()
+                                .mt(px(2.0))
+                                .p(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(move || theme().background)
+                                .border_1()
+                                .border_color(move || theme().destructive)
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    text("Delete?")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().destructive)
+                                        .flex_1(),
+                                )
+                                .child(action_button("Yes", ButtonVariant::Primary, move || {
+                                    let res = if del_path.is_dir() {
+                                        std::fs::remove_dir(&del_path)
+                                    } else {
+                                        std::fs::remove_file(&del_path)
+                                    };
+                                    match res {
+                                        Ok(()) => {
+                                            delete_confirm_target.set(None);
+                                            cx_del.workspace_root_rev.update(|r| *r += 1);
+                                            cx_del.toast_status.set(SharedString::from(format!(
+                                                "Deleted {}",
+                                                del_path
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("entry")
+                                            )));
+                                        }
+                                        Err(err) => {
+                                            delete_confirm_target.set(None);
+                                            cx_del.toast_status.set(SharedString::from(format!(
+                                                "Delete failed: {err}"
+                                            )));
+                                        }
+                                    }
+                                }))
+                                .child(action_button("No", ButtonVariant::Ghost, move || {
+                                    delete_confirm_target.set(None);
+                                }))
                         },
                     ))
             },

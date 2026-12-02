@@ -65,6 +65,8 @@ Source: "Assets\fonts\MapleMono-NF-Bold.ttf"; DestDir: "{app}\fonts"; Flags: ign
 Source: "Assets\fonts\MapleMono-NF-Italic.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
 Source: "Assets\fonts\MapleMono-NF-BoldItalic.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
 Source: "Assets\fonts\MapleMono-OFL.txt"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "Assets\fonts\FiraMath-Regular.otf"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "Assets\fonts\FiraMath-OFL.txt"; DestDir: "{app}\fonts"; Flags: ignoreversion
 Source: "dist\EcclesiaShellExt.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]

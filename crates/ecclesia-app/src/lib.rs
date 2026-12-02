@@ -28,6 +28,10 @@ pub const BUNDLED_CODE_FONT_FILES: [&str; 4] = [
     "MapleMono-NF-BoldItalic.ttf",
 ];
 
+/// Bundled OFL-1.1 OpenType Math font (`~175 KB`) guaranteeing consistent inline math conceal glyphs
+/// across Windows, macOS, and Linux.
+pub const BUNDLED_MATH_FONT_FILE: &str = "FiraMath-Regular.otf";
+
 const MAIN_WINDOW_SIZE: (f32, f32) = (1360.0, 860.0);
 
 static LAUNCH_CONFIG: RwLock<Option<ShellLaunchConfig>> = RwLock::new(None);
@@ -60,13 +64,26 @@ fn register_bundled_code_fonts() {
     let Some(fonts_dir) = find_bundled_fonts_dir() else {
         return;
     };
-    // Load only the primary Regular face (~2.3 MB) instead of all 4 faces (~9.3 MB × 3 DirectWrite/GDI
-    // session copies ≈ 28 MB RAM). DirectWrite synthesizes crisp bold/italic weights automatically.
+    // Load only the primary Regular code face (~2.3 MB) plus compact FiraMath-Regular (~175 KB)
+    // instead of all 4 Maple faces (~9.3 MB × 3 DirectWrite/GDI copies). DirectWrite synthesizes
+    // crisp bold/italic weights automatically while Fira Math guarantees identical math glyphs.
     let regular_path = fonts_dir.join(BUNDLED_CODE_FONT_FILES[0]);
+    let math_path = fonts_dir.join(BUNDLED_MATH_FONT_FILE);
     spawn(async move {
-        let loaded = blocking(move || std::fs::read(&regular_path).ok()).await;
-        if let Ok(Some(bytes)) = loaded {
-            let _ = register_font(bytes).await;
+        let loaded = blocking(move || {
+            (
+                std::fs::read(&regular_path).ok(),
+                std::fs::read(&math_path).ok(),
+            )
+        })
+        .await;
+        if let Ok((code_bytes, math_bytes)) = loaded {
+            if let Some(bytes) = code_bytes {
+                let _ = register_font(bytes).await;
+            }
+            if let Some(bytes) = math_bytes {
+                let _ = register_font(bytes).await;
+            }
         }
     });
 }
@@ -86,7 +103,7 @@ fn native(registry: &mut Registry) {
 
 /// Root application component rendered by the NSH desktop runtime in Pure Rust mode.
 ///
-/// Declares the NSH 0.7.2 Window Model v2 top-level window (`id("main")`) with a custom
+/// Declares the NSH Window Model v2 top-level window (`id("main")`) with a custom
 /// frameless Vivaldi-inspired title bar (`TitleBarStyle::Hidden`) and clean quit on close.
 #[component]
 pub fn App() -> impl IntoElement {
@@ -1141,6 +1158,17 @@ mod tests {
                 "expected TrueType SFNT header in {file}"
             );
         }
+
+        let math_bytes =
+            std::fs::read(dir.join(BUNDLED_MATH_FONT_FILE)).expect("read bundled FiraMath font");
+        assert!(
+            math_bytes.len() > 100_000,
+            "expected full FiraMath-Regular.otf math font"
+        );
+        assert!(
+            &math_bytes[..4] == b"OTTO" || &math_bytes[..4] == b"\x00\x01\x00\x00",
+            "expected valid OpenType CFF/TTF header in {BUNDLED_MATH_FONT_FILE}"
+        );
     }
 
     #[test]
@@ -1350,5 +1378,21 @@ mod tests {
             .expect("presentation mode toast");
         h.press_key("escape")
             .expect("Escape exits presentation mode");
+
+        // 9. Live In-Process HTML5 Preview Toggle (`Ctrl+Alt+H`) & Find References (`Shift+F12`).
+        h.press_key("ctrl+alt+h")
+            .expect("Ctrl+Alt+H enables live HTML5 preview mode");
+        h.wait_for("Typst Preview: Live HTML5 Mode")
+            .expect("live HTML5 preview toast");
+        h.press_key("ctrl+alt+h")
+            .expect("Ctrl+Alt+H returns to paged vector mode");
+        h.wait_for("Typst Preview: Paged Vector Mode")
+            .expect("paged vector mode toast");
+        h.press_key("shift+f12")
+            .expect("Shift+F12 opens Find All References popover");
+        h.wait_for("id:references-popover")
+            .expect("references popover visible");
+        h.press_key("escape")
+            .expect("Escape closes references popover");
     }
 }

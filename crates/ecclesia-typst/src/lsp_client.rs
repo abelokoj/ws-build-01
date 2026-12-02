@@ -696,6 +696,31 @@ impl TinymistLspClient {
         );
     }
 
+    /// Requests workspace edits from Tinymist before renaming a file via `workspace/willRenameFiles`
+    /// so `#import` / `#include` paths across the workspace update automatically.
+    #[must_use]
+    pub fn request_will_rename_files(
+        &self,
+        old_uri: &str,
+        new_uri: &str,
+        timeout: Duration,
+    ) -> Vec<(String, Vec<LspTextEdit>)> {
+        let params = json!({
+            "files": [{
+                "oldUri": old_uri,
+                "newUri": new_uri,
+            }],
+        });
+        match self.send_request("workspace/willRenameFiles", params, timeout) {
+            Ok(result) => parse_workspace_edit(&result),
+            Err(_) => {
+                // Fall back to notification if the server does not handle it as a request.
+                self.notify_will_rename_files(old_uri, new_uri);
+                Vec::new()
+            }
+        }
+    }
+
     /// Sends a `textDocument/didSave` notification for `uri`.
     pub fn did_save(&self, uri: &str) {
         let cached_text = self

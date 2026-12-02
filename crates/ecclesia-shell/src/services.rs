@@ -24,14 +24,16 @@ use ecclesia_security::{
 use ecclesia_terminal::{ShellProfile, TerminalBuffer, detect_available_profiles};
 use ecclesia_typst::{
     BibEntry, CompilerDriverKind, DetectedTool, ExportFormat, ExportOptions, ExportTarget,
-    FormatterMode, HoverPeriscopeMode, LintWhen, LspCodeAction, LspCompletionItem, LspHoverInfo,
-    LspLocation, OwnedTypstSnippet, PdfStandard, ProjectResolutionMode, ProjectResolutionState,
+    FormatterMode, HoverPeriscopeMode, InProcessTypstSession, LintWhen, LspCodeAction,
+    LspCompletionItem, LspFoldingRange, LspHoverInfo, LspInlayHint, LspLocation, LspSemanticToken,
+    LspSignatureHelp, LspSignatureInformation, LspSignatureParameter, LspTextEdit,
+    OwnedTypstSnippet, PdfStandard, ProjectResolutionMode, ProjectResolutionState,
     ReviewCommentStore, SemanticTokensMode, SnapshotHistoryStore, SubprocessTypstBackend,
     TinymistConfig, TinymistLockDatabase, TinymistLspClient, TinymistSyncSession,
     TypstCompilerBackend as _, TypstWatchSession, build_compile_args_with_options,
     detect_tinymist_binary, detect_typst_binary, export_speedscope_json,
-    list_available_typst_fonts, load_workspace_typst_snippets, lookup_typst_doc,
-    parse_bibtex_entries, parse_hayagriva_entries,
+    list_available_typst_fonts, list_in_process_typst_fonts, load_workspace_typst_snippets,
+    lookup_typst_doc, parse_bibtex_entries, parse_hayagriva_entries,
 };
 use nsh_core::prelude::*;
 
@@ -157,6 +159,10 @@ pub struct ShellServices {
     /// Per-tab bidirectional `tinymist preview` WebSocket SyncTeX sessions keyed by `TabId.0`.
     /// Capped to strictly 1 active session at a time to prevent multi-process RAM bloat.
     pub tinymist_syncs: HashMap<u64, Arc<TinymistSyncSession>>,
+    /// Per-tab native in-process Typst 0.15.1 compiler + `typst-ide` sessions keyed by `TabId.0`
+    /// (zero external `typst.exe` subprocesses; unlocks clickable links, zoom-exact rendering,
+    /// live HTML preview, and offline evaluated hover tooltips).
+    pub in_process_typst: HashMap<u64, Arc<InProcessTypstSession>>,
     /// Active Typst document URI opened inside [`Self::tinymist_lsp`].
     pub typst_doc_uri: String,
     /// Monotonic LSP `didChange` version for the active Typst document.
@@ -296,6 +302,7 @@ impl ShellServices {
             typst_watches: HashMap::new(),
             hibernated_typst_watches: HashMap::new(),
             tinymist_syncs: HashMap::new(),
+            in_process_typst: HashMap::new(),
             typst_doc_uri,
             typst_doc_version: 0,
             pinned_main: None,
@@ -791,6 +798,7 @@ impl ShellServices {
         if let Some(s) = self.tinymist_syncs.remove(&tab_id) {
             s.stop();
         }
+        self.in_process_typst.remove(&tab_id);
     }
 
     /// Drops the previously hibernated disk snapshot for `tab_id` once its freshly woken watcher
@@ -843,6 +851,22 @@ impl ShellServices {
         for (_, s) in self.tinymist_syncs.drain() {
             s.stop();
         }
+        self.in_process_typst.clear();
+    }
+
+    /// Gets or creates an isolated native [`InProcessTypstSession`] for `tab_id` (zero subprocesses).
+    pub fn in_process_typst_for_tab(&mut self, tab_id: u64) -> Arc<InProcessTypstSession> {
+        Arc::clone(
+            self.in_process_typst
+                .entry(tab_id)
+                .or_insert_with(|| Arc::new(InProcessTypstSession::new())),
+        )
+    }
+
+    /// Returns the existing [`InProcessTypstSession`] for `tab_id`, if already initialized.
+    #[must_use]
+    pub fn get_in_process_typst_for_tab(&self, tab_id: u64) -> Option<Arc<InProcessTypstSession>> {
+        self.in_process_typst.get(&tab_id).cloned()
     }
 
     /// Resolves the `tinymist` binary path, effective working directory, and `NetGate` needed to
@@ -1666,6 +1690,340 @@ impl ShellServices {
             let _ = self.snapshot_history.save(&self.workspace_root);
         }
     }
+
+    /// Queries Tinymist LSP `textDocument/rename` off the UI thread, falling back cleanly to
+    /// whole-word identifier replacement in `source` when Tinymist is unavailable or returns empty.
+    #[must_use]
+    pub fn query_lsp_rename(
+        lsp: Option<&Arc<TinymistLspClient>>,
+        uri: &str,
+        source: &str,
+        line: u32,
+        col: u32,
+        new_name: &str,
+    ) -> Vec<(String, Vec<LspTextEdit>)> {
+        if let Some(client) = lsp
+            && client.is_running()
+        {
+            let edits = client.request_rename(uri, line, col, new_name, Duration::from_millis(600));
+            if !edits.is_empty() {
+                return edits;
+            }
+        }
+        offline_rename_in_source(uri, source, line, col, new_name)
+    }
+
+    /// Queries Tinymist LSP `textDocument/references` off the UI thread, falling back cleanly to
+    /// whole-word occurrences inside the active `source` buffer when offline.
+    #[must_use]
+    pub fn query_lsp_references(
+        lsp: Option<&Arc<TinymistLspClient>>,
+        uri: &str,
+        source: &str,
+        line: u32,
+        col: u32,
+    ) -> Vec<LspLocation> {
+        if let Some(client) = lsp
+            && client.is_running()
+        {
+            let locs = client.request_references(uri, line, col, Duration::from_millis(600));
+            if !locs.is_empty() {
+                return locs;
+            }
+        }
+        offline_references_in_source(uri, source, line, col)
+    }
+
+    /// Queries Tinymist LSP `textDocument/signatureHelp` off the UI thread, falling back to
+    /// Ecclesia's offline Typst catalog signatures when Tinymist is unavailable.
+    #[must_use]
+    pub fn query_lsp_signature_help(
+        lsp: Option<&Arc<TinymistLspClient>>,
+        uri: &str,
+        source: &str,
+        line: u32,
+        col: u32,
+    ) -> Option<LspSignatureHelp> {
+        if let Some(client) = lsp
+            && client.is_running()
+            && let Some(sig) =
+                client.request_signature_help(uri, line, col, Duration::from_millis(350))
+            && !sig.signatures.is_empty()
+        {
+            return Some(sig);
+        }
+        offline_signature_help_in_source(source, line, col)
+    }
+
+    /// Queries Tinymist LSP `textDocument/inlayHint` across `0..=end_line` off the UI thread.
+    #[must_use]
+    pub fn query_lsp_inlay_hints(
+        lsp: &Arc<TinymistLspClient>,
+        uri: &str,
+        end_line: u32,
+    ) -> Vec<LspInlayHint> {
+        if !lsp.is_running() {
+            return Vec::new();
+        }
+        lsp.request_inlay_hints(uri, 0, end_line, Duration::from_millis(400))
+    }
+
+    /// Queries Tinymist LSP `textDocument/semanticTokens/full` off the UI thread.
+    #[must_use]
+    pub fn query_lsp_semantic_tokens(
+        lsp: &Arc<TinymistLspClient>,
+        uri: &str,
+    ) -> Vec<LspSemanticToken> {
+        if !lsp.is_running() {
+            return Vec::new();
+        }
+        lsp.request_semantic_tokens(uri, Duration::from_millis(500))
+    }
+
+    /// Queries Tinymist LSP `textDocument/foldingRange` off the UI thread.
+    #[must_use]
+    pub fn query_lsp_folding_ranges(
+        lsp: &Arc<TinymistLspClient>,
+        uri: &str,
+    ) -> Vec<LspFoldingRange> {
+        if !lsp.is_running() {
+            return Vec::new();
+        }
+        lsp.request_folding_ranges(uri, Duration::from_millis(400))
+    }
+
+    /// Fires `workspace/willRenameFiles` to Tinymist LSP before renaming `old_path -> new_path`
+    /// so Tinymist can return updated `#import` / `#include` edits across workspace files.
+    #[must_use]
+    pub fn request_will_rename_workspace_file(
+        &self,
+        old_path: &Path,
+        new_path: &Path,
+    ) -> Vec<(String, Vec<LspTextEdit>)> {
+        let Some(lsp) = self.tinymist_lsp.as_ref().filter(|l| l.is_running()) else {
+            return Vec::new();
+        };
+        let old_uri = TinymistLspClient::path_to_file_uri(old_path);
+        let new_uri = TinymistLspClient::path_to_file_uri(new_path);
+        lsp.request_will_rename_files(&old_uri, &new_uri, Duration::from_millis(450))
+    }
+
+    /// Returns all available Typst fonts, prioritizing the zero-subprocess in-process font store
+    /// plus project-local `.ttf`/`.otf` files.
+    #[must_use]
+    pub fn list_all_typst_fonts_in_process(&self) -> Vec<String> {
+        let mut combined: BTreeSet<String> = list_in_process_typst_fonts().into_iter().collect();
+        for local in discover_project_fonts(&self.workspace_root) {
+            combined.insert(local);
+        }
+        combined.into_iter().collect()
+    }
+}
+
+fn is_typst_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn line_col_to_byte_in_str(source: &str, line: u32, col_utf16: u32) -> usize {
+    let mut cur_line = 0u32;
+    let mut line_start = 0usize;
+    for (idx, ch) in source.char_indices() {
+        if cur_line == line {
+            line_start = idx;
+            break;
+        }
+        if ch == '\n' {
+            cur_line += 1;
+            line_start = idx + 1;
+        }
+    }
+    if cur_line < line {
+        return source.len();
+    }
+    let slice = &source[line_start..];
+    let mut u16_acc = 0u32;
+    for (off, ch) in slice.char_indices() {
+        if ch == '\n' || ch == '\r' || u16_acc >= col_utf16 {
+            return line_start + off;
+        }
+        u16_acc += ch.len_utf16() as u32;
+    }
+    source.len()
+}
+
+fn extract_ident_at_pos(source: &str, line: u32, col_utf16: u32) -> Option<String> {
+    let bytes = source.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut idx = line_col_to_byte_in_str(source, line, col_utf16).min(bytes.len());
+    if idx == bytes.len() && idx > 0 {
+        idx -= 1;
+    }
+    if !is_typst_ident_byte(bytes[idx]) && idx > 0 && is_typst_ident_byte(bytes[idx - 1]) {
+        idx -= 1;
+    }
+    if !is_typst_ident_byte(bytes[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_typst_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < bytes.len() && is_typst_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    let word = source.get(start..end)?.trim();
+    (!word.is_empty()).then(|| word.to_owned())
+}
+
+fn find_ident_occurrences_in_source(source: &str, target: &str) -> Vec<(u32, u32, u32)> {
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (line_idx, line_text) in source.lines().enumerate() {
+        let bytes = line_text.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel) = line_text[search_from..].find(target) {
+            let start = search_from + rel;
+            let end = start + target.len();
+            let left_ok = start == 0 || !is_typst_ident_byte(bytes[start - 1]);
+            let right_ok = end >= bytes.len() || !is_typst_ident_byte(bytes[end]);
+            if left_ok && right_ok {
+                let start_col = line_text[..start].encode_utf16().count() as u32;
+                let end_col = line_text[..end].encode_utf16().count() as u32;
+                out.push((line_idx as u32, start_col, end_col));
+            }
+            search_from = end;
+        }
+    }
+    out
+}
+
+fn offline_rename_in_source(
+    uri: &str,
+    source: &str,
+    line: u32,
+    col: u32,
+    new_name: &str,
+) -> Vec<(String, Vec<LspTextEdit>)> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Some(ident) = extract_ident_at_pos(source, line, col) else {
+        return Vec::new();
+    };
+    let occs = find_ident_occurrences_in_source(source, &ident);
+    if occs.is_empty() {
+        return Vec::new();
+    }
+    let edits = occs
+        .into_iter()
+        .map(|(l, sc, ec)| LspTextEdit {
+            start_line: l,
+            start_col: sc,
+            end_line: l,
+            end_col: ec,
+            new_text: trimmed.to_owned(),
+        })
+        .collect();
+    vec![(uri.to_owned(), edits)]
+}
+
+fn offline_references_in_source(uri: &str, source: &str, line: u32, col: u32) -> Vec<LspLocation> {
+    let Some(ident) = extract_ident_at_pos(source, line, col) else {
+        return Vec::new();
+    };
+    find_ident_occurrences_in_source(source, &ident)
+        .into_iter()
+        .map(|(l, sc, ec)| LspLocation {
+            uri: uri.to_owned(),
+            start_line: l,
+            start_col: sc,
+            end_line: l,
+            end_col: ec,
+        })
+        .collect()
+}
+
+fn offline_signature_help_in_source(source: &str, line: u32, col: u32) -> Option<LspSignatureHelp> {
+    let byte_pos = line_col_to_byte_in_str(source, line, col).min(source.len());
+    let prefix = &source[..byte_pos];
+    let bytes = prefix.as_bytes();
+    // Walk backwards to find the innermost unclosed `(` and count top-level commas.
+    let mut depth = 0i32;
+    let mut comma_count = 0u32;
+    let mut open_paren = None;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    open_paren = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => comma_count += 1,
+            b'\n' if depth == 0 && bytes.len().saturating_sub(i) > 240 => break,
+            _ => {}
+        }
+    }
+    let paren_idx = open_paren?;
+    let mut fn_end = paren_idx;
+    while fn_end > 0 && bytes[fn_end - 1].is_ascii_whitespace() {
+        fn_end -= 1;
+    }
+    let mut fn_start = fn_end;
+    while fn_start > 0 && (is_typst_ident_byte(bytes[fn_start - 1]) || bytes[fn_start - 1] == b'.')
+    {
+        fn_start -= 1;
+    }
+    let fn_name = prefix.get(fn_start..fn_end)?.trim();
+    if fn_name.is_empty() {
+        return None;
+    }
+    let doc = lookup_typst_doc(fn_name)?;
+    let params = parse_signature_params(doc.signature);
+    let active_parameter = if params.is_empty() {
+        0
+    } else {
+        comma_count.min(params.len().saturating_sub(1) as u32)
+    };
+    Some(LspSignatureHelp {
+        signatures: vec![LspSignatureInformation {
+            label: doc.signature.to_owned(),
+            documentation: Some(doc.summary.to_owned()),
+            parameters: params,
+            active_parameter: Some(active_parameter),
+        }],
+        active_signature: 0,
+        active_parameter,
+    })
+}
+
+fn parse_signature_params(sig: &str) -> Vec<LspSignatureParameter> {
+    let Some(open) = sig.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = sig.rfind(')') else {
+        return Vec::new();
+    };
+    if close <= open + 1 {
+        return Vec::new();
+    }
+    sig[open + 1..close]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| LspSignatureParameter {
+            label: p.to_owned(),
+            documentation: None,
+        })
+        .collect()
 }
 
 fn load_tinymist_lock(workspace_root: &Path) -> Option<TinymistLockDatabase> {
@@ -2135,5 +2493,29 @@ files = ["chapters/ch1.typ"]
         let hover = extract_typst_hover_fallback("#figure(image(\"a.png\"))", 0, 3)
             .expect("offline fallback doc for #figure");
         assert!(hover.contents.contains("figure"));
+    }
+
+    #[test]
+    fn offline_lsp_rename_references_and_signature_help_work_without_tinymist() {
+        let src = "#let total = 10\n#let next = total + 5\n#text(fill: red, \"hi\")\n";
+        let uri = "file:///paper.typ";
+
+        let refs = ShellServices::query_lsp_references(None, uri, src, 0, 6);
+        assert_eq!(refs.len(), 2, "expected 2 occurrences of `total`");
+        assert_eq!(refs[0].start_line, 0);
+        assert_eq!(refs[1].start_line, 1);
+
+        let renames = ShellServices::query_lsp_rename(None, uri, src, 0, 6, "grand_total");
+        assert_eq!(renames.len(), 1);
+        let updated = ecclesia_typst::apply_lsp_text_edits(src, &renames[0].1);
+        assert!(updated.contains("#let grand_total = 10"));
+        assert!(updated.contains("grand_total + 5"));
+
+        // Cursor after comma in `#text(fill: red, ` -> signature help for `text`.
+        let sig_col = "#text(fill: red, ".encode_utf16().count() as u32;
+        let sig = ShellServices::query_lsp_signature_help(None, uri, src, 2, sig_col)
+            .expect("expected offline signature help inside #text(...)");
+        assert!(!sig.signatures.is_empty());
+        assert!(sig.signatures[0].label.contains("text"));
     }
 }

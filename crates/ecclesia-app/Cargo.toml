@@ -1,6 +1,6 @@
 [package]
 name = "ecclesia-app"
-description = "Ecclesia Editor desktop binary (Pure Rust + NSH 0.7.2, wired for Windows, macOS, and Linux)."
+description = "Ecclesia Editor desktop binary (Pure Rust + NSH, wired for Windows, macOS, and Linux)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

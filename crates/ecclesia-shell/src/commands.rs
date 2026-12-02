@@ -160,6 +160,16 @@ pub enum CommandId {
     TypstGoToDefinition,
     /// Open Tinymist LSP code actions & quick fixes (`Ctrl+.`).
     TypstCodeActions,
+    /// Rename symbol across workspace via Tinymist LSP (`Shift+F2`).
+    TypstRenameSymbol,
+    /// Find all references to symbol via Tinymist LSP (`Shift+F12`).
+    TypstFindReferences,
+    /// Show function signature parameter hints at cursor (`Ctrl+Shift+Space`).
+    TypstSignatureHelp,
+    /// Open interactive color picker for `rgb`/`luma`/`oklch` literal at cursor (`Ctrl+Alt+C`).
+    TypstPickColor,
+    /// Toggle live Typst HTML preview mode (`Paged` <-> `HTML`, `Ctrl+Alt+H`).
+    TypstToggleHtmlPreview,
     /// Profile Typst document compilation and export a Speedscope flamegraph.
     TypstProfileDocument,
     /// Open the Typst multi-format Export options modal (PDF/UA, PDF/A, SVG, PNG, HTML).
@@ -760,6 +770,36 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Typst LSP: Code Actions & Quick Fixes",
         category: "Typst",
         shortcut: "Ctrl+.",
+    },
+    CommandSpec {
+        id: CommandId::TypstRenameSymbol,
+        title: "Typst LSP: Rename Symbol",
+        category: "Typst",
+        shortcut: "Shift+F2",
+    },
+    CommandSpec {
+        id: CommandId::TypstFindReferences,
+        title: "Typst LSP: Find All References",
+        category: "Typst",
+        shortcut: "Shift+F12",
+    },
+    CommandSpec {
+        id: CommandId::TypstSignatureHelp,
+        title: "Typst LSP: Show Signature Help",
+        category: "Typst",
+        shortcut: "Ctrl+Shift+Space",
+    },
+    CommandSpec {
+        id: CommandId::TypstPickColor,
+        title: "Typst: Pick Color at Cursor (rgb / luma / oklch)",
+        category: "Typst",
+        shortcut: "Ctrl+Alt+C",
+    },
+    CommandSpec {
+        id: CommandId::TypstToggleHtmlPreview,
+        title: "Typst: Toggle Live HTML Preview Mode",
+        category: "Typst",
+        shortcut: "Ctrl+Alt+H",
     },
     CommandSpec {
         id: CommandId::TypstProfileDocument,
@@ -1532,6 +1572,11 @@ mod tests {
             CommandId::TypstPreviewModeCycle,
             CommandId::TypstGoToDefinition,
             CommandId::TypstCodeActions,
+            CommandId::TypstRenameSymbol,
+            CommandId::TypstFindReferences,
+            CommandId::TypstSignatureHelp,
+            CommandId::TypstPickColor,
+            CommandId::TypstToggleHtmlPreview,
             CommandId::TypstProfileDocument,
             CommandId::TypstOpenExportModal,
             CommandId::TypstAddReviewComment,
