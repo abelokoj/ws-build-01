@@ -16,14 +16,7 @@ fn main() -> impl std::process::Termination {
         .init();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if let Ok(cmd) = ecclesia_cli::parse_args(&raw_args) {
-        match cmd {
-            ecclesia_cli::CliCommand::Help | ecclesia_cli::CliCommand::Version => {}
-            other => {
-                ecclesia_app::set_launch_config(ecclesia_app::launch_config_from_cli(&other));
-            }
-        }
-    }
+    ecclesia_app::set_launch_config(ecclesia_app::launch_config_for_desktop_args(&raw_args));
 
     platform::run_app(
         platform::AppSource::Rust(ecclesia_app::root()),

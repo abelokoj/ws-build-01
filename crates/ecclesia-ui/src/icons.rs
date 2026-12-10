@@ -14,14 +14,14 @@ use nsh_core::prelude::*;
 pub const OPTICAL_INK_FILL_RATIO: f32 = 0.82;
 
 /// Default toolbar icon glyph size in logical points.
-pub const DEFAULT_TOOLBAR_ICON_SIZE_PX: f32 = 18.0;
+pub const DEFAULT_TOOLBAR_ICON_SIZE_PX: f32 = 20.0;
 /// Minimum user-configurable toolbar icon glyph size in logical points.
 pub const MIN_TOOLBAR_ICON_SIZE_PX: f32 = 14.0;
 /// Maximum user-configurable toolbar icon glyph size in logical points.
 pub const MAX_TOOLBAR_ICON_SIZE_PX: f32 = 36.0;
 
 /// Default left-rail / sidebar icon glyph size in logical points.
-pub const DEFAULT_SIDEBAR_ICON_SIZE_PX: f32 = 18.0;
+pub const DEFAULT_SIDEBAR_ICON_SIZE_PX: f32 = 20.0;
 /// Minimum user-configurable sidebar icon glyph size in logical points.
 pub const MIN_SIDEBAR_ICON_SIZE_PX: f32 = 14.0;
 /// Maximum user-configurable sidebar icon glyph size in logical points.
@@ -119,6 +119,8 @@ pub enum Icon {
     ListTree,
     /// Slide preview mode.
     Presentation,
+    /// Preview reading-theme / background palette switcher.
+    Palette,
 }
 
 impl Icon {
@@ -234,6 +236,9 @@ impl Icon {
             Self::Presentation => {
                 r#"<path d="M2 3h20"/><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"/><path d="m7 21 5-5 5 5"/>"#
             }
+            Self::Palette => {
+                r#"<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>"#
+            }
         }
     }
 
@@ -281,11 +286,12 @@ impl Icon {
             Self::FileCheck => 37,
             Self::ListTree => 38,
             Self::Presentation => 39,
+            Self::Palette => 40,
         }
     }
 
     /// Total number of icons in [`Icon`].
-    pub const COUNT: usize = 40;
+    pub const COUNT: usize = 41;
 
     /// Computes and caches the optically normalized square `viewBox` (`(x, y, side, side)`) so
     /// this icon's rendered ink fills an exact [`OPTICAL_INK_FILL_RATIO`] (`82%`) span centered in
@@ -396,6 +402,19 @@ pub fn icon_view_sized(icon: Icon, size_px: impl Fn() -> f32 + Copy + 'static) -
         .text_color(move || nsh_base::theme().foreground)
 }
 
+/// Renders an [`Icon`] at `size_px` with a reactive foreground tint color (used e.g. for white
+/// glyphs over `#E81123` red close-button hover backgrounds).
+pub fn icon_view_tinted(
+    icon: Icon,
+    size_px: f32,
+    tint: impl Fn() -> nsh_core::element::AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    svg(icon.data_uri("currentColor"))
+        .w(px(size_px))
+        .h(px(size_px))
+        .text_color(tint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +460,7 @@ mod tests {
         Icon::FileCheck,
         Icon::ListTree,
         Icon::Presentation,
+        Icon::Palette,
     ];
 
     #[test]

@@ -1,19 +1,33 @@
-//! Global bounded-length scrollbar for Ecclesia Editor (`editor()` and all `scroll()` views).
+//! Global Notepad++-inspired auto-expanding bounded-length scrollbar for Ecclesia Editor
+//! (`editor()`, all `scroll()` / `list()` views, Settings, Side Panels, Modals, and Popup Windows).
 //!
-//! Keeps the wide `16 px` track width from `EcclesiaPDF` while bounding the thumb length to
-//! roughly **3–4 cm** (`104 px..=148 px` at 96 dpi, and never more than 45% of the track rail)
-//! so short documents never produce an excessively long full-height thumb and 147+ page
-//! documents stay effortless to grab and drag.
+//! - **Default Expanded Width & Bounded Thumb Height preserved:** expands to `16 px`
+//!   (`SCROLLBAR_TRACK_WIDTH_PX`) with a grab-friendly **3–4 cm** bounded thumb
+//!   (`104 px..=148 px` at 96 dpi, capped at `45%` of the rail on short popups).
+//! - **Idle Visible Slim State:** when inactive (pointer outside the scrollbar edge and not
+//!   dragging), smoothly collapses to a clean, clearly visible `6 px` strip (`4 px` rounded pill)
+//!   flush against the viewport edge so your scroll position stays visible without crowding content.
+//! - **Hover Auto-Expand:** moving the mouse into the `16 px` edge zone smoothly expands the track
+//!   and thumb to the full `16 px` width (`12 px` thumb inside a subtle Notepad++/Fluent trough)
+//!   for effortless grabbing and dragging, staying locked open for the full duration of any drag.
+//! - **Overflow-Only:** stays completely hidden (`opacity: 0`, `PointerEvents::None`) on popups
+//!   and views whose content fits without scrolling.
+
+use std::time::Duration;
 
 use nsh_base::theme;
 use nsh_core::element::{
-    AnyElement, AnyValue, BuiltInScrollbar, ClaimRequest, NodeRef, TouchClaim,
+    AnyElement, AnyValue, BuiltInScrollbar, ClaimRequest, NodeRef, TouchClaim, next_frame,
     set_builtin_scrollbars, watch_scroll,
 };
 use nsh_core::geometry::{Along as _, Axis, Bounds, DefiniteLength, Length, Point, Points, px};
 use nsh_core::prelude::*;
 
-/// Scrollbar track thickness in logical points (`16 px`, matching `EcclesiaPDF`).
+/// Compact resting scrollbar width in logical points when inactive (`6 px` slot / `4 px` pill),
+/// keeping scroll position visibly anchored at the edge without obscuring editor or popup content.
+pub const SCROLLBAR_IDLE_WIDTH_PX: f32 = 6.0;
+
+/// Full expanded scrollbar track thickness in logical points (`16 px`, matching `EcclesiaPDF`).
 pub const SCROLLBAR_TRACK_WIDTH_PX: f32 = 16.0;
 
 /// Minimum scrollbar thumb length in logical points (`104 px ≈ 2.75 cm` at 96 dpi).
@@ -25,6 +39,16 @@ pub const SCROLLBAR_MAX_THUMB_PX: f32 = 148.0;
 /// Maximum share of the track rail a thumb may occupy on short panels (`45%`), ensuring there is
 /// always meaningful travel space along the rail.
 const SCROLLBAR_MAX_RAIL_FRACTION: f32 = 0.45;
+
+/// Duration of the hover expand animation in milliseconds.
+const SCROLLBAR_EXPAND_MS: f32 = 110.0;
+
+/// Brief grace delay before collapsing after the pointer leaves the scrollbar zone, preventing
+/// jitter when moving slightly near the edge.
+const SCROLLBAR_COLLAPSE_DELAY_MS: u64 = 160;
+
+/// Duration of the collapse-to-idle animation in milliseconds.
+const SCROLLBAR_COLLAPSE_MS: f32 = 150.0;
 
 /// Computes the bounded thumb length in logical points for a track of length `rail`, viewport
 /// extent `view`, and scrollable content extent `content`.
@@ -44,10 +68,28 @@ pub fn compute_bounded_thumb_length(rail: f32, view: f32, content: f32) -> f32 {
     proportional.clamp(min_cap, max_cap)
 }
 
+/// Computes the interpolated visible scrollbar thickness in logical points between `idle_width`
+/// (`expand_t == 0.0`) and `expanded_width` (`expand_t == 1.0`).
+#[must_use]
+pub fn compute_scrollbar_display_width(idle_width: f32, expanded_width: f32, expand_t: f32) -> f32 {
+    let hi = expanded_width.max(2.0);
+    let lo = idle_width.clamp(2.0, hi);
+    let t = expand_t.clamp(0.0, 1.0);
+    lo + (hi - lo) * t
+}
+
+/// Computes the inner track padding (`1.0 px` when slim/idle -> `2.0 px` when fully expanded).
+#[must_use]
+pub fn compute_scrollbar_padding(expand_t: f32) -> f32 {
+    1.0 + expand_t.clamp(0.0, 1.0)
+}
+
 /// Configuration payload passed to [`ecclesia_builtin_scrollbar`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoundedScrollbarConfig {
-    /// Track thickness in logical points.
+    /// Resting idle width in logical points when inactive (still clearly visible).
+    pub idle_width_px: f32,
+    /// Full expanded track thickness in logical points when hovered or dragged.
     pub track_width_px: f32,
     /// Minimum thumb length in logical points.
     pub min_thumb_px: f32,
@@ -58,6 +100,7 @@ pub struct BoundedScrollbarConfig {
 impl Default for BoundedScrollbarConfig {
     fn default() -> Self {
         Self {
+            idle_width_px: SCROLLBAR_IDLE_WIDTH_PX,
             track_width_px: SCROLLBAR_TRACK_WIDTH_PX,
             min_thumb_px: SCROLLBAR_MIN_THUMB_PX,
             max_thumb_px: SCROLLBAR_MAX_THUMB_PX,
@@ -65,8 +108,8 @@ impl Default for BoundedScrollbarConfig {
     }
 }
 
-/// Installs Ecclesia's global bounded-thumb scrollbar across all `scroll()`, `list()`, and
-/// `editor()` views in the current NSH window.
+/// Installs Ecclesia's global auto-expanding bounded-thumb scrollbar across all `scroll()`,
+/// `list()`, and `editor()` views (including settings, modals, panels, and popup windows).
 pub fn install_global_scrollbar() {
     set_builtin_scrollbars(
         ecclesia_builtin_scrollbar,
@@ -85,6 +128,7 @@ pub fn ecclesia_builtin_scrollbar(of: &BuiltInScrollbar) -> Option<AnyElement> {
         ecclesia_bounded_scrollbar()
             .target(of.target)
             .horizontal(of.horizontal)
+            .idle_width_px(cfg.idle_width_px)
             .track_width_px(cfg.track_width_px)
             .min_thumb_px(cfg.min_thumb_px)
             .max_thumb_px(cfg.max_thumb_px)
@@ -94,7 +138,11 @@ pub fn ecclesia_builtin_scrollbar(of: &BuiltInScrollbar) -> Option<AnyElement> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DragState {
-    from_offset: f32,
+    /// Rail position where the thumb started when the drag began (keeps the thumb anchored
+    /// under the pointer even when content length changes mid-drag, matching NSH v0.9.0 `#4874`).
+    from_pos: f32,
+    /// Current rail position where the pointer holds the thumb.
+    at_pos: f32,
     dragging: bool,
 }
 
@@ -103,6 +151,8 @@ struct EcclesiaBoundedScrollbarProps {
     target: nsh_core::NodeId,
     #[prop(default)]
     horizontal: bool,
+    #[prop(default = SCROLLBAR_IDLE_WIDTH_PX)]
+    idle_width_px: f32,
     #[prop(default = SCROLLBAR_TRACK_WIDTH_PX)]
     track_width_px: f32,
     #[prop(default = SCROLLBAR_MIN_THUMB_PX)]
@@ -119,6 +169,7 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
     } else {
         Axis::Vertical
     };
+    let idle_w = props.idle_width_px;
     let track_w = props.track_width_px;
     let min_thumb = props.min_thumb_px;
     let max_thumb = props.max_thumb_px;
@@ -127,23 +178,56 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
     let rail: Signal<f32> = signal(0.0);
     let rail_origin = stored(Point::<Points>::default());
     let drag: Signal<Option<DragState>> = signal(None);
-    let hovered = signal(false);
+    let over_track = signal(false);
+    let over_thumb = signal(false);
+    let expand_t = signal(0.0_f32);
+    let anim_gen = signal(0_u64);
 
-    watch_scroll(
-        move || Some(target),
-        move |e: &ScrollEvent| {
-            let mut next = *e;
-            if let Some(prev) = metrics.get_untracked()
-                && drag.get_untracked().is_some_and(|d| d.dragging)
-            {
-                match axis {
-                    Axis::Horizontal => next.offset.x = prev.offset.x,
-                    Axis::Vertical => next.offset.y = prev.offset.y,
+    // Smoothly expand from `idle_w` (6px visible strip) to `track_w` (16px easy-grab bar) when
+    // the pointer enters the scrollbar edge zone or drags the thumb, and collapse smoothly after
+    // leaving (with a 160ms anti-flicker grace delay; 0% idle CPU when settled).
+    effect(move || {
+        let want_expanded = over_track.get() || over_thumb.get() || drag.get().is_some();
+        let target_t = if want_expanded { 1.0_f32 } else { 0.0_f32 };
+        let start_t = expand_t.get_untracked();
+        if (start_t - target_t).abs() < 0.005 {
+            expand_t.set(target_t);
+            return;
+        }
+        let next_gen = anim_gen.get_untracked().wrapping_add(1);
+        anim_gen.set(next_gen);
+
+        spawn(async move {
+            if !want_expanded {
+                timer(Duration::from_millis(SCROLLBAR_COLLAPSE_DELAY_MS)).await;
+                if anim_gen.get_untracked() != next_gen {
+                    return;
                 }
             }
-            metrics.set(Some(next));
-        },
-    );
+            let from_t = expand_t.get_untracked();
+            let duration_ms = if want_expanded {
+                SCROLLBAR_EXPAND_MS
+            } else {
+                SCROLLBAR_COLLAPSE_MS
+            };
+            let started = std::time::Instant::now();
+            loop {
+                next_frame().await;
+                if anim_gen.get_untracked() != next_gen {
+                    return;
+                }
+                let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+                let progress = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - progress).powi(3);
+                let next_val = from_t + (target_t - from_t) * eased;
+                expand_t.set(next_val);
+                if progress >= 1.0 {
+                    expand_t.set(target_t);
+                    break;
+                }
+            }
+        });
+    });
 
     let along = move || -> Option<(f32, f32, f32)> {
         let m = metrics.get()?;
@@ -209,11 +293,41 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         })
     };
 
+    watch_scroll(
+        move || Some(target),
+        move |e: &ScrollEvent| {
+            let before = metrics.get_untracked();
+            let mut next = *e;
+            if let Some(prev) = before
+                && drag.get_untracked().is_some_and(|d| d.dragging)
+            {
+                match axis {
+                    Axis::Horizontal => next.offset.x = prev.offset.x,
+                    Axis::Vertical => next.offset.y = prev.offset.y,
+                }
+            }
+            metrics.set(Some(next));
+            // NSH v0.9.0 `#4874`: if content length or viewport size changes mid-drag (e.g.
+            // editor soft-wrap measurement or dynamic preview pages), re-anchor scroll offset to
+            // the rail position under the pointer so the thumb never slips away mid-drag.
+            let resized = before.is_some_and(|b| {
+                b.content_size.along(axis) != e.content_size.along(axis)
+                    || b.size.along(axis) != e.size.along(axis)
+            });
+            if resized
+                && let Some(d) = drag.get_untracked()
+                && d.dragging
+            {
+                scroll_to_offset(offset_for_thumb_pos(d.at_pos), false);
+            }
+        },
+    );
+
     let press_thumb = move || {
-        let from = untracked(along).map_or(0.0, |(_, _, o)| o);
-        let max_scroll = untracked(range);
+        let pos = untracked(thumb_pos);
         drag.set(Some(DragState {
-            from_offset: from.clamp(0.0, max_scroll),
+            from_pos: pos,
+            at_pos: pos,
             dragging: true,
         }));
     };
@@ -221,28 +335,31 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
     let press_track = move |at: Point<Points>| {
         let along_pt = at.along(axis).0 - rail_origin.get().along(axis).0;
         let t_len = untracked(thumb_len);
-        let next_offset = offset_for_thumb_pos(along_pt - t_len * 0.5);
+        let travel = untracked(|| (rail.get() - t_len).max(0.0));
+        let pos = (along_pt - t_len * 0.5).clamp(0.0, travel);
         drag.set(Some(DragState {
-            from_offset: next_offset,
+            from_pos: pos,
+            at_pos: pos,
             dragging: false,
         }));
-        scroll_to_offset(next_offset, true);
+        scroll_to_offset(offset_for_thumb_pos(pos), true);
     };
 
     let drag_by = move |delta: f32| {
-        let Some(mut d) = drag.get_untracked() else {
+        let Some(d) = drag.get_untracked() else {
             return;
         };
-        if !d.dragging {
-            d.dragging = true;
-            drag.set(Some(d));
-        }
-        let (travel, max_scroll) = untracked(|| ((rail.get() - thumb_len()).max(0.0), range()));
-        if travel <= 0.0 || max_scroll <= 0.0 {
+        let travel = untracked(|| (rail.get() - thumb_len()).max(0.0));
+        if travel <= 0.0 {
             return;
         }
-        let next_offset = (d.from_offset + delta * max_scroll / travel).clamp(0.0, max_scroll);
-        scroll_to_offset(next_offset, false);
+        let next_pos = (d.from_pos + delta).clamp(0.0, travel);
+        drag.set(Some(DragState {
+            from_pos: d.from_pos,
+            at_pos: next_pos,
+            dragging: true,
+        }));
+        scroll_to_offset(offset_for_thumb_pos(next_pos), false);
     };
 
     let release = move || {
@@ -259,20 +376,29 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         }
     };
 
+    let passthrough_pe = move || {
+        if scrolls() {
+            PointerEvents::BoxNone
+        } else {
+            PointerEvents::None
+        }
+    };
+
     let thumb_pill = view()
         .flex_1()
         .rounded(px(999.0))
         .bg(move || {
             if drag.get().is_some() {
-                theme().foreground.opacity(0.75)
-            } else if hovered.get() {
-                theme().foreground.opacity(0.55)
+                theme().foreground.opacity(0.84)
+            } else if over_thumb.get() {
+                theme().foreground.opacity(0.68)
             } else {
-                theme().foreground.opacity(0.36)
+                let t = expand_t.get();
+                theme().foreground.opacity(0.38 + 0.16 * t)
             }
         })
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .on_mouse_enter(move |_: &MouseEvent| over_thumb.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| over_thumb.set(false))
         .claim_touches(TouchClaim::on_start().ask(|req: &ClaimRequest| req.claim()))
         .keep_touches(true)
         .on_responder_grant(move |_: &ResponderEvent| press_thumb())
@@ -294,13 +420,7 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
                 .w(move || Length::from(px(thumb_len())))
                 .translate_x(move || DefiniteLength::from(px(thumb_pos()))),
         })
-        .pointer_events(move || {
-            if scrolls() {
-                PointerEvents::BoxNone
-            } else {
-                PointerEvents::None
-            }
-        })
+        .pointer_events(passthrough_pe)
         .child(thumb_pill);
 
     let rail_view = view()
@@ -309,55 +429,87 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
             Axis::Vertical => v.flex_col(),
             Axis::Horizontal => v.flex_row(),
         })
-        .pointer_events(move || {
-            if scrolls() {
-                PointerEvents::BoxNone
-            } else {
-                PointerEvents::None
-            }
-        })
+        .pointer_events(passthrough_pe)
         .on_layout(move |frame: &Bounds<Points>| {
             rail_origin.replace(frame.origin);
             rail.set(frame.size.along(axis).0);
         })
         .child(holder);
 
-    let track = view()
+    // Visible track anchored flush to the right/bottom edge: slim (`idle_w`, transparent trough)
+    // when inactive, smoothly expanding inward to full `track_w` with subtle Notepad++/Fluent
+    // trough + hairline divider on hover or drag.
+    let visual_track = view()
+        .overflow_hidden()
+        .p(move || px(compute_scrollbar_padding(expand_t.get())))
+        .map(|v| match axis {
+            Axis::Vertical => v
+                .h_full()
+                .w(move || {
+                    Length::from(px(compute_scrollbar_display_width(
+                        idle_w,
+                        track_w,
+                        expand_t.get(),
+                    )))
+                })
+                .flex_col()
+                .border_l_1()
+                .border_color(move || theme().border.opacity(0.55 * expand_t.get())),
+            Axis::Horizontal => v
+                .w_full()
+                .h(move || {
+                    Length::from(px(compute_scrollbar_display_width(
+                        idle_w,
+                        track_w,
+                        expand_t.get(),
+                    )))
+                })
+                .flex_row()
+                .border_t_1()
+                .border_color(move || theme().border.opacity(0.55 * expand_t.get())),
+        })
+        .bg(move || theme().sidebar.opacity(0.72 * expand_t.get()))
+        .pointer_events(passthrough_pe)
+        .child(rail_view);
+
+    // Full-width (`track_w`) hover/hit detection edge gutter so the user never has to hunt for
+    // the slim idle strip; moving the cursor anywhere into this edge strip expands the bar cleanly.
+    let hover_gutter = view()
         .absolute()
         .overflow_hidden()
-        .p(px(2.0))
         .map(|v| match axis {
             Axis::Vertical => v
                 .top_0()
                 .bottom_0()
                 .right_0()
                 .w(px(track_w))
-                .flex_col()
-                .border_l_1()
-                .border_color(move || theme().border.opacity(0.5))
+                .flex_row()
+                .justify_end()
                 .label("Vertical scrollbar"),
             Axis::Horizontal => v
                 .left_0()
                 .right_0()
                 .bottom_0()
                 .h(px(track_w))
-                .flex_row()
-                .border_t_1()
-                .border_color(move || theme().border.opacity(0.5))
+                .flex_col()
+                .justify_end()
                 .label("Horizontal scrollbar"),
         })
-        .bg(move || theme().sidebar.opacity(0.60))
         .opacity(move || if scrolls() { 1.0_f32 } else { 0.0_f32 })
         .pointer_events(visible_pe)
+        .on_mouse_enter(move |_: &MouseEvent| over_track.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| over_track.set(false))
         .claim_touches(TouchClaim::on_start().ask(|req: &ClaimRequest| req.claim()))
         .keep_touches(true)
         .on_responder_grant(move |e: &ResponderEvent| press_track(e.location))
         .on_responder_move(move |e: &ResponderEvent| drag_by(e.gesture.delta.along(axis).0))
         .on_responder_release(move |_: &ResponderEvent| release())
         .on_responder_terminate(move |_: &ResponderEvent| release())
-        .child(rail_view);
+        .child(visual_track);
 
-    view().pointer_events(PointerEvents::BoxNone).child(track)
+    view()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(hover_gutter)
 }
 
 #[cfg(test)]
@@ -381,7 +533,7 @@ mod tests {
         let two_page = compute_bounded_thumb_length(800.0, 760.0, 1500.0);
         assert!(
             (104.0..=148.0).contains(&two_page),
-            "2-page thumb must stay 3-4 cm, got {two_page}"
+            "2-page thumb must stay 3-4 cm (104-148 px), got {two_page}"
         );
 
         // 147-page Typst doc (~90,000 px): floored at 104 px (~2.75 cm) so always easy to grab!
@@ -397,5 +549,20 @@ mod tests {
             (24.0..=90.0).contains(&short_panel),
             "short panel thumb must fit <= 45% of rail, got {short_panel}"
         );
+    }
+
+    #[test]
+    fn auto_expanding_width_stays_visible_when_idle_and_expands_to_default_on_hover() {
+        let idle =
+            compute_scrollbar_display_width(SCROLLBAR_IDLE_WIDTH_PX, SCROLLBAR_TRACK_WIDTH_PX, 0.0);
+        let mid =
+            compute_scrollbar_display_width(SCROLLBAR_IDLE_WIDTH_PX, SCROLLBAR_TRACK_WIDTH_PX, 0.5);
+        let expanded =
+            compute_scrollbar_display_width(SCROLLBAR_IDLE_WIDTH_PX, SCROLLBAR_TRACK_WIDTH_PX, 1.0);
+        assert_eq!(idle, 6.0, "idle scrollbar remains visible at 6px");
+        assert_eq!(mid, 11.0, "midpoint interpolates smoothly");
+        assert_eq!(expanded, 16.0, "hovered scrollbar expands to default 16px");
+        assert_eq!(compute_scrollbar_padding(0.0), 1.0);
+        assert_eq!(compute_scrollbar_padding(1.0), 2.0);
     }
 }

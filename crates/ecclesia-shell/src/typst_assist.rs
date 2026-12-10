@@ -15,7 +15,7 @@ use ecclesia_typst::{
     BibEntry, LspCompletionItem, LspHoverInfo, OwnedTypstSnippet, TypstCursorContext,
     TypstDocEntry, complete_typst_prefix, match_typst_snippets, typst_command_catalog,
 };
-use ecclesia_ui::controls::{ButtonVariant, action_button, pill_badge};
+use ecclesia_ui::controls::{ButtonVariant, action_button, close_action_button, pill_badge};
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, input, theme};
@@ -579,7 +579,11 @@ pub(crate) fn typst_assist_popup(
                         .child(pill_badge(move || {
                             format!("{} item(s)", items_sig.with(Vec::len))
                         }))
-                        .child(action_button("Close", ButtonVariant::Ghost, on_close)),
+                        .child(close_action_button(
+                            "Close",
+                            "Close Typst Autocomplete & Help (Esc)",
+                            on_close,
+                        )),
                 )
                 // Interactive Filter Input
                 .child(

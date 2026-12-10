@@ -30,6 +30,15 @@ pub fn is_valid_png(bytes: &[u8]) -> bool {
     bytes.len() >= PNG_MAGIC.len() && bytes[..PNG_MAGIC.len()] == PNG_MAGIC
 }
 
+/// Decoded clipboard image payload paired with its Typst-compatible file extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedClipboardImage {
+    /// Raw encoded image bytes.
+    pub bytes: Vec<u8>,
+    /// Lowercase file extension without a leading dot (`"png"`, `"jpg"`, `"gif"`, `"webp"`, or `"svg"`).
+    pub extension: &'static str,
+}
+
 /// Decodes a base64 `data:` URI (such as `ClipboardImage.url` from
 /// `nsh_core::prelude::clipboard_image()`) into raw bytes.
 ///
@@ -46,6 +55,40 @@ pub fn decode_clipboard_image_data_uri(uri: &str) -> Option<Vec<u8>> {
         return None;
     }
     Some(decoded)
+}
+
+/// Decodes a base64 `data:` image URI while preserving the MIME subtype as a Typst-compatible
+/// file extension (`png`, `jpg`, `gif`, `webp`, or `svg`).
+///
+/// Matches the encoded clipboard formats returned on Windows by NSH `0.8.1` (`#4084`).
+/// Returns `None` for non-Typst formats such as `image/bmp` (`CF_DIB` fallback) so callers can
+/// fall back to [`read_clipboard_image_png`] and save a lossless PNG that Typst compiles natively.
+#[must_use]
+pub fn decode_clipboard_image_data_uri_typed(uri: &str) -> Option<DecodedClipboardImage> {
+    let rest = uri.trim().strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?.trim();
+    let mime_base = mime.split(';').next().unwrap_or(mime).trim();
+    let extension = if mime_base.eq_ignore_ascii_case("image/png") {
+        "png"
+    } else if mime_base.eq_ignore_ascii_case("image/jpeg")
+        || mime_base.eq_ignore_ascii_case("image/jpg")
+    {
+        "jpg"
+    } else if mime_base.eq_ignore_ascii_case("image/gif") {
+        "gif"
+    } else if mime_base.eq_ignore_ascii_case("image/webp") {
+        "webp"
+    } else if mime_base.eq_ignore_ascii_case("image/svg+xml") {
+        "svg"
+    } else {
+        return None;
+    };
+    let bytes = decode_base64(payload)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(DecodedClipboardImage { bytes, extension })
 }
 
 /// Reads an image currently on the OS clipboard as PNG bytes.
@@ -194,6 +237,58 @@ pub fn expand_assets_dir(
     normalize_lexical(&out)
 }
 
+/// Saves encoded image bytes from the clipboard into the resolved assets directory with
+/// incremental filename deduplication (`image.<ext>`, `image-1.<ext>`, ...) and atomic file
+/// placement, returning `(saved_path, relative_typst_snippet)`.
+///
+/// Non-alphanumeric characters are stripped from `extension`; empty extensions default to `"png"`.
+///
+/// # Errors
+///
+/// Returns an `Err(String)` if `image_bytes` is empty, the assets directory cannot be created,
+/// or writing/moving the image file fails.
+pub fn save_clipboard_image_to_assets(
+    workspace_root: &Path,
+    active_file_dir: Option<&Path>,
+    assets_dir_pattern: &str,
+    image_bytes: &[u8],
+    extension: &str,
+) -> Result<(PathBuf, String), String> {
+    if image_bytes.is_empty() {
+        return Err("Clipboard image payload is empty".to_owned());
+    }
+
+    let clean_ext: String = extension
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let ext = if clean_ext.is_empty() {
+        "png"
+    } else {
+        clean_ext.as_str()
+    };
+
+    let target_dir = expand_assets_dir(workspace_root, active_file_dir, assets_dir_pattern);
+    fs::create_dir_all(&target_dir).map_err(|err| {
+        format!(
+            "Failed to create assets directory '{}': {err}",
+            target_dir.display()
+        )
+    })?;
+
+    let saved_path = write_deduplicated_image_atomically(&target_dir, image_bytes, ext)?;
+
+    let base_dir = active_file_dir.unwrap_or(workspace_root);
+    let rel_path = compute_relative_typst_path(base_dir, &saved_path);
+    let escaped = escape_typst_string(&rel_path);
+    let snippet = format!("#image(\"{escaped}\")");
+
+    Ok((saved_path, snippet))
+}
+
 /// Saves PNG bytes from the clipboard into the resolved assets directory with incremental
 /// filename deduplication (`image.png`, `image-1.png`, `image-2.png`, ...) and atomic file
 /// placement, returning `(saved_path, relative_typst_snippet)`.
@@ -211,31 +306,19 @@ pub fn save_clipboard_png_to_assets(
     assets_dir_pattern: &str,
     png_bytes: &[u8],
 ) -> Result<(PathBuf, String), String> {
-    if png_bytes.is_empty() {
-        return Err("Clipboard image payload is empty".to_owned());
-    }
-
-    let target_dir = expand_assets_dir(workspace_root, active_file_dir, assets_dir_pattern);
-    fs::create_dir_all(&target_dir).map_err(|err| {
-        format!(
-            "Failed to create assets directory '{}': {err}",
-            target_dir.display()
-        )
-    })?;
-
-    let saved_path = write_deduplicated_png_atomically(&target_dir, png_bytes)?;
-
-    let base_dir = active_file_dir.unwrap_or(workspace_root);
-    let rel_path = compute_relative_typst_path(base_dir, &saved_path);
-    let escaped = escape_typst_string(&rel_path);
-    let snippet = format!("#image(\"{escaped}\")");
-
-    Ok((saved_path, snippet))
+    save_clipboard_image_to_assets(
+        workspace_root,
+        active_file_dir,
+        assets_dir_pattern,
+        png_bytes,
+        "png",
+    )
 }
 
-fn write_deduplicated_png_atomically(
+fn write_deduplicated_image_atomically(
     target_dir: &Path,
-    png_bytes: &[u8],
+    image_bytes: &[u8],
+    extension: &str,
 ) -> Result<PathBuf, String> {
     let pid = std::process::id();
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -246,7 +329,7 @@ fn write_deduplicated_png_atomically(
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        tmp_file.write_all(png_bytes)?;
+        tmp_file.write_all(image_bytes)?;
         tmp_file.flush()?;
         Ok(())
     })();
@@ -261,9 +344,9 @@ fn write_deduplicated_png_atomically(
 
     for idx in 0u32..100_000 {
         let file_name = if idx == 0 {
-            "image.png".to_owned()
+            format!("image.{extension}")
         } else {
-            format!("image-{idx}.png")
+            format!("image-{idx}.{extension}")
         };
         let candidate = target_dir.join(&file_name);
         if candidate.exists() {
@@ -539,6 +622,50 @@ mod tests {
         let err = save_clipboard_png_to_assets(&root, None, "$root/assets", &[])
             .expect_err("empty bytes must error");
         assert!(err.contains("empty"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decodes_typed_encoded_clipboard_formats_and_defers_bmp() {
+        let jpeg = decode_clipboard_image_data_uri_typed("data:image/jpeg;base64,/9j/4AAQ")
+            .expect("jpeg data URI");
+        assert_eq!(jpeg.extension, "jpg");
+        assert_eq!(jpeg.bytes, vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+
+        let webp = decode_clipboard_image_data_uri_typed("data:image/webp;base64,UklGRg==")
+            .expect("webp data URI");
+        assert_eq!(webp.extension, "webp");
+        assert_eq!(webp.bytes, b"RIFF");
+
+        let gif = decode_clipboard_image_data_uri_typed("data:image/gif;base64,R0lGODlh")
+            .expect("gif data URI");
+        assert_eq!(gif.extension, "gif");
+        assert_eq!(gif.bytes, b"GIF89a");
+
+        // BMP fallback from Windows CF_DIB returns None so caller converts to PNG for Typst.
+        assert_eq!(
+            decode_clipboard_image_data_uri_typed("data:image/bmp;base64,Qk0="),
+            None
+        );
+    }
+
+    #[test]
+    fn saves_encoded_clipboard_images_with_matching_extensions() {
+        let root = make_temp_dir("typed_ext");
+        let jpeg_bytes = [0xFF, 0xD8, 0xFF, 0xE0];
+
+        let (p0, s0) =
+            save_clipboard_image_to_assets(&root, None, "$root/assets", &jpeg_bytes, "jpg")
+                .expect("first jpeg save");
+        let (p1, s1) =
+            save_clipboard_image_to_assets(&root, None, "$root/assets", &jpeg_bytes, ".JPG")
+                .expect("second jpeg save");
+
+        assert_eq!(p0.file_name().and_then(|n| n.to_str()), Some("image.jpg"));
+        assert_eq!(p1.file_name().and_then(|n| n.to_str()), Some("image-1.jpg"));
+        assert_eq!(s0, r#"#image("assets/image.jpg")"#);
+        assert_eq!(s1, r#"#image("assets/image-1.jpg")"#);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

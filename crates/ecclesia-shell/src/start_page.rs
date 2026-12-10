@@ -40,7 +40,7 @@ pub(crate) fn start_page_view(
         );
     }
 
-    scroll().flex_1().child(
+    scroll().smooth_wheel(true).flex_1().child(
         view()
             .flex_col()
             .p_6()

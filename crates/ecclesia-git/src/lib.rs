@@ -1,9 +1,18 @@
+#![forbid(unsafe_code)]
 //! Local Git engine for Ecclesia Editor.
 //!
 //! Provides real-time Histogram gutter diffing, minimal `git apply --cached --unidiff-zero`
 //! patch synthesis, 3-way `merge`/`diff3` conflict parsing and resolution, a deterministic
 //! commit-graph metro-lane layout engine, interactive rebase planning, Conventional Commits
-//! validation, and a trust-hardened Git CLI runner.
+//! validation, live porcelain blame and workspace status summaries, and a trust-hardened Git
+//! CLI runner.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 pub mod cli;
 pub mod commit;
@@ -36,6 +45,413 @@ pub use rebase::{
     RebaseAction, RebaseEntry, RebaseError, RebasePlan, format_rebase_todo, parse_rebase_todo,
     reorder_rebase_entry, set_rebase_action,
 };
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Single-line Git blame metadata parsed from `git blame --porcelain` / `--line-porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BlameLineInfo {
+    /// Abbreviated commit hash (typically 7 hex chars, or `"0000000"` for uncommitted lines).
+    pub commit_short: String,
+    /// Commit author display name.
+    pub author: String,
+    /// Human-readable relative commit age (e.g. `"3 days ago"`, `"just now"`, `"uncommitted"`).
+    pub relative_time: String,
+    /// Commit subject line.
+    pub summary: String,
+}
+
+/// Compact workspace Git status badge for a tracked or untracked file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GitFileBadge {
+    /// File has staged or unstaged modifications.
+    Modified,
+    /// File is newly added to the index.
+    Added,
+    /// File is deleted in the index or working tree.
+    Deleted,
+    /// File is untracked in the working tree.
+    Untracked,
+    /// File was renamed in the index or working tree.
+    Renamed,
+    /// File has unmerged merge or rebase conflicts.
+    Conflicted,
+}
+
+impl GitFileBadge {
+    /// Returns the compact single-character badge code (`"M"`, `"A"`, `"D"`, `"?"`, `"R"`, `"!"`).
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Untracked => "?",
+            Self::Renamed => "R",
+            Self::Conflicted => "!",
+        }
+    }
+}
+
+/// Aggregated branch, file-change counts, and per-file badges for a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorkspaceGitSummary {
+    /// Current branch name (or detached `HEAD` label), if inside a Git repository.
+    pub branch: Option<String>,
+    /// Number of newly added files.
+    pub added: usize,
+    /// Number of modified, renamed, or conflicted files.
+    pub modified: usize,
+    /// Number of deleted files.
+    pub deleted: usize,
+    /// Number of untracked files.
+    pub untracked: usize,
+    /// Per-file status badges keyed by full path under the workspace root.
+    pub file_badges: HashMap<PathBuf, GitFileBadge>,
+}
+
+/// Configures a non-interactive, windowless (on Windows) read-only `git` command in
+/// `workspace_root`.
+fn build_silent_git_command(workspace_root: &Path, subcommand_args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(workspace_root)
+        .args(RESTRICTED_GIT_CONFIG_ARGS)
+        .args(subcommand_args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Resolves `file_path` to a forward-slash relative path inside `workspace_root`, rejecting
+/// traversal outside the repository root.
+fn relative_repo_path(workspace_root: &Path, file_path: &Path) -> Option<String> {
+    let rel_buf: PathBuf = if let Ok(stripped) = file_path.strip_prefix(workspace_root) {
+        stripped.to_path_buf()
+    } else if file_path.is_absolute() {
+        let canon_root = std::fs::canonicalize(workspace_root).ok()?;
+        let canon_file = std::fs::canonicalize(file_path).ok()?;
+        canon_file.strip_prefix(&canon_root).ok()?.to_path_buf()
+    } else {
+        file_path.to_path_buf()
+    };
+
+    let mut segments = Vec::new();
+    for component in rel_buf.components() {
+        match component {
+            Component::Normal(part) => segments.push(part.to_str()?),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+fn format_relative_time(author_time: i64, now_secs: i64) -> String {
+    let delta = now_secs.saturating_sub(author_time);
+    if delta < 60 {
+        "just now".to_owned()
+    } else if delta < 3_600 {
+        let mins = delta / 60;
+        if mins == 1 {
+            "1 min ago".to_owned()
+        } else {
+            format!("{mins} mins ago")
+        }
+    } else if delta < 86_400 {
+        let hours = delta / 3_600;
+        if hours == 1 {
+            "1 hour ago".to_owned()
+        } else {
+            format!("{hours} hours ago")
+        }
+    } else if delta < 2_592_000 {
+        let days = delta / 86_400;
+        if days == 1 {
+            "1 day ago".to_owned()
+        } else {
+            format!("{days} days ago")
+        }
+    } else if delta < 31_536_000 {
+        let months = delta / 2_592_000;
+        if months == 1 {
+            "1 month ago".to_owned()
+        } else {
+            format!("{months} months ago")
+        }
+    } else {
+        let years = delta / 31_536_000;
+        if years == 1 {
+            "1 year ago".to_owned()
+        } else {
+            format!("{years} years ago")
+        }
+    }
+}
+
+fn parse_porcelain_blame_at(stdout: &str, now_secs: i64) -> HashMap<u32, BlameLineInfo> {
+    #[derive(Default, Clone)]
+    struct CachedCommit {
+        author: String,
+        author_time: Option<i64>,
+        summary: String,
+    }
+
+    let mut result = HashMap::new();
+    let mut commit_cache: HashMap<String, CachedCommit> = HashMap::new();
+    let mut current_sha: Option<String> = None;
+    let mut current_line: Option<u32> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with('\t') {
+            if let (Some(sha), Some(line_idx)) = (current_sha.take(), current_line.take()) {
+                let meta = commit_cache.get(&sha).cloned().unwrap_or_default();
+                let is_uncommitted = !sha.is_empty() && sha.bytes().all(|b| b == b'0');
+                let commit_short = sha.chars().take(7).collect::<String>();
+                let relative_time = if is_uncommitted {
+                    "uncommitted".to_owned()
+                } else if let Some(ts) = meta.author_time {
+                    format_relative_time(ts, now_secs)
+                } else {
+                    String::new()
+                };
+                result.insert(
+                    line_idx,
+                    BlameLineInfo {
+                        commit_short,
+                        author: meta.author,
+                        relative_time,
+                        summary: meta.summary,
+                    },
+                );
+            }
+            continue;
+        }
+
+        if current_sha.is_none() {
+            let mut parts = line.split_ascii_whitespace();
+            if let (Some(sha), Some(_orig), Some(final_line)) =
+                (parts.next(), parts.next(), parts.next())
+                && sha.len() >= 40
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(final_one_based) = final_line.parse::<u32>()
+            {
+                current_sha = Some(sha.to_owned());
+                current_line = Some(final_one_based.saturating_sub(1));
+                commit_cache.entry(sha.to_owned()).or_default();
+            }
+            continue;
+        }
+
+        if let Some(sha) = current_sha.as_deref()
+            && let Some(entry) = commit_cache.get_mut(sha)
+        {
+            if let Some(author) = line.strip_prefix("author ") {
+                entry.author = author.to_owned();
+            } else if let Some(ts_str) = line.strip_prefix("author-time ") {
+                if let Ok(ts) = ts_str.trim().parse::<i64>() {
+                    entry.author_time = Some(ts);
+                }
+            } else if let Some(summary) = line.strip_prefix("summary ") {
+                entry.summary = summary.to_owned();
+            }
+        }
+    }
+
+    result
+}
+
+/// Parses `git blame --porcelain` or `git blame --line-porcelain` output into a map keyed by
+/// 0-based line index.
+#[must_use]
+pub fn parse_porcelain_blame(stdout: &str) -> HashMap<u32, BlameLineInfo> {
+    parse_porcelain_blame_at(stdout, current_unix_secs())
+}
+
+/// Runs `git blame --line-porcelain` for `file_path` inside `workspace_root` and returns
+/// 0-based line blame metadata, failing gracefully with an empty map if Git is unavailable or
+/// the file is not tracked.
+#[must_use]
+pub fn file_blame_lines(workspace_root: &Path, file_path: &Path) -> HashMap<u32, BlameLineInfo> {
+    let Some(rel_path) = relative_repo_path(workspace_root, file_path) else {
+        return HashMap::new();
+    };
+    let Ok(output) = build_silent_git_command(
+        workspace_root,
+        &["blame", "--line-porcelain", "--", &rel_path],
+    )
+    .output() else {
+        return HashMap::new();
+    };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_porcelain_blame(&stdout)
+}
+
+fn unquote_porcelain_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => break,
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_porcelain_v1_branch(header: &str) -> Option<String> {
+    let rest = header.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with("HEAD ") || rest == "HEAD" {
+        return Some("HEAD".to_owned());
+    }
+    let stripped = rest
+        .strip_prefix("No commits yet on ")
+        .or_else(|| rest.strip_prefix("Initial commit on "))
+        .unwrap_or(rest);
+    let branch = stripped
+        .split("...")
+        .next()
+        .unwrap_or(stripped)
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch.to_owned())
+    }
+}
+
+fn classify_porcelain_v1_xy(x: u8, y: u8) -> Option<GitFileBadge> {
+    match (x, y) {
+        (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => Some(GitFileBadge::Conflicted),
+        (b'?', b'?') => Some(GitFileBadge::Untracked),
+        (b'!', b'!') => None,
+        (b'R', _) | (_, b'R') => Some(GitFileBadge::Renamed),
+        (b'D', _) | (_, b'D') => Some(GitFileBadge::Deleted),
+        (b'A', _) | (_, b'A') => Some(GitFileBadge::Added),
+        (b'M' | b'T' | b'C', _) | (_, b'M' | b'T' | b'C') => Some(GitFileBadge::Modified),
+        _ => None,
+    }
+}
+
+/// Parses `git status --porcelain=v1 -b` output into a [`WorkspaceGitSummary`].
+#[must_use]
+pub fn parse_status_porcelain_v1(workspace_root: &Path, stdout: &str) -> WorkspaceGitSummary {
+    let mut summary = WorkspaceGitSummary::default();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(branch_header) = line.strip_prefix("## ") {
+            summary.branch = parse_porcelain_v1_branch(branch_header);
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            continue;
+        }
+        let Some(badge) = classify_porcelain_v1_xy(bytes[0], bytes[1]) else {
+            continue;
+        };
+        let path_field = &line[3..];
+        let target_rel = if badge == GitFileBadge::Renamed {
+            path_field
+                .rsplit_once(" -> ")
+                .map_or(path_field, |(_, dest)| dest)
+        } else {
+            path_field
+        };
+        let rel = unquote_porcelain_path(target_rel);
+        if rel.is_empty() {
+            continue;
+        }
+        let full_path = workspace_root.join(rel);
+        match badge {
+            GitFileBadge::Added => summary.added += 1,
+            GitFileBadge::Modified | GitFileBadge::Renamed | GitFileBadge::Conflicted => {
+                summary.modified += 1;
+            }
+            GitFileBadge::Deleted => summary.deleted += 1,
+            GitFileBadge::Untracked => summary.untracked += 1,
+        }
+        summary.file_badges.insert(full_path, badge);
+    }
+
+    summary
+}
+
+/// Inspects `workspace_root` using `git status --porcelain=v1 -b` and returns its branch,
+/// diff counts, and per-file badges, failing gracefully with an empty summary when not in a
+/// Git repository or when `git` is unavailable.
+#[must_use]
+pub fn inspect_workspace_git_summary(workspace_root: &Path) -> WorkspaceGitSummary {
+    let Ok(output) =
+        build_silent_git_command(workspace_root, &["status", "--porcelain=v1", "-b"]).output()
+    else {
+        return WorkspaceGitSummary::default();
+    };
+    if !output.status.success() {
+        return WorkspaceGitSummary::default();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_status_porcelain_v1(workspace_root, &stdout)
+}
+
+/// Returns the UTF-8 contents of `file_path` at `HEAD` via `git show HEAD:<rel_path>` so
+/// callers can compute live gutter diff bars with [`compute_gutter_hunks`].
+#[must_use]
+pub fn head_file_content(workspace_root: &Path, file_path: &Path) -> Option<String> {
+    let rel_path = relative_repo_path(workspace_root, file_path)?;
+    let spec = format!("HEAD:{rel_path}");
+    let output = build_silent_git_command(workspace_root, &["show", &spec])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
 
 #[cfg(test)]
 mod tests {
@@ -467,5 +883,147 @@ prunable gitdir missing
         assert_eq!(stashes[0].message, "1234567 quick save");
         assert_eq!(stashes[1].branch.as_deref(), Some("feat/x"));
         assert_eq!(stashes[1].message, "custom note");
+    }
+
+    #[test]
+    fn porcelain_blame_parses_line_porcelain_repeated_commits_and_uncommitted_lines() {
+        let now = 1_700_500_000_i64;
+        let three_days_ago = now - 3 * 86_400;
+        let two_hours_ago = now - 2 * 3_600;
+        let sample = format!(
+            "\
+1234567890abcdef1234567890abcdef12345678 1 1 2
+author Ada Lovelace
+author-mail <ada@example.com>
+author-time {three_days_ago}
+author-tz +0000
+committer Ada Lovelace
+committer-mail <ada@example.com>
+committer-time {three_days_ago}
+committer-tz +0000
+summary feat: add gutter blame
+filename src/lib.rs
+\tfn main() {{}}
+1234567890abcdef1234567890abcdef12345678 2 2
+\tprintln!(\"hi\");
+abcdef1234567890abcdef1234567890abcdef12 3 3 1
+author Grace Hopper
+author-time {two_hours_ago}
+summary fix: handle CRLF lines
+filename src/lib.rs
+\tlet x = 1;
+0000000000000000000000000000000000000000 4 4 1
+author Not Committed Yet
+author-time {now}
+summary Version of src/lib.rs from working tree
+filename src/lib.rs
+\tlet y = 2;
+"
+        );
+
+        let parsed = parse_porcelain_blame_at(&sample, now);
+        assert_eq!(parsed.len(), 4);
+
+        let l0 = parsed.get(&0).expect("line 0 blame");
+        assert_eq!(l0.commit_short, "1234567");
+        assert_eq!(l0.author, "Ada Lovelace");
+        assert_eq!(l0.relative_time, "3 days ago");
+        assert_eq!(l0.summary, "feat: add gutter blame");
+
+        // Second line reuses cached commit metadata from short porcelain format.
+        let l1 = parsed.get(&1).expect("line 1 blame");
+        assert_eq!(l1, l0);
+
+        let l2 = parsed.get(&2).expect("line 2 blame");
+        assert_eq!(l2.commit_short, "abcdef1");
+        assert_eq!(l2.author, "Grace Hopper");
+        assert_eq!(l2.relative_time, "2 hours ago");
+        assert_eq!(l2.summary, "fix: handle CRLF lines");
+
+        let l3 = parsed.get(&3).expect("line 3 uncommitted blame");
+        assert_eq!(l3.commit_short, "0000000");
+        assert_eq!(l3.author, "Not Committed Yet");
+        assert_eq!(l3.relative_time, "uncommitted");
+
+        // Public wrapper also parses valid blame without panicking.
+        let via_public = parse_porcelain_blame(&sample);
+        assert_eq!(via_public.len(), 4);
+        assert_eq!(via_public[&0].commit_short, "1234567");
+    }
+
+    #[test]
+    fn porcelain_v1_status_parses_branch_counts_and_all_badge_codes() {
+        let root = Path::new("/workspace/ecclesia");
+        let stdout = "\
+## main...origin/main [ahead 1]
+M  src/staged_mod.rs
+ M src/worktree_mod.rs
+A  src/new_file.rs
+D  src/removed.rs
+?? notes/todo.md
+R  src/old_name.rs -> src/new_name.rs
+UU src/conflict.rs
+!! target/ignored.bin
+";
+        let summary = parse_status_porcelain_v1(root, stdout);
+        assert_eq!(summary.branch.as_deref(), Some("main"));
+        assert_eq!(summary.added, 1);
+        assert_eq!(summary.modified, 4); // M ,  M, R , UU
+        assert_eq!(summary.deleted, 1);
+        assert_eq!(summary.untracked, 1);
+        assert_eq!(summary.file_badges.len(), 7);
+
+        assert_eq!(
+            summary.file_badges.get(&root.join("src/staged_mod.rs")),
+            Some(&GitFileBadge::Modified)
+        );
+        assert_eq!(
+            summary.file_badges.get(&root.join("src/worktree_mod.rs")),
+            Some(&GitFileBadge::Modified)
+        );
+        assert_eq!(
+            summary.file_badges.get(&root.join("src/new_file.rs")),
+            Some(&GitFileBadge::Added)
+        );
+        assert_eq!(
+            summary.file_badges.get(&root.join("src/removed.rs")),
+            Some(&GitFileBadge::Deleted)
+        );
+        assert_eq!(
+            summary.file_badges.get(&root.join("notes/todo.md")),
+            Some(&GitFileBadge::Untracked)
+        );
+        assert_eq!(
+            summary.file_badges.get(&root.join("src/new_name.rs")),
+            Some(&GitFileBadge::Renamed)
+        );
+        assert_eq!(
+            summary.file_badges.get(&root.join("src/conflict.rs")),
+            Some(&GitFileBadge::Conflicted)
+        );
+
+        assert_eq!(GitFileBadge::Modified.code(), "M");
+        assert_eq!(GitFileBadge::Added.code(), "A");
+        assert_eq!(GitFileBadge::Deleted.code(), "D");
+        assert_eq!(GitFileBadge::Untracked.code(), "?");
+        assert_eq!(GitFileBadge::Renamed.code(), "R");
+        assert_eq!(GitFileBadge::Conflicted.code(), "!");
+
+        // Initial branch and detached HEAD headers parse cleanly.
+        let initial = parse_status_porcelain_v1(root, "## No commits yet on dev\n");
+        assert_eq!(initial.branch.as_deref(), Some("dev"));
+        let detached = parse_status_porcelain_v1(root, "## HEAD (no branch)\n");
+        assert_eq!(detached.branch.as_deref(), Some("HEAD"));
+    }
+
+    #[test]
+    fn non_repo_git_helpers_fail_gracefully() {
+        let missing = Path::new("Z:\\__nonexistent_ecclesia_git_dir__");
+        assert!(file_blame_lines(missing, &missing.join("a.rs")).is_empty());
+        assert_eq!(
+            inspect_workspace_git_summary(missing),
+            WorkspaceGitSummary::default()
+        );
+        assert!(head_file_content(missing, &missing.join("a.rs")).is_none());
     }
 }

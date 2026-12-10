@@ -693,6 +693,13 @@ impl ShellServices {
         let _ = self.user_settings.save(&self.workspace_root);
     }
 
+    /// Persists the user's selected Typst preview background reading theme into
+    /// `.ecclesia/settings.json`.
+    pub fn save_typst_preview_bg_theme(&mut self, theme_id: &str) {
+        self.user_settings.typst_preview_bg_theme = theme_id.to_owned();
+        let _ = self.user_settings.save(&self.workspace_root);
+    }
+
     /// Persists the user's selected UI theme family and dark/light appearance.
     pub fn save_theme_preference(&mut self, family_id: &str, dark_mode: bool) {
         self.user_settings.theme_family_id = family_id.to_owned();
@@ -1036,19 +1043,38 @@ impl ShellServices {
 
     /// Syncs `source` into the live `tinymist lsp` session (`didOpen` on first sync, then `didChange`).
     pub fn sync_typst_source_to_lsp(&mut self, source: &str) {
-        let Some(lsp) = self.tinymist_lsp.as_ref() else {
+        let Some((lsp, uri, version, is_open)) = self.take_typst_lsp_sync_handle() else {
             return;
         };
-        if !lsp.is_running() {
-            return;
+        if is_open {
+            lsp.did_open(&uri, source);
+        } else {
+            lsp.did_change(&uri, version, source);
         }
-        if self.typst_doc_version == 0 {
+    }
+
+    /// Advances the Typst LSP document version in `O(1)` and returns the handle needed to send
+    /// `didOpen`/`didChange` off the UI thread inside `blocking(...)`.
+    pub fn take_typst_lsp_sync_handle(
+        &mut self,
+    ) -> Option<(Arc<TinymistLspClient>, String, i32, bool)> {
+        let lsp = self.tinymist_lsp.as_ref()?;
+        if !lsp.is_running() {
+            return None;
+        }
+        let is_open = if self.typst_doc_version == 0 {
             self.typst_doc_version = 1;
-            lsp.did_open(&self.typst_doc_uri, source);
+            true
         } else {
             self.typst_doc_version = self.typst_doc_version.saturating_add(1);
-            lsp.did_change(&self.typst_doc_uri, self.typst_doc_version, source);
-        }
+            false
+        };
+        Some((
+            Arc::clone(lsp),
+            self.typst_doc_uri.clone(),
+            self.typst_doc_version,
+            is_open,
+        ))
     }
 
     /// Formats `source` using the live `tinymist lsp` (`typstyle` / `typstfmt`) engine.

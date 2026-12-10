@@ -35,14 +35,14 @@ unreachable_pub = "deny"
 private_interfaces = "deny"
 
 [workspace.dependencies]
-# Native Shell (NSH v0.8.0 via git tag; works identically locally and in CI)
-nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.8.0", features = ["svg"] }
-nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.8.0", default-features = false, features = ["editor", "math"] }
-nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.8.0", default-features = false }
-nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.8.0", default-features = false }
-nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.8.0", default-features = false, features = ["svg"] }
-nsh-platform-macos = { git = "https://github.com/longbridge/nsh", tag = "v0.8.0", default-features = false, features = ["svg"] }
-nsh-platform-linux = { git = "https://github.com/longbridge/nsh", tag = "v0.8.0", default-features = false, features = ["svg"] }
+# Native Shell (NSH v0.9.0 via git tag; works identically locally and in CI)
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", features = ["svg"] }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false, features = ["editor", "math"] }
+nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
+nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false }
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false, features = ["svg", "webp"] }
+nsh-platform-macos = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false, features = ["svg"] }
+nsh-platform-linux = { git = "https://github.com/longbridge/nsh", tag = "v0.9.0", default-features = false, features = ["svg", "webp"] }
 
 # Universal 597-language syntax highlighting (local checkout of github.com/abelokoj/pygments-rs)
 pygments-rs = { path = "../pygments-rs" }
@@ -116,6 +116,35 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.pygments-rs]
+opt-level = 3
+
+# Keep Typst layout/rasterization, PNG encoding, and NSH rendering/editor hot loops at full
+# `opt-level = 3` (SIMD + inlining) instead of size-throttled `opt-level = "z"`.
+[profile.release.package.typst]
+opt-level = 3
+
+[profile.release.package.typst-layout]
+opt-level = 3
+
+[profile.release.package.typst-render]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.nsh-core]
+opt-level = 3
+
+[profile.release.package.nsh-base]
+opt-level = 3
+
+[profile.release.package.nsh-platform-windows]
 opt-level = 3
 
 [profile.dev.package.pygments-rs]

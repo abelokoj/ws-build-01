@@ -13,7 +13,7 @@ pub const TYPST_ICON_SIZE_MIN: u16 = 12;
 /// Maximum user-selectable size (in px) for Typst sidebar & math symbol icons.
 pub const TYPST_ICON_SIZE_MAX: u16 = 36;
 /// Default size (in px) for Typst sidebar & math symbol icons.
-pub const TYPST_ICON_SIZE_DEFAULT: u16 = 18;
+pub const TYPST_ICON_SIZE_DEFAULT: u16 = 20;
 /// Increment/decrement step (in px) for Typst icon size controls.
 pub const TYPST_ICON_SIZE_STEP: u16 = 2;
 
@@ -33,6 +33,9 @@ pub struct UserSettings {
     pub typst_auto_compile: bool,
     /// Render the Typst output preview document in hue-preserving Dark Mode.
     pub typst_preview_dark_mode: bool,
+    /// Selected Typst preview reading-theme background (`"original"`, `"soft_paper"`, `"sepia"`,
+    /// `"dark"`, `"charcoal"`, `"espresso"`, `"oled"`, `"contrast"`).
+    pub typst_preview_bg_theme: String,
     /// User-configurable size in pixels (`12..=36`, default `18`) for Typst math symbols and
     /// Typst Studio / Preview toolbar icons.
     pub typst_icon_size_px: u16,
@@ -74,6 +77,13 @@ pub struct UserSettings {
     pub typst_smooth_scrolling: bool,
     /// Relative or template directory used when pasting clipboard images (`"$root/assets"`).
     pub typst_on_paste_dir: String,
+    /// Automatically remember and resume the last opened workspace folder and active document
+    /// (with cursor position) on startup when no explicit CLI paths override them.
+    pub remember_last_session: bool,
+    /// Enable `mini.animate`-style GPU cursor trail, panel resize, and modal entrance animations.
+    pub mini_animate_enabled: bool,
+    /// Visual style of the GPU cursor animation (`"comet" | "line" | "glow"`).
+    pub mini_animate_cursor_style: String,
 }
 
 impl Default for UserSettings {
@@ -84,11 +94,12 @@ impl Default for UserSettings {
             typst_preview_ppi: 160,
             typst_auto_compile: true,
             typst_preview_dark_mode: false,
+            typst_preview_bg_theme: "original".to_owned(),
             typst_icon_size_px: TYPST_ICON_SIZE_DEFAULT,
             markdown_auto_preview: true,
             theme_family_id: "ecclesia-neutral".to_owned(),
             dark_mode: true,
-            word_wrap: false,
+            word_wrap: true,
             spell_check_enabled: true,
             show_whitespaces: false,
             show_line_numbers: true,
@@ -104,6 +115,9 @@ impl Default for UserSettings {
             typst_preserve_images_in_dark: true,
             typst_smooth_scrolling: true,
             typst_on_paste_dir: "$root/assets".to_owned(),
+            remember_last_session: true,
+            mini_animate_enabled: true,
+            mini_animate_cursor_style: "comet".to_owned(),
         }
     }
 }
@@ -214,6 +228,211 @@ impl UserSettings {
     }
 }
 
+/// A single disk-backed document tab remembered as part of [`LastSessionState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SavedSessionTab {
+    /// On-disk path of the opened document.
+    pub path: PathBuf,
+    /// 0-based cursor line inside this document.
+    pub cursor_line: u32,
+    /// 0-based cursor column inside this document.
+    pub cursor_col: u32,
+    /// Whether this document had its live Typst or Markdown preview pane open before close.
+    pub preview_open: bool,
+}
+
+/// Global last-session state stored in the user's OS configuration directory
+/// (`%APPDATA%\EcclesiaEditor\last_session.json` on Windows,
+/// `~/.config/EcclesiaEditor/last_session.json` on Linux,
+/// `~/Library/Application Support/EcclesiaEditor/last_session.json` on macOS).
+///
+/// Captures the full workbench state before the app is closed — open workspace folder, all open
+/// disk-backed document tabs, active tab, caret positions, sidebar panel, preview open/zoom/dark
+/// mode, editor font size, and panel toggles — so Ecclesia Editor resumes right where you left off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastSessionState {
+    /// When `true`, Ecclesia automatically restores the remembered workbench state on startup
+    /// unless explicit CLI paths override launch.
+    pub remember_last_session: bool,
+    /// Last opened workspace root directory on disk.
+    pub last_workspace_root: Option<PathBuf>,
+    /// Last active disk-backed document path.
+    pub last_document_path: Option<PathBuf>,
+    /// 0-based cursor line in `last_document_path`.
+    pub last_cursor_line: u32,
+    /// 0-based cursor column in `last_document_path`.
+    pub last_cursor_col: u32,
+    /// All disk-backed tabs that were open before the app was closed, in tab-strip order.
+    pub open_tabs: Vec<SavedSessionTab>,
+    /// Active sidebar panel key (`"explorer"`, `"typst_studio"`, ..., or `"closed"` when hidden).
+    pub sidebar_panel: Option<String>,
+    /// Last Typst preview zoom percentage (e.g. `100`, `115`, `150`).
+    pub preview_zoom_percent: Option<u32>,
+    /// Whether Typst preview Fit-Width auto-scaling was active before close (`None`/`Some(true)` = Fit Width).
+    pub preview_fit_width: Option<bool>,
+    /// Whether Typst output preview dark mode was active before close.
+    pub preview_dark_mode: Option<bool>,
+    /// Selected Typst preview reading-theme background ID before close.
+    pub preview_bg_theme: Option<String>,
+    /// Whether Typst live HTML5 preview mode was active before close.
+    pub preview_html_mode: bool,
+    /// Editor font size in tenths of a point (e.g. `130` for `13.0pt`).
+    pub editor_font_size_x10: Option<u32>,
+    /// Active Markdown preview split mode (`"split"`, `"preview"`, `"source"`).
+    pub markdown_view_mode: Option<String>,
+    /// Whether the integrated terminal drawer was open before close.
+    pub terminal_open: bool,
+    /// Whether Hex Inspector mode was active before close.
+    pub hex_mode: bool,
+    /// Whether the Start Page dashboard was open before close.
+    pub start_page_open: bool,
+}
+
+impl Default for LastSessionState {
+    fn default() -> Self {
+        Self {
+            remember_last_session: true,
+            last_workspace_root: None,
+            last_document_path: None,
+            last_cursor_line: 0,
+            last_cursor_col: 0,
+            open_tabs: Vec::new(),
+            sidebar_panel: None,
+            preview_zoom_percent: None,
+            preview_fit_width: None,
+            preview_dark_mode: None,
+            preview_bg_theme: None,
+            preview_html_mode: false,
+            editor_font_size_x10: None,
+            markdown_view_mode: None,
+            terminal_open: false,
+            hex_mode: false,
+            start_page_open: false,
+        }
+    }
+}
+
+impl LastSessionState {
+    /// Returns the OS-standard global persistence path for `last_session.json`.
+    #[must_use]
+    pub fn default_file_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join("EcclesiaEditor").join("last_session.json"))
+    }
+
+    /// Loads [`LastSessionState`] from `path`, falling back to [`LastSessionState::default`]
+    /// if the file does not exist or cannot be parsed.
+    #[must_use]
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Atomically persists [`LastSessionState`] to `path`.
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Returns the remembered workspace root when resume is enabled and the directory still exists.
+    #[must_use]
+    pub fn resolved_workspace_root(&self) -> Option<PathBuf> {
+        if !self.remember_last_session {
+            return None;
+        }
+        self.last_workspace_root
+            .as_ref()
+            .filter(|dir| dir.is_dir())
+            .cloned()
+    }
+
+    /// Returns the remembered active document path when resume is enabled and the file still exists.
+    #[must_use]
+    pub fn resolved_document_path(&self) -> Option<PathBuf> {
+        if !self.remember_last_session {
+            return None;
+        }
+        self.last_document_path
+            .as_ref()
+            .filter(|file| file.is_file())
+            .cloned()
+    }
+
+    /// Returns all remembered open tabs that still exist on disk (deduplicated, preserving order).
+    /// Falls back to [`Self::resolved_document_path`] for older session files without `open_tabs`.
+    #[must_use]
+    pub fn resolved_open_tabs(&self) -> Vec<SavedSessionTab> {
+        if !self.remember_last_session {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for tab in &self.open_tabs {
+            if tab.path.is_file() && seen.insert(tab.path.clone()) {
+                out.push(tab.clone());
+            }
+        }
+        if out.is_empty()
+            && let Some(doc) = self.resolved_document_path()
+        {
+            out.push(SavedSessionTab {
+                path: doc,
+                cursor_line: self.last_cursor_line,
+                cursor_col: self.last_cursor_col,
+                preview_open: true,
+            });
+        }
+        out
+    }
+
+    /// Concise human-readable status summary shown in the Settings modal.
+    #[must_use]
+    pub fn summary_label(&self) -> String {
+        if !self.remember_last_session {
+            return "Disabled — Ecclesia will start fresh on next launch".to_owned();
+        }
+        let ws_name = self.last_workspace_root.as_ref().map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| p.display().to_string(), ToOwned::to_owned)
+        });
+        let tab_count = self.open_tabs.len();
+        let doc_name = self.last_document_path.as_ref().map(|p| {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| p.display().to_string(), ToOwned::to_owned);
+            let line = self.last_cursor_line.saturating_add(1);
+            if tab_count > 1 {
+                format!("{name} (Ln {line}, {tab_count} open tabs)")
+            } else {
+                format!("{name} (Ln {line})")
+            }
+        });
+        match (ws_name, doc_name) {
+            (Some(ws), Some(doc)) => format!("Saved state: {ws} · {doc}"),
+            (Some(ws), None) => format!("Saved workspace: {ws}"),
+            (None, Some(doc)) => format!("Saved state: {doc}"),
+            (None, None) => {
+                "Enabled — your workspace, open tabs, and layout will be restored on next launch"
+                    .to_owned()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ecclesia_typst::{MathConcealMode, OrderedMarker};
@@ -231,6 +450,7 @@ mod tests {
             typst_preview_ppi: 192,
             typst_auto_compile: true,
             typst_preview_dark_mode: true,
+            typst_preview_bg_theme: "sepia".to_owned(),
             typst_icon_size_px: 24,
             markdown_auto_preview: true,
             theme_family_id: "material".to_owned(),
@@ -251,6 +471,9 @@ mod tests {
             typst_preserve_images_in_dark: false,
             typst_smooth_scrolling: false,
             typst_on_paste_dir: "$root/images".to_owned(),
+            remember_last_session: false,
+            mini_animate_enabled: false,
+            mini_animate_cursor_style: "line".to_owned(),
         };
         settings.save(&dir).expect("save settings");
         let loaded = UserSettings::load(&dir);
@@ -276,6 +499,69 @@ mod tests {
         assert!(parsed.typst_preserve_images_in_dark);
         assert!(parsed.typst_smooth_scrolling);
         assert_eq!(parsed.typst_on_paste_dir, "$root/assets");
+        assert!(parsed.remember_last_session);
+    }
+
+    #[test]
+    fn last_session_state_round_trip_and_resolution_rules() {
+        let base =
+            std::env::temp_dir().join(format!("ecclesia_last_session_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws_dir = base.join("my_project");
+        fs::create_dir_all(&ws_dir).expect("create ws");
+        let doc_file = ws_dir.join("chapter1.typ");
+        fs::write(&doc_file, "= Chapter 1\n\nHello world.\n").expect("create doc");
+        let session_file = base.join("config").join("last_session.json");
+
+        let state = LastSessionState {
+            remember_last_session: true,
+            last_workspace_root: Some(ws_dir.clone()),
+            last_document_path: Some(doc_file.clone()),
+            last_cursor_line: 2,
+            last_cursor_col: 5,
+            open_tabs: vec![SavedSessionTab {
+                path: doc_file.clone(),
+                cursor_line: 2,
+                cursor_col: 5,
+                preview_open: true,
+            }],
+            sidebar_panel: Some("typst_studio".to_owned()),
+            preview_zoom_percent: Some(125),
+            preview_fit_width: Some(false),
+            preview_dark_mode: Some(true),
+            preview_bg_theme: Some("sepia".to_owned()),
+            preview_html_mode: false,
+            editor_font_size_x10: Some(145),
+            markdown_view_mode: Some("split".to_owned()),
+            terminal_open: true,
+            hex_mode: false,
+            start_page_open: false,
+        };
+        state.save_to_path(&session_file).expect("save session");
+
+        let loaded = LastSessionState::load_from_path(&session_file);
+        assert_eq!(loaded, state);
+        assert_eq!(loaded.resolved_workspace_root(), Some(ws_dir.clone()));
+        assert_eq!(loaded.resolved_document_path(), Some(doc_file.clone()));
+        assert_eq!(loaded.resolved_open_tabs().len(), 1);
+        assert!(loaded.summary_label().contains("my_project"));
+        assert!(loaded.summary_label().contains("chapter1.typ (Ln 3)"));
+
+        // Toggling remember_last_session OFF disables both workspace and document resume.
+        let mut disabled = loaded.clone();
+        disabled.remember_last_session = false;
+        assert_eq!(disabled.resolved_workspace_root(), None);
+        assert_eq!(disabled.resolved_document_path(), None);
+        assert!(disabled.resolved_open_tabs().is_empty());
+        assert!(disabled.summary_label().contains("Disabled"));
+
+        // Missing/deleted paths gracefully fall back to None instead of failing.
+        fs::remove_file(&doc_file).expect("delete doc");
+        assert_eq!(loaded.resolved_document_path(), None);
+        assert!(loaded.resolved_open_tabs().is_empty());
+        assert_eq!(loaded.resolved_workspace_root(), Some(ws_dir));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

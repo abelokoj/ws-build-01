@@ -3,9 +3,13 @@
 //!
 //! Zero UI or OS windowing dependencies. Operates directly over [`ecclesia_text::Rope`].
 
+#![forbid(unsafe_code)]
+
 pub mod ex;
+pub mod flash;
 pub mod fsm;
 pub mod lazyvim;
+pub mod mini_edit;
 pub mod mode;
 pub mod motion;
 pub mod registers;
@@ -14,6 +18,7 @@ pub use ex::{
     ExCommand, ExCommandKind, ExError, ExRange, LineAddress, PreviewHunk, SortOptions,
     SubstituteFlags, SubstituteResult, execute_sort, execute_substitute, parse_ex_command,
 };
+pub use flash::{FLASH_LABELS, FlashJumpState, FlashMatch, compute_flash_labels};
 pub use fsm::{
     Direction, InsertEntry, LazyVimAction, ModalEffect, ModalEngine, Operator, PendingState,
     PrefixState, RepeatableAction, ViewportScroll,
@@ -22,6 +27,10 @@ pub use lazyvim::{
     FlashCaseMode, FlashEngine, FlashSplit, FlashTarget, FsOp, HarpoonList, MAX_HARPOON_SLOTS,
     OilDiffEngine, OilDiffError, OilEntry, OilEntryKind, TodoItem, TodoKind, TodoScanner,
     ToggleRegistry, ToggleState, UiToggle, WhichKeyEntry, WhichKeyKind, WhichKeyTree,
+};
+pub use mini_edit::{
+    AutoPairEdit, add_surround, delete_surround, find_delimiter_text_object, replace_surround,
+    should_delete_empty_pair, surround_pair_for, try_auto_pair_char,
 };
 pub use mode::{
     CursorShape, FocusTarget, InputProfile, Key, KeyChord, KeyRoute, VimMode, arbitrate_key,
@@ -41,6 +50,9 @@ const _: () = {
     assert_send_sync::<RegisterBank>();
     assert_send_sync::<WhichKeyTree>();
     assert_send_sync::<FlashEngine>();
+    assert_send_sync::<FlashMatch>();
+    assert_send_sync::<FlashJumpState>();
+    assert_send_sync::<AutoPairEdit>();
     assert_send_sync::<HarpoonList>();
     assert_send_sync::<ToggleRegistry>();
     assert_send_sync::<ExError>();

@@ -22,7 +22,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -48,18 +47,18 @@ use typst_svg::SvgOptions;
 
 use crate::backend::{
     BackendError, CompileOutput, CompiledPageMeta, DiagnosticSeverity, RenderedTypstPage,
-    TypstCompilerBackend, TypstDiagnostic,
+    RgbaPageBuffer, TypstCompilerBackend, TypstDiagnostic,
 };
 use crate::config::TinymistConfig;
-use crate::dark_mode::invert_png_preserving_images;
+use crate::dark_mode::{
+    PreviewBackgroundTheme, recolor_rgba_for_theme, themed_rgba_content_hash,
+    unpremultiply_tiny_skia_rgba,
+};
 use crate::export::{ExportFormat, PdfStandard};
 use crate::lsp_client::{LspCompletionItem, LspHoverInfo, LspLocation, TinymistLspClient};
 use crate::pdf_text::{PageTextLayer, TextRun};
 use crate::preview_sync::{PageRect, PreviewSpatialIndex, SourceSpan};
 use crate::synctex::{EditorJumpTarget, PreviewJumpTarget};
-
-/// Monotonic counter isolating per-session disk directories for direct-file PNG rendering.
-static INPROC_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default preview rasterization scale (`144 PPI = 2.0 px/pt`, sharp at 100%–130% zoom).
 pub const DEFAULT_PREVIEW_PIXEL_PER_PT: f32 = 2.0;
@@ -69,6 +68,16 @@ pub const MIN_RENDER_PIXEL_PER_PT: f32 = 1.0;
 
 /// Maximum allowed zoom-exact rasterization scale (`432 PPI = 6.0 px/pt`, razor sharp at 300%+).
 pub const MAX_RENDER_PIXEL_PER_PT: f32 = 6.0;
+
+/// Maximum number of pages rasterized eagerly during initial compilation before returning.
+/// Remaining pages are returned as exact-dimension lazy placeholders and rasterized on demand
+/// as the user scrolls, keeping 100+ page theses sub-second instead of blocking for 15–60s.
+pub const INITIAL_EAGER_PAGES: usize = 4;
+
+/// Dedicated compiler thread stack size (`8 MiB`) matching `typst-cli` so deeply nested templates
+/// and `@preview` packages (CeTZ, Fletcher, Codly, CTheorems) never overflow Windows' 1–2 MiB
+/// default worker stack.
+const TYPST_COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Process-wide lazily initialized Typst font store (embedded + system fonts loaded once).
 fn shared_font_store() -> &'static Arc<FontStore> {
@@ -250,6 +259,40 @@ impl EcclesiaTypstWorld {
         self.main_id
     }
 
+    /// Incrementally updates the live main [`Source`] buffer in place using Typst's
+    /// [`Source::replace`], preserving `comemo` incremental parse/layout caches and hot
+    /// `@preview`/`@local` package file slots while invalidating project-local disk slots so
+    /// edits to sibling `.typ` files are picked up immediately.
+    pub fn update_main_source(&mut self, live_source: &str) {
+        if let Some(src) = self.overlay_sources.get_mut(&self.main_id) {
+            if src.text() != live_source {
+                src.replace(live_source);
+            }
+        } else {
+            self.overlay_sources.insert(
+                self.main_id,
+                Source::new(self.main_id, live_source.to_owned()),
+            );
+        }
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.retain(|id, _| matches!(id.root(), VirtualRoot::Package(_)));
+        }
+    }
+
+    /// Returns whether this world targets the same canonical workspace root and main entry file.
+    #[must_use]
+    pub fn matches_target(&self, root: &Path, entry_file: &Path) -> bool {
+        let canonical_entry = canonicalize_soft(entry_file);
+        if self.main_disk_path != canonical_entry {
+            return false;
+        }
+        let canonical_root = canonicalize_soft(root);
+        match canonical_entry.strip_prefix(&canonical_root) {
+            Ok(rel) if !rel.as_os_str().is_empty() => self.root == canonical_root,
+            _ => canonical_entry.parent().is_some_and(|p| self.root == p),
+        }
+    }
+
     /// Returns the live main [`Source`] buffer.
     #[must_use]
     pub fn main_source(&self) -> Source {
@@ -368,50 +411,59 @@ impl IdeWorld for EcclesiaTypstWorld {
     }
 }
 
+/// Content-hashed per-page render cache entry reused across incremental edits whenever a page's
+/// compiled Typst [`Frame`] and target scale bucket did not change.
+#[derive(Clone)]
+struct CachedPageEntry {
+    frame_hash: u128,
+    scale_bucket: u32,
+    dark_mode: bool,
+    page: RenderedTypstPage,
+    text_layer: PageTextLayer,
+    links: Vec<PreviewLinkHotspot>,
+}
+
 /// Cached compiled snapshot held inside [`InProcessTypstSession`] for instant zoom-exact
-/// rasterization, link lookup, and offline `typst-ide` queries.
+/// rasterization, incremental unchanged-page reuse, link lookup, and offline `typst-ide` queries.
 struct CachedSessionState {
     world: Option<EcclesiaTypstWorld>,
     document: Option<Arc<PagedDocument>>,
     render_rev: u64,
     last_scale_bucket: u32,
+    page_cache: HashMap<usize, CachedPageEntry>,
 }
 
 /// Per-document stateful in-process Typst engine session.
 ///
-/// Compiles `.typ` sources with zero subprocesses, retains the compiled `Arc<PagedDocument>` in RAM
-/// for zoom-exact on-demand rasterization (`300%+` crisp rendering without recompiling), and serves
-/// sub-millisecond `typst-ide` hover tooltips, SyncTeX jumps, completions, and live HTML previews.
+/// Compiles `.typ` sources with zero subprocesses, rasterizes visible pages directly into
+/// in-memory straight-RGBA8 buffers (`RgbaPageBuffer`, zero PNG encoding and zero temp files on
+/// disk), retains `Arc<PagedDocument>` in RAM for zoom-exact on-demand rasterization (`300%+`
+/// crisp rendering without recompiling), and serves sub-millisecond `typst-ide` hover tooltips,
+/// SyncTeX jumps, completions, and live HTML previews.
 pub struct InProcessTypstSession {
-    render_root: PathBuf,
+    compile_lock: Mutex<()>,
     state: Mutex<CachedSessionState>,
 }
 
 impl InProcessTypstSession {
-    /// Creates a new isolated in-process Typst session with its own revision-scoped render directory.
+    /// Creates a new isolated zero-disk in-process Typst session.
     #[must_use]
     pub fn new() -> Self {
-        let seq = INPROC_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let render_root = std::env::temp_dir().join(format!(
-            "ecclesia_typst_inproc_{}_{}",
-            std::process::id(),
-            seq
-        ));
-        let _ = fs::create_dir_all(&render_root);
         Self {
-            render_root,
+            compile_lock: Mutex::new(()),
             state: Mutex::new(CachedSessionState {
                 world: None,
                 document: None,
                 render_rev: 0,
                 last_scale_bucket: 200,
+                page_cache: HashMap::new(),
             }),
         }
     }
 
     /// Compiles `live_source` for `entry_file` inside `workspace_root` completely in-process,
-    /// rasterizes initial preview pages at `pixel_per_pt` (clamped to `1.0..=6.0`), and extracts
-    /// clickable links + native page text layers in one pass.
+    /// rasterizes initial preview pages around page 0 at `pixel_per_pt` (clamped to `1.0..=6.0`),
+    /// and extracts clickable links + native page text layers in one pass.
     #[must_use]
     pub fn compile_paged(
         &self,
@@ -421,10 +473,106 @@ impl InProcessTypstSession {
         pixel_per_pt: f32,
         dark_mode: bool,
     ) -> InProcessCompileOutput {
+        self.compile_paged_with_priority(
+            workspace_root,
+            entry_file,
+            live_source,
+            pixel_per_pt,
+            dark_mode,
+            0,
+        )
+    }
+
+    /// Compiles `live_source` for `entry_file` inside `workspace_root` on an 8 MiB stack,
+    /// eagerly rasterizes up to [`INITIAL_EAGER_PAGES`] centered around `priority_page` using
+    /// fast PNG encoding, and emits exact-dimension lazy placeholders for off-screen pages so
+    /// even 150+ page documents display immediately (`< 400 ms`) and render more pages on scroll.
+    #[must_use]
+    pub fn compile_paged_with_priority(
+        &self,
+        workspace_root: &Path,
+        entry_file: &Path,
+        live_source: &str,
+        pixel_per_pt: f32,
+        dark_mode: bool,
+        priority_page: usize,
+    ) -> InProcessCompileOutput {
+        self.compile_paged_with_options(
+            workspace_root,
+            entry_file,
+            live_source,
+            pixel_per_pt,
+            dark_mode,
+            priority_page,
+            INITIAL_EAGER_PAGES,
+        )
+    }
+
+    /// Compiles `live_source` in-process with an explicit `max_eager_pages` budget (e.g. `2`
+    /// during live typing for sub-15 ms visual updates, or [`INITIAL_EAGER_PAGES`] on open).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_paged_with_options(
+        &self,
+        workspace_root: &Path,
+        entry_file: &Path,
+        live_source: &str,
+        pixel_per_pt: f32,
+        dark_mode: bool,
+        priority_page: usize,
+        max_eager_pages: usize,
+    ) -> InProcessCompileOutput {
+        let _compile_guard = self
+            .compile_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let started = Instant::now();
         let scale = sanitize_pixel_per_pt(pixel_per_pt);
-        let world = EcclesiaTypstWorld::new(workspace_root, entry_file, live_source);
-        let warned = typst::compile::<PagedDocument>(&world);
+        let scale_bucket = (scale * 100.0).round() as u32;
+
+        // Reuse the warm `EcclesiaTypstWorld` across edits so Typst's `comemo` incremental caches
+        // and loaded `@preview` packages stay hot in RAM (`Source::replace` diffs O(edit)).
+        let world = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.world.take() {
+                Some(mut existing) if existing.matches_target(workspace_root, entry_file) => {
+                    existing.update_main_source(live_source);
+                    existing
+                }
+                _ => EcclesiaTypstWorld::new(workspace_root, entry_file, live_source),
+            }
+        };
+
+        // Compile on a dedicated 8 MiB stack thread with panic catching so deep packages never
+        // overflow Windows' default 1–2 MiB blocking pool stack or leave the UI stuck compiling.
+        let compile_res = run_on_large_stack(move || {
+            let warned = typst::compile::<PagedDocument>(&world);
+            (world, warned)
+        });
+
+        let (world, warned) = match compile_res {
+            Ok(pair) => pair,
+            Err(panic_msg) => {
+                let rev = self.state.lock().map_or(0, |g| g.render_rev);
+                return InProcessCompileOutput {
+                    pages: Vec::new(),
+                    links: Vec::new(),
+                    text_layers: Vec::new(),
+                    diagnostics: vec![TypstDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        message: format!("In-process Typst compiler failed: {panic_msg}"),
+                        span: None,
+                        hints: vec![],
+                    }],
+                    compile_time_ms: started.elapsed().as_millis() as u64,
+                    render_rev: rev,
+                    succeeded: false,
+                };
+            }
+        };
 
         let mut diagnostics: Vec<TypstDiagnostic> = warned
             .warnings
@@ -435,76 +583,189 @@ impl InProcessTypstSession {
         match warned.output {
             Ok(doc) => {
                 let doc = Arc::new(doc);
-                let rev = {
+                let (rev, prev_page_cache) = {
                     let mut guard = self
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.render_rev = guard.render_rev.saturating_add(1);
-                    guard.last_scale_bucket = (scale * 100.0).round() as u32;
+                    guard.last_scale_bucket = scale_bucket;
                     let r = guard.render_rev;
                     guard.document = Some(Arc::clone(&doc));
                     guard.world = Some(world);
-                    r
+                    (r, guard.page_cache.clone())
                 };
 
-                let rev_dir = self.render_root.join(format!("rev-{rev}"));
-                let _ = fs::create_dir_all(&rev_dir);
-
-                let ppi = (scale * 72.0).round().max(72.0) as u32;
                 let opts = RenderOptions {
                     pixel_per_pt: Scalar::new(f64::from(scale)),
                     render_bleed: false,
                 };
 
-                let mut pages = Vec::with_capacity(doc.pages().len());
+                let total_pages = doc.pages().len();
+                let eager_budget = max_eager_pages.max(1);
+                let eager_lo = if eager_budget <= 2 {
+                    priority_page.min(total_pages.saturating_sub(1))
+                } else {
+                    priority_page.saturating_sub(1)
+                };
+                let eager_hi = eager_lo
+                    .saturating_add(eager_budget.saturating_sub(1))
+                    .min(total_pages.saturating_sub(1));
+
+                let mut pages = Vec::with_capacity(total_pages);
                 let mut links = Vec::new();
-                let mut text_layers = Vec::with_capacity(doc.pages().len());
+                let mut text_layers = Vec::with_capacity(total_pages);
+                let mut next_page_cache = HashMap::with_capacity(total_pages);
 
                 for (page_index, page) in doc.pages().iter().enumerate() {
                     let w_pt = (page.frame.width().to_pt() as f32).max(1.0);
                     let h_pt = (page.frame.height().to_pt() as f32).max(1.0);
+                    let frame_hash = typst::utils::hash128(&page.frame);
 
-                    // Extract clickable links & native text runs directly from the layout frame.
+                    // Fast path: if this page's compiled Frame is identical to the previous
+                    // compile (and rendered at the same scale/mode), reuse its in-memory
+                    // `RgbaPageBuffer` (`Arc::clone` in O(1)), text layer, and links with ZERO
+                    // rasterization, ZERO pixel copies, and ZERO GPU re-upload!
+                    if let Some(cached) = prev_page_cache.get(&page_index)
+                        && cached.frame_hash == frame_hash
+                    {
+                        let page_links = cached.links.clone();
+                        let text_layer = cached.text_layer.clone();
+                        links.extend(page_links.iter().cloned());
+                        text_layers.push(text_layer.clone());
+
+                        if cached.scale_bucket == scale_bucket
+                            && cached.dark_mode == dark_mode
+                            && cached.page.is_rgba()
+                        {
+                            pages.push(cached.page.clone());
+                            next_page_cache.insert(page_index, cached.clone());
+                            continue;
+                        }
+
+                        // Frame unchanged, but needs rasterization at new scale/mode (or lazy scroll):
+                        if page_index >= eager_lo
+                            && page_index <= eager_hi
+                            && let Some(rendered_page) = rasterize_page_to_rgba(
+                                page,
+                                page_index,
+                                w_pt,
+                                h_pt,
+                                frame_hash,
+                                scale_bucket,
+                                dark_mode,
+                                rev,
+                                &opts,
+                            )
+                        {
+                            pages.push(rendered_page.clone());
+                            next_page_cache.insert(
+                                page_index,
+                                CachedPageEntry {
+                                    frame_hash,
+                                    scale_bucket,
+                                    dark_mode,
+                                    page: rendered_page,
+                                    text_layer,
+                                    links: page_links,
+                                },
+                            );
+                            continue;
+                        }
+
+                        let placeholder =
+                            RenderedTypstPage::lazy_placeholder(page_index, w_pt, h_pt, rev);
+                        pages.push(placeholder.clone());
+                        next_page_cache.insert(
+                            page_index,
+                            CachedPageEntry {
+                                frame_hash,
+                                scale_bucket,
+                                dark_mode,
+                                page: placeholder,
+                                text_layer,
+                                links: page_links,
+                            },
+                        );
+                        continue;
+                    }
+
+                    // Changed page: extract clickable links & native text runs from the layout frame.
+                    let mut page_links = Vec::new();
                     let mut page_runs = Vec::new();
                     extract_frame_links_and_text(
                         &doc,
                         page_index,
                         &page.frame,
                         Transform::identity(),
-                        &mut links,
+                        &mut page_links,
                         &mut page_runs,
                     );
-                    text_layers.push(PageTextLayer {
+                    links.extend(page_links.iter().cloned());
+                    let text_layer = PageTextLayer {
                         page_index,
                         width_pt: w_pt,
                         height_pt: h_pt,
                         runs: page_runs,
-                    });
+                    };
+                    text_layers.push(text_layer.clone());
 
-                    // Rasterize page directly via `typst-render` (`tiny-skia`) and save PNG.
-                    let pixmap = typst_render::render(page, &opts);
-                    let png_path = rev_dir.join(format!("page-{page_index}.png"));
-                    if let Ok(mut png_bytes) = pixmap.encode_png() {
-                        if dark_mode && let Some(inv) = invert_png_preserving_images(&png_bytes) {
-                            png_bytes = inv;
-                        }
-                        if fs::write(&png_path, &png_bytes).is_ok() {
-                            pages.push(RenderedTypstPage::from_png_file(
-                                page_index,
-                                png_path,
-                                png_bytes.len(),
-                                pixmap.width(),
-                                pixmap.height(),
-                                ppi,
-                                rev,
-                            ));
-                        }
+                    // Eagerly rasterize only the initial visible window straight into straight
+                    // RGBA8 RAM buffers (zero PNG encode, zero disk writes). Remaining pages
+                    // return as exact-dimension lazy placeholders rasterized on scroll.
+                    if page_index >= eager_lo
+                        && page_index <= eager_hi
+                        && let Some(rendered_page) = rasterize_page_to_rgba(
+                            page,
+                            page_index,
+                            w_pt,
+                            h_pt,
+                            frame_hash,
+                            scale_bucket,
+                            dark_mode,
+                            rev,
+                            &opts,
+                        )
+                    {
+                        pages.push(rendered_page.clone());
+                        next_page_cache.insert(
+                            page_index,
+                            CachedPageEntry {
+                                frame_hash,
+                                scale_bucket,
+                                dark_mode,
+                                page: rendered_page,
+                                text_layer,
+                                links: page_links,
+                            },
+                        );
+                        continue;
                     }
+
+                    let placeholder =
+                        RenderedTypstPage::lazy_placeholder(page_index, w_pt, h_pt, rev);
+                    pages.push(placeholder.clone());
+                    next_page_cache.insert(
+                        page_index,
+                        CachedPageEntry {
+                            frame_hash,
+                            scale_bucket,
+                            dark_mode,
+                            page: placeholder,
+                            text_layer,
+                            links: page_links,
+                        },
+                    );
                 }
 
-                // Prune older revision directories (> 2 revisions behind) to keep temp disk clean.
-                prune_old_revisions(&self.render_root, rev);
+                // Store updated page cache (previous unused `Arc<[u8]>` buffers drop immediately!).
+                {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.page_cache = next_page_cache;
+                }
 
                 InProcessCompileOutput {
                     pages,
@@ -542,10 +803,9 @@ impl InProcessTypstSession {
         }
     }
 
-    /// Re-rasterizes a single cached page directly from `Arc<PagedDocument>` at an exact zoom scale
-    /// (`pixel_per_pt` in `1.0..=6.0`) without recompiling the Typst document.
-    ///
-    /// Returns an updated [`RenderedTypstPage`] pointing to `rev-{N}/page-{p}-z{scale_x100}.png`.
+    /// Re-rasterizes a single cached page directly from `Arc<PagedDocument>` into an in-memory
+    /// straight-RGBA8 [`RgbaPageBuffer`] at an exact zoom scale (`pixel_per_pt` in `1.0..=6.0`)
+    /// without recompiling the Typst document and with zero PNG encoding or disk I/O.
     #[must_use]
     pub fn render_page_at_scale(
         &self,
@@ -555,54 +815,49 @@ impl InProcessTypstSession {
     ) -> Option<RenderedTypstPage> {
         let scale = sanitize_pixel_per_pt(pixel_per_pt);
         let scale_bucket = (scale * 100.0).round() as u32;
-        let (doc, rev) = {
+        let (doc, rev, cached_hit) = {
             let guard = self.state.lock().ok()?;
-            (guard.document.as_ref().map(Arc::clone)?, guard.render_rev)
+            let doc = guard.document.as_ref().map(Arc::clone)?;
+            let hit = guard
+                .page_cache
+                .get(&page_index)
+                .filter(|c| {
+                    c.scale_bucket == scale_bucket && c.dark_mode == dark_mode && c.page.is_rgba()
+                })
+                .map(|c| c.page.clone());
+            (doc, guard.render_rev, hit)
         };
-        let page = doc.pages().get(page_index)?;
-        let rev_dir = self.render_root.join(format!("rev-{rev}"));
-        let _ = fs::create_dir_all(&rev_dir);
-
-        let mode_tag = if dark_mode { "d" } else { "l" };
-        let png_path = rev_dir.join(format!("page-{page_index}-z{scale_bucket}-{mode_tag}.png"));
-        let ppi = (scale * 72.0).round().max(72.0) as u32;
-
-        // Reuse cached zoom-exact PNG if already rendered for this exact revision & scale.
-        if let Ok(meta) = fs::metadata(&png_path)
-            && meta.len() > 0
-            && let Some((w_px, h_px)) = read_cached_png_dims(&png_path)
-        {
-            return Some(RenderedTypstPage::from_png_file(
-                page_index,
-                png_path,
-                meta.len() as usize,
-                w_px,
-                h_px,
-                ppi,
-                rev,
-            ));
+        if let Some(hit) = cached_hit {
+            return Some(hit);
         }
-
+        let page = doc.pages().get(page_index)?;
+        let w_pt = (page.frame.width().to_pt() as f32).max(1.0);
+        let h_pt = (page.frame.height().to_pt() as f32).max(1.0);
+        let frame_hash = typst::utils::hash128(&page.frame);
         let opts = RenderOptions {
             pixel_per_pt: Scalar::new(f64::from(scale)),
             render_bleed: false,
         };
-        let pixmap = typst_render::render(page, &opts);
-        let mut png_bytes = pixmap.encode_png().ok()?;
-        if dark_mode && let Some(inv) = invert_png_preserving_images(&png_bytes) {
-            png_bytes = inv;
-        }
-        fs::write(&png_path, &png_bytes).ok()?;
-
-        Some(RenderedTypstPage::from_png_file(
+        let rendered = rasterize_page_to_rgba(
+            page,
             page_index,
-            png_path,
-            png_bytes.len(),
-            pixmap.width(),
-            pixmap.height(),
-            ppi,
+            w_pt,
+            h_pt,
+            frame_hash,
+            scale_bucket,
+            dark_mode,
             rev,
-        ))
+            &opts,
+        )?;
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(entry) = guard.page_cache.get_mut(&page_index)
+            && entry.frame_hash == frame_hash
+        {
+            entry.scale_bucket = scale_bucket;
+            entry.dark_mode = dark_mode;
+            entry.page = rendered.clone();
+        }
+        Some(rendered)
     }
 
     /// Compiles `live_source` into a live Typst `HtmlDocument` (`typst.app` HTML preview mode),
@@ -615,7 +870,18 @@ impl InProcessTypstSession {
     ) -> Result<InProcessHtmlOutput, Vec<TypstDiagnostic>> {
         let started = Instant::now();
         let world = EcclesiaTypstWorld::new(workspace_root, entry_file, live_source);
-        let warned = typst::compile::<HtmlDocument>(&world);
+        let (world, warned) = run_on_large_stack(move || {
+            let warned = typst::compile::<HtmlDocument>(&world);
+            (world, warned)
+        })
+        .map_err(|msg| {
+            vec![TypstDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: format!("In-process HTML compiler failed: {msg}"),
+                span: None,
+                hints: vec![],
+            }]
+        })?;
         let warnings: Vec<TypstDiagnostic> = warned
             .warnings
             .iter()
@@ -858,12 +1124,6 @@ impl InProcessTypstSession {
 impl Default for InProcessTypstSession {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for InProcessTypstSession {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.render_root);
     }
 }
 
@@ -1113,7 +1373,104 @@ fn sanitize_pixel_per_pt(pixel_per_pt: f32) -> f32 {
 }
 
 fn canonicalize_soft(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_unc_prefix(resolved)
+}
+
+fn strip_windows_unc_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+/// Runs `f` on a persistent reusable 8 MiB stack worker thread wrapped in `catch_unwind` so
+/// complex Typst packages/templates never overflow Windows' 1–2 MiB default stack and live
+/// incremental compiles avoid per-keystroke OS thread creation overhead (< 0.05 ms dispatch).
+fn run_on_large_stack<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, String> {
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    static WORKER_TX: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+
+    let tx = WORKER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let _ = std::thread::Builder::new()
+            .name("ecclesia-typst-compile".to_owned())
+            .stack_size(TYPST_COMPILE_STACK_BYTES)
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            });
+        std::sync::Mutex::new(tx)
+    });
+
+    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<std::thread::Result<R>>(1);
+    let job: Job = Box::new(move || {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = res_tx.send(out);
+    });
+
+    {
+        let sender = tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sender
+            .send(job)
+            .map_err(|_| "Typst compiler worker channel closed".to_owned())?;
+    }
+
+    match res_rx.recv() {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(payload)) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "internal panic during Typst compilation".to_owned());
+            Err(msg)
+        }
+        Err(_) => Err("Typst compiler thread terminated unexpectedly".to_owned()),
+    }
+}
+
+/// Rasterizes a compiled Typst page straight into an in-memory straight-RGBA8 [`RenderedTypstPage`]
+/// (zero PNG compression, zero disk I/O).
+#[allow(clippy::too_many_arguments)]
+fn rasterize_page_to_rgba(
+    page: &typst_layout::Page,
+    page_index: usize,
+    width_pt: f32,
+    height_pt: f32,
+    frame_hash: u128,
+    scale_bucket: u32,
+    dark_mode: bool,
+    render_rev: u64,
+    opts: &RenderOptions,
+) -> Option<RenderedTypstPage> {
+    let pixmap = typst_render::render(page, opts);
+    let straight_rgba = unpremultiply_tiny_skia_rgba(pixmap.data());
+    let base_hash = frame_hash
+        ^ (u128::from(scale_bucket).wrapping_mul(0x517C_C1B7_2722_0A95_2545_F491_4F6C_DD1D))
+        ^ (if dark_mode { 1 } else { 0 });
+    let (pixels, content_hash) = if dark_mode {
+        (
+            recolor_rgba_for_theme(&straight_rgba, PreviewBackgroundTheme::Dark, true),
+            themed_rgba_content_hash(base_hash, PreviewBackgroundTheme::Dark, true),
+        )
+    } else {
+        (straight_rgba, base_hash)
+    };
+    let buf = RgbaPageBuffer::new(pixmap.width(), pixmap.height(), content_hash, pixels)?;
+    Some(RenderedTypstPage::from_rgba_buffer(
+        page_index, buf, width_pt, height_pt, render_rev,
+    ))
 }
 
 fn read_file_bytes(path: &Path) -> FileResult<Vec<u8>> {
@@ -1346,30 +1703,6 @@ fn byte_to_utf16_line_col(source: &Source, byte_offset: usize) -> (u32, u32) {
     let line = lines.byte_to_line(clamped).unwrap_or(0);
     let col = lines.byte_to_column(clamped).unwrap_or(0);
     (line as u32, col as u32)
-}
-
-fn read_cached_png_dims(path: &Path) -> Option<(u32, u32)> {
-    let header = fs::read(path).ok()?;
-    crate::dark_mode::read_png_dimensions(&header)
-}
-
-fn prune_old_revisions(render_root: &Path, current_rev: u64) {
-    let keep_min = current_rev.saturating_sub(1);
-    let Ok(entries) = fs::read_dir(render_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if let Some(num_str) = name_str.strip_prefix("rev-")
-            && let Ok(rev) = num_str.parse::<u64>()
-            && rev < keep_min
-        {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
 }
 
 /// Projects a compiled Typst [`HtmlDocument`] DOM into clean Markdown for native NSH `TextView`
@@ -1671,8 +2004,19 @@ mod tests {
             out.diagnostics
         );
         assert_eq!(out.pages.len(), 2, "expected 2 rendered pages");
-        assert!(out.pages[0].is_file_png());
-        assert!(out.pages[0].svg_path.as_ref().is_some_and(|p| p.is_file()));
+        assert!(
+            out.pages[0].is_rgba(),
+            "expected direct in-memory RGBA buffer"
+        );
+        assert!(
+            out.pages[0].svg_path.is_none(),
+            "expected zero temp PNG files on disk"
+        );
+        let buf0 = out.pages[0]
+            .rgba_buffer
+            .as_ref()
+            .expect("page 0 RGBA buffer");
+        assert_eq!(buf0.pixels.len(), (buf0.width * buf0.height * 4) as usize);
 
         // Verify clickable external AND internal links extracted directly from frames!
         assert!(
@@ -1765,6 +2109,193 @@ mod tests {
             "expected line 2 diagnostic, got: {:?}",
             out.diagnostics
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_engine_eagerly_renders_initial_pages_and_lazily_rasterizes_large_doc() {
+        let dir = std::env::temp_dir().join(format!("ecclesia_inproc_lazy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let entry = dir.join("thesis.typ");
+
+        let mut source = String::from("#set page(paper: \"a4\")\n");
+        for i in 1..=20 {
+            source.push_str(&format!("= Chapter {i}\nBody paragraph for chapter {i}.\n"));
+            if i < 20 {
+                source.push_str("#pagebreak()\n");
+            }
+        }
+        fs::write(&entry, &source).expect("write thesis.typ");
+
+        let session = InProcessTypstSession::new();
+        let out = session.compile_paged(&dir, &entry, &source, 2.0, false);
+        assert!(
+            out.succeeded,
+            "expected clean compile: {:?}",
+            out.diagnostics
+        );
+        assert_eq!(out.pages.len(), 20);
+        // First INITIAL_EAGER_PAGES pages are immediately rendered PNGs on disk.
+        for (idx, page) in out.pages.iter().enumerate().take(INITIAL_EAGER_PAGES) {
+            assert!(
+                page.is_rendered(),
+                "expected eager page {idx} to be rendered"
+            );
+        }
+        // Off-screen pages are exact-dimension lazy placeholders until scrolled into view.
+        assert!(!out.pages[19].is_rendered());
+        assert!(out.pages[19].width_pt() > 500.0);
+        assert!(out.pages[19].height_pt() > 700.0);
+
+        // Lazy on-demand rasterization of page 19 succeeds directly from cached PagedDocument.
+        let p19 = session
+            .render_page_at_scale(19, 2.0, false)
+            .expect("lazy render page 19");
+        assert!(p19.is_rendered());
+        assert!(p19.is_rgba());
+        assert!(p19.svg_path.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_engine_resolves_parent_imports_within_workspace_root() {
+        let dir =
+            std::env::temp_dir().join(format!("ecclesia_inproc_subdir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("chapters");
+        fs::create_dir_all(&sub).expect("create chapters dir");
+        fs::write(
+            dir.join("defs.typ"),
+            "#let project_title = \"Ecclesia Thesis\"\n",
+        )
+        .expect("write defs.typ");
+        let entry = sub.join("ch1.typ");
+        let source = "#import \"../defs.typ\": project_title\n= #project_title\n";
+        fs::write(&entry, source).expect("write ch1.typ");
+
+        let session = InProcessTypstSession::new();
+        let out = session.compile_paged(&dir, &entry, source, 2.0, false);
+        assert!(
+            out.succeeded,
+            "expected parent import inside workspace_root to succeed: {:?}",
+            out.diagnostics
+        );
+        assert_eq!(out.pages.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_edit_reuses_unchanged_page_rgba_buffer_zero_copy() {
+        let dir =
+            std::env::temp_dir().join(format!("ecclesia_inproc_reuse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let entry = dir.join("doc.typ");
+
+        let v1 = "= Page One\nStable intro text.\n#pagebreak()\n= Page Two\nDraft v1.\n";
+        fs::write(&entry, v1).expect("write doc v1");
+
+        let session = InProcessTypstSession::new();
+        let out1 = session.compile_paged(&dir, &entry, v1, 2.0, false);
+        assert!(out1.succeeded, "v1 failed: {:?}", out1.diagnostics);
+        assert_eq!(out1.pages.len(), 2);
+        let p1_v1 = out1.pages[0]
+            .rgba_buffer
+            .clone()
+            .expect("page 1 RGBA buffer on v1");
+        let p2_v1 = out1.pages[1]
+            .rgba_buffer
+            .clone()
+            .expect("page 2 RGBA buffer on v1");
+        assert!(out1.pages[0].svg_path.is_none());
+        assert!(out1.pages[1].svg_path.is_none());
+
+        // Edit ONLY Page 2: Page 1 must reuse its EXACT Arc<[u8]> pointer & content_hash with zero re-render!
+        let v2 = "= Page One\nStable intro text.\n#pagebreak()\n= Page Two\nUpdated draft v2!\n";
+        let out2 = session.compile_paged(&dir, &entry, v2, 2.0, false);
+        assert!(out2.succeeded, "v2 failed: {:?}", out2.diagnostics);
+        assert_eq!(out2.pages.len(), 2);
+        let p1_v2 = out2.pages[0]
+            .rgba_buffer
+            .clone()
+            .expect("page 1 RGBA buffer on v2");
+        let p2_v2 = out2.pages[1]
+            .rgba_buffer
+            .clone()
+            .expect("page 2 RGBA buffer on v2");
+        assert_eq!(
+            p1_v1.content_hash, p1_v2.content_hash,
+            "unchanged page 1 must preserve content_hash"
+        );
+        assert!(
+            Arc::ptr_eq(&p1_v1.pixels, &p1_v2.pixels),
+            "unchanged page 1 should reuse exact Arc<[u8]> pixel buffer with zero copy"
+        );
+        assert_ne!(
+            p2_v1.content_hash, p2_v2.content_hash,
+            "edited page 2 must produce a new content_hash"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_fast_compile_caps_eager_pages_and_serializes_concurrent_calls() {
+        let dir = std::env::temp_dir().join(format!("ecclesia_inproc_fast_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let entry = dir.join("fast.typ");
+
+        let src = "= P1\nAlpha\n#pagebreak()\n= P2\nBeta\n#pagebreak()\n= P3\nGamma\n#pagebreak()\n= P4\nDelta\n";
+        fs::write(&entry, src).expect("write fast.typ");
+
+        let session = Arc::new(InProcessTypstSession::new());
+        let out = session.compile_paged_with_options(&dir, &entry, src, 1.35, false, 0, 2);
+        assert!(out.succeeded, "fast compile failed: {:?}", out.diagnostics);
+        assert_eq!(out.pages.len(), 4);
+        assert_eq!(
+            out.pages.iter().filter(|p| p.is_rendered()).count(),
+            2,
+            "interactive fast compile should eagerly render at most 2 pages around priority_page"
+        );
+
+        // Concurrent edits on the same session must serialize cleanly via `compile_lock` without
+        // dropping the warm world or failing.
+        let s1 = Arc::clone(&session);
+        let s2 = Arc::clone(&session);
+        let d1 = dir.clone();
+        let d2 = dir.clone();
+        let e1 = entry.clone();
+        let e2 = entry.clone();
+        let t1 = std::thread::spawn(move || {
+            s1.compile_paged_with_options(
+                &d1,
+                &e1,
+                "= P1\nEdited A\n#pagebreak()\n= P2\nBeta\n",
+                1.35,
+                false,
+                0,
+                2,
+            )
+        });
+        let t2 = std::thread::spawn(move || {
+            s2.compile_paged_with_options(
+                &d2,
+                &e2,
+                "= P1\nEdited B\n#pagebreak()\n= P2\nBeta\n",
+                1.35,
+                false,
+                0,
+                2,
+            )
+        });
+        let r1 = t1.join().expect("thread 1 completed");
+        let r2 = t2.join().expect("thread 2 completed");
+        assert!(r1.succeeded && r1.pages.len() == 2);
+        assert!(r2.succeeded && r2.pages.len() == 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

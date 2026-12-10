@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use ecclesia_ui::controls::{bar_tooltip, close_x_button};
 use ecclesia_ui::icons::{Icon, icon_view};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
@@ -246,6 +247,14 @@ pub(crate) fn preview_tab_bar_view(
                     })
                     .child(
                         button()
+                            .accessibility_label(format!(
+                                "Focus preview {}",
+                                tab_sig.get_untracked().title
+                            ))
+                            .tooltip(bar_tooltip(format!(
+                                "Switch to preview {}",
+                                tab_sig.get_untracked().title
+                            )))
                             .on_press(move || on_select(source_id))
                             .h(px(22.0))
                             .pl(px(7.0))
@@ -268,22 +277,13 @@ pub(crate) fn preview_tab_bar_view(
                                     .text_color(move || theme().foreground),
                             ),
                     )
-                    .child(
-                        button()
-                            .accessibility_label(format!(
-                                "Close Preview {}",
-                                tab_sig.get_untracked().title
-                            ))
-                            .on_press(move || on_close(source_id))
-                            .w(px(17.0))
-                            .h(px(17.0))
-                            .mr(px(2.0))
-                            .rounded(px(4.0))
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(move || theme().accent))
-                            .child(icon_view(Icon::Close, 10.0)),
-                    )
+                    .child(view().mr(px(2.0)).child(close_x_button(
+                        format!("Close Preview {}", tab_sig.get_untracked().title),
+                        17.0,
+                        10.0,
+                        4.0,
+                        move || on_close(source_id),
+                    )))
             },
         ))
 }

@@ -102,7 +102,7 @@ pub enum CommandId {
     IncreaseTypstIconSize,
     /// Decrease the size of Typst math symbol & toolbar icons.
     DecreaseTypstIconSize,
-    /// Reset Typst math symbol & toolbar icons to default size (18px).
+    /// Reset toolbar, sidebar & Typst math symbol icons to default size (20px).
     ResetTypstIconSize,
     /// Zoom in the Typst output preview (`Ctrl+=`).
     TypstPreviewZoomIn,
@@ -180,6 +180,8 @@ pub enum CommandId {
     TypstSaveSnapshot,
     /// Toggle smooth scrolling across editor and preview panes.
     ToggleSmoothScrolling,
+    /// Toggle remembering and resuming the last opened workspace and document on startup.
+    ToggleRememberLastSession,
     /// Open Python sample buffer.
     OpenPythonSample,
     /// Toggle `oil.nvim` editable directory buffer.
@@ -316,6 +318,38 @@ pub enum CommandId {
     RunChainTypstFocus,
     /// Run built-in Command Chain: Air-Gapped Deep Work.
     RunChainAirGapped,
+    /// Open split-preview Fuzzy Picker on workspace files (`Alt+P`).
+    OpenFuzzyPickerFiles,
+    /// Open split-preview Fuzzy Picker on live workspace grep (`Alt+Shift+P`).
+    OpenFuzzyPickerGrep,
+    /// Open split-preview Fuzzy Picker on open buffers.
+    OpenFuzzyPickerBuffers,
+    /// Open split-preview Fuzzy Picker on document symbols.
+    OpenFuzzyPickerSymbols,
+    /// Open split-preview Fuzzy Picker on Git changed files.
+    OpenFuzzyPickerGit,
+    /// Open `grug-far`-style Workspace Search & Replace modal (`Ctrl+Shift+R`).
+    OpenWorkspaceReplace,
+    /// Toggle unified Problems, TODOs & References bottom drawer (`Ctrl+Alt+T`).
+    ToggleTroubleDrawer,
+    /// Start `flash.nvim`-style label-jump navigation (`Alt+J`).
+    StartFlashJump,
+    /// Toggle Zen / Focus paragraph dimming (`Alt+Shift+Z`).
+    ToggleFocusDimMode,
+    /// Toggle universal auto-pairs (`mini.pairs`).
+    ToggleAutoPairs,
+    /// Surround selection with parentheses `(...)` (`mini.surround`).
+    SurroundSelectionParens,
+    /// Surround selection with double quotes `"..."` (`mini.surround`).
+    SurroundSelectionQuotes,
+    /// Surround selection with square brackets `[...]` (`mini.surround`).
+    SurroundSelectionBrackets,
+    /// Toggle active-line Git blame display (`Ctrl+Alt+B`).
+    ToggleGitBlameInline,
+    /// Toggle `mini.animate` smooth cursor trail, scroll, panel resize, and modal motion (`Ctrl+Alt+A`).
+    ToggleMiniAnimate,
+    /// Cycle `mini.animate` cursor animation style (`Comet` -> `Path Line` -> `Glow Pulse`).
+    CycleCursorAnimationStyle,
 }
 
 /// Static descriptor for a Quick Command entry.
@@ -599,7 +633,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: CommandId::ResetTypstIconSize,
-        title: "Typst: Reset Icon & Math Symbol Size (18px)",
+        title: "Toolbar & Typst: Reset Icon Size (20px)",
         category: "Typst",
         shortcut: "Ctrl+Alt+0",
     },
@@ -829,6 +863,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::ToggleSmoothScrolling,
         title: "View: Toggle Smooth Scrolling",
         category: "View",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleRememberLastSession,
+        title: "Session: Toggle Remember Last Workspace & Document",
+        category: "Workspaces",
         shortcut: "",
     },
     CommandSpec {
@@ -1269,6 +1309,102 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "Workbench",
         shortcut: "F2",
     },
+    CommandSpec {
+        id: CommandId::OpenFuzzyPickerFiles,
+        title: "Fuzzy Picker: Find Files",
+        category: "Picker",
+        shortcut: "Alt+P",
+    },
+    CommandSpec {
+        id: CommandId::OpenFuzzyPickerGrep,
+        title: "Fuzzy Picker: Live Grep Workspace",
+        category: "Picker",
+        shortcut: "Alt+Shift+P",
+    },
+    CommandSpec {
+        id: CommandId::OpenFuzzyPickerBuffers,
+        title: "Fuzzy Picker: Open Buffers",
+        category: "Picker",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::OpenFuzzyPickerSymbols,
+        title: "Fuzzy Picker: Document Symbols",
+        category: "Picker",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::OpenFuzzyPickerGit,
+        title: "Fuzzy Picker: Git Changed Files",
+        category: "Picker",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::OpenWorkspaceReplace,
+        title: "Workspace Search & Replace (grug-far)",
+        category: "Search",
+        shortcut: "Ctrl+Shift+R",
+    },
+    CommandSpec {
+        id: CommandId::ToggleTroubleDrawer,
+        title: "Toggle Problems, TODOs & References Drawer (Trouble)",
+        category: "Diagnostics",
+        shortcut: "Ctrl+Alt+T",
+    },
+    CommandSpec {
+        id: CommandId::StartFlashJump,
+        title: "Flash Jump: Label Navigation",
+        category: "Navigation",
+        shortcut: "Alt+J",
+    },
+    CommandSpec {
+        id: CommandId::ToggleFocusDimMode,
+        title: "Toggle Zen Focus Paragraph Dimming",
+        category: "View",
+        shortcut: "Alt+Shift+Z",
+    },
+    CommandSpec {
+        id: CommandId::ToggleAutoPairs,
+        title: "Toggle Universal Auto-Pairs",
+        category: "Editor",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::SurroundSelectionParens,
+        title: "Surround Selection with Parentheses (...)",
+        category: "Editor",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::SurroundSelectionQuotes,
+        title: "Surround Selection with Double Quotes \"...\"",
+        category: "Editor",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::SurroundSelectionBrackets,
+        title: "Surround Selection with Square Brackets [...]",
+        category: "Editor",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleGitBlameInline,
+        title: "Toggle Active-Line Git Blame",
+        category: "Git",
+        shortcut: "Ctrl+Alt+B",
+    },
+    CommandSpec {
+        id: CommandId::ToggleMiniAnimate,
+        title: "Toggle Mini Animate (Smooth Cursor, Panels & Modals)",
+        category: "View",
+        shortcut: "Ctrl+Alt+A",
+    },
+    CommandSpec {
+        id: CommandId::CycleCursorAnimationStyle,
+        title: "Mini Animate: Cycle Cursor Style (Comet / Path Line / Glow)",
+        category: "View",
+        shortcut: "",
+    },
 ];
 
 /// Inline evaluation result for Quick Commands (`=` math, `emmet:` expansion, `sym:` Typst symbol).
@@ -1582,6 +1718,23 @@ mod tests {
             CommandId::TypstAddReviewComment,
             CommandId::TypstSaveSnapshot,
             CommandId::ToggleSmoothScrolling,
+            CommandId::ToggleRememberLastSession,
+            CommandId::OpenFuzzyPickerFiles,
+            CommandId::OpenFuzzyPickerGrep,
+            CommandId::OpenFuzzyPickerBuffers,
+            CommandId::OpenFuzzyPickerSymbols,
+            CommandId::OpenFuzzyPickerGit,
+            CommandId::OpenWorkspaceReplace,
+            CommandId::ToggleTroubleDrawer,
+            CommandId::StartFlashJump,
+            CommandId::ToggleFocusDimMode,
+            CommandId::ToggleAutoPairs,
+            CommandId::SurroundSelectionParens,
+            CommandId::SurroundSelectionQuotes,
+            CommandId::SurroundSelectionBrackets,
+            CommandId::ToggleGitBlameInline,
+            CommandId::ToggleMiniAnimate,
+            CommandId::CycleCursorAnimationStyle,
         ];
         for id in expected {
             assert!(seen_ids.contains(&id), "missing {id:?} in COMMANDS");

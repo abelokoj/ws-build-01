@@ -17,7 +17,7 @@ pub struct WordGoal {
 }
 
 /// Complete document & syntax-aware prose analytics snapshot.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProseMetrics {
     /// Raw O(log N) word count from the buffer rope.
     pub raw_words: u64,

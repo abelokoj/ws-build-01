@@ -179,6 +179,14 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "mod+alt+]",
     "mod+alt+[",
     "mod+alt+0",
+    "alt+p",
+    "alt+shift+p",
+    "mod+shift+r",
+    "mod+alt+t",
+    "alt+j",
+    "alt+shift+z",
+    "mod+alt+b",
+    "mod+alt+a",
     "mod+k",
     "escape",
 ];
@@ -329,6 +337,16 @@ pub(crate) fn register_shell_shortcuts(
     bind("mod+alt+]", CommandId::IncreaseTypstIconSize);
     bind("mod+alt+[", CommandId::DecreaseTypstIconSize);
     bind("mod+alt+0", CommandId::ResetTypstIconSize);
+
+    // --- 5b. LazyVim-Inspired Power Tools (Fuzzy Picker, Grug-Far, Trouble, Flash, Zen Dim, Git Blame) ---
+    bind("alt+p", CommandId::OpenFuzzyPickerFiles);
+    bind("alt+shift+p", CommandId::OpenFuzzyPickerGrep);
+    bind("mod+shift+r", CommandId::OpenWorkspaceReplace);
+    bind("mod+alt+t", CommandId::ToggleTroubleDrawer);
+    bind("alt+j", CommandId::StartFlashJump);
+    bind("alt+shift+z", CommandId::ToggleFocusDimMode);
+    bind("mod+alt+b", CommandId::ToggleGitBlameInline);
+    bind("mod+alt+a", CommandId::ToggleMiniAnimate);
 
     // --- 6. Standard VS Code Two-Key Chord Prefix (`Ctrl+K ...`) ---
     on_key_with("mod+k", ALWAYS_OVERRIDE, move |_| {

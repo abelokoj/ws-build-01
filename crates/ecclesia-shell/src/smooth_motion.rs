@@ -731,4 +731,28 @@ mod tests {
             250.0
         );
     }
+
+    #[test]
+    fn independent_editor_and_preview_zoom_tracks_stay_isolated() {
+        let mut z = SmoothZoomState::with_initial(13.0, 125.0);
+
+        // Editor-only Ctrl+Wheel nudge must NOT alter preview zoom percentage.
+        z.nudge_editor_zoom(2.0);
+        while z.step_frame().0 {}
+        assert!((z.current_font_pt - 15.0).abs() < 1e-4);
+        assert!((z.current_preview_pct - 125.0).abs() < 1e-4);
+
+        // Preview-only Ctrl+Wheel nudge must NOT alter editor font size.
+        z.nudge_preview_zoom(25.0);
+        while z.step_frame().0 {}
+        assert!((z.current_font_pt - 15.0).abs() < 1e-4);
+        assert!((z.current_preview_pct - 150.0).abs() < 1e-4);
+
+        // Global Ctrl++ nudges both editor font size and preview zoom together.
+        z.nudge_editor_zoom(1.5);
+        z.nudge_preview_zoom(15.0);
+        while z.step_frame().0 {}
+        assert!((z.current_font_pt - 16.5).abs() < 1e-4);
+        assert!((z.current_preview_pct - 165.0).abs() < 1e-4);
+    }
 }

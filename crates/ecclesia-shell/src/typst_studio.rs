@@ -35,7 +35,7 @@ use ecclesia_typst::{
     compute_typst_document_metrics, extract_typst_labels, extract_typst_outline, search_symbols,
     symbols_by_category, typst_command_catalog, typst_symbol_catalog, typst_template_gallery,
 };
-use ecclesia_ui::controls::{ButtonVariant, action_button, pill_badge, search_input};
+use ecclesia_ui::controls::{ButtonVariant, action_button, bar_tooltip, pill_badge, search_input};
 use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized};
 use ecclesia_ui::theme::{DEFAULT_CODE_FONT_STACK, DEFAULT_MATH_FONT_STACK};
 use nsh_base::{button, theme};
@@ -494,7 +494,7 @@ fn studio_tab_strip(
     on_reset_icon_size: impl Fn() + Copy + 'static,
     on_increase_icon_size: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let tab_icon_px = move || (f32::from(cx.icon_size_px.get()) * 0.80).clamp(12.0, 22.0);
+    let tab_icon_px = move || f32::from(cx.icon_size_px.get()).clamp(16.0, 26.0);
     let mut strip = view()
         .flex_row()
         .items_center()
@@ -511,6 +511,7 @@ fn studio_tab_strip(
             button()
                 .on_press(move || cx.studio_tab.set(tab))
                 .accessibility_label(tab.label())
+                .tooltip(bar_tooltip(tab.label()))
                 .selected(move || cx.studio_tab.get() == tab)
                 .flex_1()
                 .h(move || px((tab_icon_px() + 12.0).clamp(24.0, 36.0)))
@@ -545,6 +546,7 @@ fn studio_tab_strip(
                     button()
                         .on_press(on_decrease_icon_size)
                         .accessibility_label("Decrease Typst Icon Size")
+                        .tooltip(bar_tooltip("Decrease Typst Icon Size"))
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(move || theme().radius * 0.5)
@@ -559,6 +561,7 @@ fn studio_tab_strip(
                     button()
                         .on_press(on_reset_icon_size)
                         .accessibility_label("Reset Typst Icon Size")
+                        .tooltip(bar_tooltip("Reset Typst Icon Size to 20px"))
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(move || theme().radius * 0.5)
@@ -574,6 +577,7 @@ fn studio_tab_strip(
                     button()
                         .on_press(on_increase_icon_size)
                         .accessibility_label("Increase Typst Icon Size")
+                        .tooltip(bar_tooltip("Increase Typst Icon Size"))
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(move || theme().radius * 0.5)

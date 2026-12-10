@@ -1,12 +1,15 @@
 //! Persistent User Settings modal for configuring appearance themes, system `typst` and
 //! `tinymist` binary paths, icon sizing, and Typst / Smooth Scrolling experience preferences.
 
-use ecclesia_ui::controls::{ButtonVariant, action_button, pill_badge, search_input};
+use ecclesia_ui::controls::{
+    ButtonVariant, action_button, close_action_button, pill_badge, search_input,
+};
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::FAMILIES;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
+use crate::mini_animate::{CursorMotionStyle, MotionMode, modal_enter_motion};
 use crate::typst_preview::TypstLiveState;
 
 /// Reactive toggle handles for Typst editing, inline math concealing, live preview rendering,
@@ -16,6 +19,10 @@ use crate::typst_preview::TypstLiveState;
 pub(crate) struct TypstExperienceSettings {
     /// Enable smooth wheel scrolling across editor and preview panes.
     pub smooth_scrolling: Signal<bool>,
+    /// Enable `mini.animate` GPU cursor trail, panel resize, and modal entrance animations.
+    pub mini_animate_enabled: Signal<bool>,
+    /// Active `mini.animate` cursor rendering style (`Comet`, `Path Line`, `Glow Pulse`).
+    pub mini_animate_cursor_style: Signal<CursorMotionStyle>,
     /// Enable inline Typst math concealing (`typst-math` parity).
     pub math_conceal_enabled: Signal<bool>,
     /// Active inline math concealing complexity tier (`"off" | "basic" | "medium" | "complex"`).
@@ -30,6 +37,10 @@ pub(crate) struct TypstExperienceSettings {
     pub prose_shortcuts: Signal<bool>,
     /// Auto-expand Typst math snippets while typing inside `$...$` math blocks.
     pub auto_expand_math_snippets: Signal<bool>,
+    /// Remember and automatically resume the last opened workspace folder and active document.
+    pub remember_last_session: Signal<bool>,
+    /// Human-readable status summary of the currently remembered workspace/document.
+    pub session_summary: Signal<String>,
 }
 
 /// Cycles the persisted math conceal tier (`"off"` -> `"basic"` -> `"medium"` -> `"complex"`).
@@ -73,6 +84,7 @@ fn toggle_setting_row(
         )
         .child(
             button()
+                .accessibility_label(title)
                 .on_press(move || {
                     signal.update(|v| *v = !*v);
                     on_change();
@@ -108,6 +120,50 @@ fn toggle_setting_row(
                             }
                         }),
                 ),
+        )
+}
+
+/// Renders the Startup & Session Resume section (remember last workspace & active document).
+fn session_resume_section(
+    exp: TypstExperienceSettings,
+    on_change: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1()
+        .pb_2()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text("Startup & Session Resume")
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().popover_foreground),
+                )
+                .child(view().flex_1())
+                .child(pill_badge(move || {
+                    if exp.remember_last_session.get() {
+                        "Resume On".to_owned()
+                    } else {
+                        "Fresh Start".to_owned()
+                    }
+                })),
+        )
+        .child(toggle_setting_row(
+            "Remember Last Workspace & Document",
+            "Restore your last workspace, open tabs, preview layout, sidebar, and cursor state from before closing",
+            exp.remember_last_session,
+            on_change,
+        ))
+        .child(
+            text(move || exp.session_summary.get())
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
         )
 }
 
@@ -169,6 +225,51 @@ fn typst_experience_section(
             on_change,
         ))
         .child(toggle_setting_row(
+            "Mini Animate (Smooth Cursor, Panels & Modals)",
+            "GPU-composited cursor trail while typing/jumping plus smooth panel resize & modal open",
+            exp.mini_animate_enabled,
+            on_change,
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .py(px(2.0))
+                .child(
+                    text("Cursor Trail Style (mini.animate)")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(view().flex_1())
+                .child(
+                    button()
+                        .accessibility_label("Cycle Mini Animate Cursor Trail Style")
+                        .on_press(move || {
+                            exp.mini_animate_cursor_style.update(|s| *s = s.next());
+                            on_change();
+                        })
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().secondary)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .child(
+                            text(move || {
+                                format!(
+                                    "Cursor: {}",
+                                    exp.mini_animate_cursor_style.get().label()
+                                )
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().secondary_foreground),
+                        ),
+                ),
+        )
+        .child(toggle_setting_row(
             "Inline Math Concealing",
             "Render Typst $...$ symbols, scripts, and accents inline (reveals on caret line)",
             exp.math_conceal_enabled,
@@ -223,6 +324,7 @@ pub(crate) fn settings_modal(
     on_decrease_icon_size: impl Fn() + Copy + 'static,
     on_reset_icon_size: impl Fn() + Copy + 'static,
     on_increase_icon_size: impl Fn() + Copy + 'static,
+    on_set_icon_size: impl Fn(u16) + Copy + 'static,
     on_save_and_apply: impl Fn() + Copy + 'static,
     on_auto_detect: impl Fn() + Copy + 'static,
     on_close: impl Fn() + Copy + 'static,
@@ -239,6 +341,7 @@ pub(crate) fn settings_modal(
         on_decrease_icon_size,
         on_reset_icon_size,
         on_increase_icon_size,
+        on_set_icon_size,
         on_save_and_apply,
         on_auto_detect,
         on_close,
@@ -263,12 +366,21 @@ pub(crate) fn settings_modal_with_experience(
     on_decrease_icon_size: impl Fn() + Copy + 'static,
     on_reset_icon_size: impl Fn() + Copy + 'static,
     on_increase_icon_size: impl Fn() + Copy + 'static,
+    on_set_icon_size: impl Fn(u16) + Copy + 'static,
     on_save_and_apply: impl Fn() + Copy + 'static,
     on_auto_detect: impl Fn() + Copy + 'static,
     on_close: impl Fn() + Copy + 'static,
     experience: Option<TypstExperienceSettings>,
     on_experience_change: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let modal_mode = experience.map_or(MotionMode::Instant, |exp| {
+        MotionMode::resolve(
+            exp.mini_animate_enabled.get_untracked(),
+            false,
+            reduce_motion(),
+        )
+    });
+    let modal_motion = modal_enter_motion(modal_mode);
     view()
         .absolute()
         .top(px(48.0))
@@ -277,6 +389,7 @@ pub(crate) fn settings_modal_with_experience(
         .items_center()
         .child(
             view()
+                .bind_motion(&modal_motion)
                 .w(px(560.0))
                 .max_h(px(640.0))
                 .p_4()
@@ -306,9 +419,9 @@ pub(crate) fn settings_modal_with_experience(
                         )
                         .child(view().flex_1())
                         .child(
-                            view().flex_shrink(0.0).child(action_button(
+                            view().flex_shrink(0.0).child(close_action_button(
                                 "Close",
-                                ButtonVariant::Ghost,
+                                "Close Settings (Esc)",
                                 on_close,
                             )),
                         ),
@@ -319,6 +432,7 @@ pub(crate) fn settings_modal_with_experience(
                         view()
                             .flex_col()
                             .gap_3()
+                            .pr(px(12.0))
                             // Appearance & Theme Preset Section (includes official Dracula #282A36 / #F8F8F2 / #BD93F9)
                             .child(
                                 view()
@@ -430,8 +544,50 @@ pub(crate) fn settings_modal_with_experience(
                                                 .text_xs()
                                                 .text_color(move || theme().muted_foreground)
                                         },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            FAMILIES[family_idx.get() % FAMILIES.len()].id
+                                                == "tokyo-night"
+                                        },
+                                        move || {
+                                            text(move || {
+                                                if dark_mode.get() {
+                                                    "Tokyo Night Palette: Background #1A1B26 · Foreground #C0CAF5 · Accent #7AA2F7"
+                                                } else {
+                                                    "Tokyo Night Day Palette: Background #E1E2E7 · Foreground #343B58 · Accent #3760BF"
+                                                }
+                                            })
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground)
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            FAMILIES[family_idx.get() % FAMILIES.len()].id
+                                                == "catppuccin"
+                                        },
+                                        move || {
+                                            text(move || {
+                                                if dark_mode.get() {
+                                                    "Catppuccin Mocha Palette: Background #1E1E2E · Foreground #CDD6F4 · Accent #CBA6F7"
+                                                } else {
+                                                    "Catppuccin Latte Palette: Background #EFF1F5 · Foreground #4C4F69 · Accent #8839EF"
+                                                }
+                                            })
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground)
+                                        },
                                     )),
                             )
+                            // Startup & Session Resume Section
+                            .child(when(
+                                move || experience.is_some(),
+                                move || {
+                                    let exp = experience.expect("checked Some");
+                                    session_resume_section(exp, on_experience_change)
+                                },
+                            ))
                             // Typst Path Section
                             .child(
                                 view()
@@ -570,7 +726,7 @@ pub(crate) fn settings_modal_with_experience(
                                             .items_center()
                                             .gap_2()
                                             .child(
-                                                text("Typst Icons & Math Symbols Size")
+                                                text("Toolbar, Sidebar & Math Icons Size")
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(move || theme().popover_foreground),
@@ -581,10 +737,64 @@ pub(crate) fn settings_modal_with_experience(
                                             })),
                                     )
                                     .child(
-                                        text("Adjust the size of math symbol icons, Typst Studio tabs, and Typst preview toolbar icons (12px–36px):")
+                                        text("Resize icons across the app toolbar, left rail, Typst preview bar, and math symbol palette (12px–36px):")
                                             .text_xs()
                                             .text_color(move || theme().muted_foreground),
                                     )
+                                    .child({
+                                        let mut presets =
+                                            view().flex_row().flex_wrap().items_center().gap_1();
+                                        for (px_val, label) in [
+                                            (16_u16, "16px Small"),
+                                            (20_u16, "20px Default"),
+                                            (24_u16, "24px Large"),
+                                            (28_u16, "28px XL"),
+                                            (32_u16, "32px Huge"),
+                                        ] {
+                                            let is_sel = move || typst_icon_size_px.get() == px_val;
+                                            presets = presets.child(
+                                                button()
+                                                    .accessibility_label(format!(
+                                                        "Set Toolbar Icon Size to {label}"
+                                                    ))
+                                                    .selected(is_sel)
+                                                    .on_press(move || on_set_icon_size(px_val))
+                                                    .cursor(Cursor::Pointer)
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(move || {
+                                                        if is_sel() {
+                                                            theme().primary
+                                                        } else {
+                                                            theme().border
+                                                        }
+                                                    })
+                                                    .bg(move || {
+                                                        if is_sel() {
+                                                            theme().primary
+                                                        } else {
+                                                            theme().secondary
+                                                        }
+                                                    })
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .child(
+                                                        text(label)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || {
+                                                                if is_sel() {
+                                                                    theme().primary_foreground
+                                                                } else {
+                                                                    theme().secondary_foreground
+                                                                }
+                                                            }),
+                                                    ),
+                                            );
+                                        }
+                                        presets
+                                    })
                                     .child(
                                         view()
                                             .flex_row()
@@ -601,7 +811,7 @@ pub(crate) fn settings_modal_with_experience(
                                                 on_increase_icon_size,
                                             ))
                                             .child(action_button(
-                                                "Reset (18px)",
+                                                "Reset (20px)",
                                                 ButtonVariant::Ghost,
                                                 on_reset_icon_size,
                                             )),

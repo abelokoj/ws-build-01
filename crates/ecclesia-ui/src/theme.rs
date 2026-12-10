@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! OKLCH lightness-ladder palette engine, starter theme families, and WCAG AA/AAA contrast audit.
 //!
 //! Modeled on `EcclesiaPDF`'s proven OKLCH architecture: every theme family supplies `(hue, chroma, tint)`
@@ -13,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 pub use crate::scrollbar::{
-    SCROLLBAR_MAX_THUMB_PX, SCROLLBAR_MIN_THUMB_PX, SCROLLBAR_TRACK_WIDTH_PX,
-    compute_bounded_thumb_length, install_global_scrollbar,
+    SCROLLBAR_IDLE_WIDTH_PX, SCROLLBAR_MAX_THUMB_PX, SCROLLBAR_MIN_THUMB_PX,
+    SCROLLBAR_TRACK_WIDTH_PX, compute_bounded_thumb_length, compute_scrollbar_display_width,
+    install_global_scrollbar,
 };
 
 /// Default monospace code font stack with bundled hinted `Maple Mono NF` first.
@@ -118,8 +120,10 @@ pub struct ThemeFamily {
 }
 
 /// Built-in starter theme families (`DESIGN.md` §2), including official **Dracula**
-/// (`#282A36` / `#F8F8F2` / `#BD93F9`) and **Material** (`#212121` / `#EEFFFF` / `#80CBC4`).
-pub const FAMILIES: [ThemeFamily; 7] = [
+/// (`#282A36` / `#F8F8F2` / `#BD93F9`), **Material** (`#212121` / `#EEFFFF` / `#80CBC4`),
+/// **Tokyo Night** (`#1A1B26` / `#C0CAF5` / `#7AA2F7`), and **Catppuccin**
+/// (`#1E1E2E` / `#CDD6F4` / `#CBA6F7`).
+pub const FAMILIES: [ThemeFamily; 9] = [
     ThemeFamily {
         id: "ecclesia-neutral",
         label: "Ecclesia Cobalt",
@@ -140,6 +144,20 @@ pub const FAMILIES: [ThemeFamily; 7] = [
         hue: 175.0,
         chroma: 0.12,
         tint: 0.0,
+    },
+    ThemeFamily {
+        id: "tokyo-night",
+        label: "Tokyo Night",
+        hue: 262.0,
+        chroma: 0.15,
+        tint: 0.07,
+    },
+    ThemeFamily {
+        id: "catppuccin",
+        label: "Catppuccin",
+        hue: 295.0,
+        chroma: 0.15,
+        tint: 0.07,
     },
     ThemeFamily {
         id: "crimson-slate",
@@ -833,6 +851,182 @@ fn build_material_light() -> Map<String, Value> {
         .collect()
 }
 
+/// Official Tokyo Night Dark surface & accent tokens (`#1A1B26` bg, `#16161E` sidebar,
+/// `#C0CAF5` fg, `#7AA2F7` blue primary accent, `#BB9AF7` magenta secondary accent).
+fn build_tokyo_night_dark() -> Map<String, Value> {
+    let entries: [(&str, &str); 33] = [
+        ("background", "#1A1B26"),
+        ("foreground", "#C0CAF5"),
+        ("card", "#1F2335"),
+        ("card-foreground", "#C0CAF5"),
+        ("popover", "#24283B"),
+        ("popover-foreground", "#C0CAF5"),
+        ("primary", "#7AA2F7"),
+        ("primary-foreground", "#1A1B26"),
+        ("secondary", "#24283B"),
+        ("secondary-foreground", "#C0CAF5"),
+        ("muted", "#24283B"),
+        ("muted-foreground", "#9AA5CE"),
+        ("accent", "#292E42"),
+        ("accent-foreground", "#C0CAF5"),
+        ("border", "#292E42"),
+        ("input", "#414868"),
+        ("ring", "#7AA2F7"),
+        ("sidebar", "#16161E"),
+        ("sidebar-foreground", "#C0CAF5"),
+        ("sidebar-accent", "#292E42"),
+        ("sidebar-accent-foreground", "#C0CAF5"),
+        ("sidebar-border", "#292E42"),
+        ("sidebar-primary", "#7AA2F7"),
+        ("sidebar-primary-foreground", "#1A1B26"),
+        ("sidebar-ring", "#7AA2F7"),
+        ("destructive", "#F7768E"),
+        ("destructive-foreground", "#16161E"),
+        ("tab-bar", "#16161E"),
+        ("editor-bg", "#1A1B26"),
+        ("success", "#9ECE6A"),
+        ("warning", "#E0AF68"),
+        ("info", "#7DCFFF"),
+        ("typst-accent", "#BB9AF7"),
+    ];
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
+        .collect()
+}
+
+/// Official Tokyo Night Day light counterpart (`#E1E2E7` bg, `#D5D6DB` sidebar, `#343B58` fg,
+/// `#3760BF` primary accent).
+fn build_tokyo_night_light() -> Map<String, Value> {
+    let entries: [(&str, &str); 33] = [
+        ("background", "#E1E2E7"),
+        ("foreground", "#343B58"),
+        ("card", "#E9E9ED"),
+        ("card-foreground", "#343B58"),
+        ("popover", "#EDEEF2"),
+        ("popover-foreground", "#343B58"),
+        ("primary", "#3760BF"),
+        ("primary-foreground", "#FFFFFF"),
+        ("secondary", "#D5D6DB"),
+        ("secondary-foreground", "#343B58"),
+        ("muted", "#D5D6DB"),
+        ("muted-foreground", "#565A6E"),
+        ("accent", "#C4C8DA"),
+        ("accent-foreground", "#343B58"),
+        ("border", "#C4C8DA"),
+        ("input", "#9699A3"),
+        ("ring", "#3760BF"),
+        ("sidebar", "#D5D6DB"),
+        ("sidebar-foreground", "#343B58"),
+        ("sidebar-accent", "#C4C8DA"),
+        ("sidebar-accent-foreground", "#343B58"),
+        ("sidebar-border", "#C4C8DA"),
+        ("sidebar-primary", "#3760BF"),
+        ("sidebar-primary-foreground", "#FFFFFF"),
+        ("sidebar-ring", "#3760BF"),
+        ("destructive", "#C64343"),
+        ("destructive-foreground", "#FFFFFF"),
+        ("tab-bar", "#CFD1D8"),
+        ("editor-bg", "#E1E2E7"),
+        ("success", "#485E30"),
+        ("warning", "#8C6C3E"),
+        ("info", "#007197"),
+        ("typst-accent", "#7847BD"),
+    ];
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
+        .collect()
+}
+
+/// Official Catppuccin Mocha dark surface & accent tokens (`#1E1E2E` Base bg, `#181825` Mantle
+/// sidebar, `#CDD6F4` Text fg, `#CBA6F7` Mauve primary accent).
+fn build_catppuccin_dark() -> Map<String, Value> {
+    let entries: [(&str, &str); 33] = [
+        ("background", "#1E1E2E"),
+        ("foreground", "#CDD6F4"),
+        ("card", "#252536"),
+        ("card-foreground", "#CDD6F4"),
+        ("popover", "#313244"),
+        ("popover-foreground", "#CDD6F4"),
+        ("primary", "#CBA6F7"),
+        ("primary-foreground", "#1E1E2E"),
+        ("secondary", "#313244"),
+        ("secondary-foreground", "#CDD6F4"),
+        ("muted", "#313244"),
+        ("muted-foreground", "#A6ADC8"),
+        ("accent", "#45475A"),
+        ("accent-foreground", "#CDD6F4"),
+        ("border", "#45475A"),
+        ("input", "#585B70"),
+        ("ring", "#CBA6F7"),
+        ("sidebar", "#181825"),
+        ("sidebar-foreground", "#CDD6F4"),
+        ("sidebar-accent", "#313244"),
+        ("sidebar-accent-foreground", "#CDD6F4"),
+        ("sidebar-border", "#313244"),
+        ("sidebar-primary", "#CBA6F7"),
+        ("sidebar-primary-foreground", "#1E1E2E"),
+        ("sidebar-ring", "#CBA6F7"),
+        ("destructive", "#F38BA8"),
+        ("destructive-foreground", "#181825"),
+        ("tab-bar", "#11111B"),
+        ("editor-bg", "#1E1E2E"),
+        ("success", "#A6E3A1"),
+        ("warning", "#F9E2AF"),
+        ("info", "#89B4FA"),
+        ("typst-accent", "#F5C2E7"),
+    ];
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
+        .collect()
+}
+
+/// Official Catppuccin Latte light counterpart (`#EFF1F5` Base bg, `#E6E9EF` Mantle sidebar,
+/// `#4C4F69` Text fg, `#8839EF` Mauve primary accent).
+fn build_catppuccin_light() -> Map<String, Value> {
+    let entries: [(&str, &str); 33] = [
+        ("background", "#EFF1F5"),
+        ("foreground", "#4C4F69"),
+        ("card", "#F5F7FA"),
+        ("card-foreground", "#4C4F69"),
+        ("popover", "#FFFFFF"),
+        ("popover-foreground", "#4C4F69"),
+        ("primary", "#8839EF"),
+        ("primary-foreground", "#FFFFFF"),
+        ("secondary", "#E6E9EF"),
+        ("secondary-foreground", "#4C4F69"),
+        ("muted", "#E6E9EF"),
+        ("muted-foreground", "#5C5F77"),
+        ("accent", "#CCD0DA"),
+        ("accent-foreground", "#4C4F69"),
+        ("border", "#CCD0DA"),
+        ("input", "#ACB0BE"),
+        ("ring", "#8839EF"),
+        ("sidebar", "#E6E9EF"),
+        ("sidebar-foreground", "#4C4F69"),
+        ("sidebar-accent", "#CCD0DA"),
+        ("sidebar-accent-foreground", "#4C4F69"),
+        ("sidebar-border", "#CCD0DA"),
+        ("sidebar-primary", "#8839EF"),
+        ("sidebar-primary-foreground", "#FFFFFF"),
+        ("sidebar-ring", "#8839EF"),
+        ("destructive", "#D20F39"),
+        ("destructive-foreground", "#FFFFFF"),
+        ("tab-bar", "#DCE0E8"),
+        ("editor-bg", "#EFF1F5"),
+        ("success", "#40A02B"),
+        ("warning", "#DF8E1D"),
+        ("info", "#1E66F5"),
+        ("typst-accent", "#179299"),
+    ];
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
+        .collect()
+}
+
 /// Builds the shadcn-compatible `cssVars` JSON representation for `choice`.
 #[must_use]
 pub fn theme_json(choice: ThemeChoice) -> String {
@@ -841,15 +1035,24 @@ pub fn theme_json(choice: ThemeChoice) -> String {
         Contrast::Standard => (LIGHT, DARK, false),
         Contrast::High => (HIGH_CONTRAST_LIGHT, HIGH_CONTRAST_DARK, true),
     };
-    let light_map = if family.id == "material" && !high_contrast {
-        build_material_light()
+    let light_map = if !high_contrast {
+        match family.id {
+            "material" => build_material_light(),
+            "tokyo-night" => build_tokyo_night_light(),
+            "catppuccin" => build_catppuccin_light(),
+            _ => build_side(family, light_levels, high_contrast),
+        }
     } else {
         build_side(family, light_levels, high_contrast)
     };
-    let dark_map = if family.id == "dracula" && !high_contrast {
-        build_dracula_dark()
-    } else if family.id == "material" && !high_contrast {
-        build_material_dark()
+    let dark_map = if !high_contrast {
+        match family.id {
+            "dracula" => build_dracula_dark(),
+            "material" => build_material_dark(),
+            "tokyo-night" => build_tokyo_night_dark(),
+            "catppuccin" => build_catppuccin_dark(),
+            _ => build_side(family, dark_levels, high_contrast),
+        }
     } else {
         build_side(family, dark_levels, high_contrast)
     };
@@ -1142,5 +1345,93 @@ mod tests {
         assert_eq!(material["cssVars"]["light"]["background"], "#FAFAFA");
         assert_eq!(material["cssVars"]["light"]["foreground"], "#263238");
         assert_eq!(material["cssVars"]["light"]["primary"], "#00897B");
+    }
+
+    fn hex_relative_luminance(hex: &str) -> f64 {
+        let hex = hex.strip_prefix('#').expect("hex color must start with #");
+        assert_eq!(hex.len(), 6, "expected 6-digit hex color");
+        let to_linear = |range: std::ops::Range<usize>| {
+            let v = f64::from(u8::from_str_radix(&hex[range], 16).expect("valid hex byte")) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * to_linear(0..2) + 0.7152 * to_linear(2..4) + 0.0722 * to_linear(4..6)
+    }
+
+    fn hex_contrast_ratio(fg: &str, bg: &str) -> f64 {
+        let la = hex_relative_luminance(fg);
+        let lb = hex_relative_luminance(bg);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn assert_hex_variant_contrast(variant: &Value, label: &str) {
+        let pairs = [
+            ("foreground", "background", 4.5),
+            ("foreground", "editor-bg", 4.5),
+            ("muted-foreground", "background", 4.5),
+            ("sidebar-foreground", "sidebar", 4.5),
+            ("primary-foreground", "primary", 4.5),
+            ("accent-foreground", "accent", 4.5),
+            ("secondary-foreground", "secondary", 4.5),
+            ("destructive-foreground", "destructive", 4.5),
+            ("typst-accent", "editor-bg", 3.0),
+        ];
+        for (fg_key, bg_key, required) in pairs {
+            let fg = variant[fg_key].as_str().expect("fg hex token");
+            let bg = variant[bg_key].as_str().expect("bg hex token");
+            let ratio = hex_contrast_ratio(fg, bg);
+            assert!(
+                ratio >= required,
+                "{label} pair `{fg_key}/{bg_key}` ({fg} on {bg}) contrast {ratio:.2}:1 < {required:.1}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn tokyo_night_and_catppuccin_presets_match_exact_specifications() {
+        let tokyo_family = family_by_id("tokyo-night");
+        assert_eq!(tokyo_family.id, "tokyo-night");
+        assert_eq!(tokyo_family.label, "Tokyo Night");
+
+        let tokyo_json = theme_json(ThemeChoice {
+            family_id: "tokyo-night",
+            ..Default::default()
+        });
+        let tokyo: Value = serde_json::from_str(&tokyo_json).expect("valid JSON");
+        assert_eq!(tokyo["cssVars"]["dark"]["background"], "#1A1B26");
+        assert_eq!(tokyo["cssVars"]["dark"]["sidebar"], "#16161E");
+        assert_eq!(tokyo["cssVars"]["dark"]["foreground"], "#C0CAF5");
+        assert_eq!(tokyo["cssVars"]["dark"]["primary"], "#7AA2F7");
+        assert_eq!(tokyo["cssVars"]["dark"]["typst-accent"], "#BB9AF7");
+        assert_eq!(tokyo["cssVars"]["light"]["background"], "#E1E2E7");
+        assert_eq!(tokyo["cssVars"]["light"]["sidebar"], "#D5D6DB");
+        assert_eq!(tokyo["cssVars"]["light"]["primary"], "#3760BF");
+        assert_eq!(tokyo["cssVars"]["light"]["foreground"], "#343B58");
+        assert_hex_variant_contrast(&tokyo["cssVars"]["dark"], "tokyo-night dark");
+        assert_hex_variant_contrast(&tokyo["cssVars"]["light"], "tokyo-night light");
+
+        let cat_family = family_by_id("catppuccin");
+        assert_eq!(cat_family.id, "catppuccin");
+        assert_eq!(cat_family.label, "Catppuccin");
+
+        let cat_json = theme_json(ThemeChoice {
+            family_id: "catppuccin",
+            ..Default::default()
+        });
+        let cat: Value = serde_json::from_str(&cat_json).expect("valid JSON");
+        assert_eq!(cat["cssVars"]["dark"]["background"], "#1E1E2E");
+        assert_eq!(cat["cssVars"]["dark"]["sidebar"], "#181825");
+        assert_eq!(cat["cssVars"]["dark"]["foreground"], "#CDD6F4");
+        assert_eq!(cat["cssVars"]["dark"]["primary"], "#CBA6F7");
+        assert_eq!(cat["cssVars"]["light"]["background"], "#EFF1F5");
+        assert_eq!(cat["cssVars"]["light"]["sidebar"], "#E6E9EF");
+        assert_eq!(cat["cssVars"]["light"]["foreground"], "#4C4F69");
+        assert_eq!(cat["cssVars"]["light"]["primary"], "#8839EF");
+        assert_hex_variant_contrast(&cat["cssVars"]["dark"], "catppuccin dark");
+        assert_hex_variant_contrast(&cat["cssVars"]["light"], "catppuccin light");
     }
 }

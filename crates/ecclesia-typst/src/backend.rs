@@ -1,10 +1,11 @@
 //! Compiler backend trait boundary (`TypstCompilerBackend`) and subprocess `typst` / `tinymist`
 //! fallback driver ready to pair with direct in-process `typst` crate integration.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::TinymistConfig;
+use crate::dark_mode::PreviewBackgroundTheme;
 use crate::export::{CompilerDriverKind, ExportError, ExportFormat, build_compile_args};
 use crate::preview_sync::{PreviewSpatialIndex, SourceSpan};
 use crate::tools::{ProfileSample, extract_typst_labels, extract_typst_outline};
@@ -647,13 +649,73 @@ pub fn list_available_typst_fonts(typst_binary: &Path, working_dir: Option<&Path
     fonts.into_iter().collect()
 }
 
-/// One Typst page rendered for live preview (either razor-sharp lazy disk-backed vector SVG or
-/// inline light/dark PNG `data:` URIs).
+/// Reference-counted straight-RGBA8 pixel buffer (`width * height * 4` bytes) rasterized in memory
+/// by `typst_render::render` and uploaded directly to NSH `ImageSrc::rgba` with zero PNG encoding,
+/// zero disk I/O, and zero PNG decoding.
+#[derive(Clone)]
+pub struct RgbaPageBuffer {
+    /// Physical pixel width (`> 0`).
+    pub width: u32,
+    /// Physical pixel height (`> 0`).
+    pub height: u32,
+    /// Deterministic 128-bit fingerprint of `(frame_hash, scale_bucket, theme, preserve_images)`
+    /// allowing `O(1)` equality checks and GPU texture cache reuse across edits.
+    pub content_hash: u128,
+    /// Immutable straight-RGBA8 pixel bytes (`width * height * 4` bytes).
+    pub pixels: Arc<[u8]>,
+}
+
+impl RgbaPageBuffer {
+    /// Validates dimensions and byte length (`width * height * 4`) and constructs a shared
+    /// [`RgbaPageBuffer`]. Returns `None` if either dimension is zero or `pixels.len()` mismatches.
+    #[must_use]
+    pub fn new(width: u32, height: u32, content_hash: u128, pixels: Arc<[u8]>) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if pixels.len() != expected_len {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            content_hash,
+            pixels,
+        })
+    }
+}
+
+impl PartialEq for RgbaPageBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.content_hash == other.content_hash
+    }
+}
+
+impl Eq for RgbaPageBuffer {}
+
+impl fmt::Debug for RgbaPageBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RgbaPageBuffer")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("content_hash", &format_args!("{:#034x}", self.content_hash))
+            .field("bytes", &self.pixels.len())
+            .finish()
+    }
+}
+
+/// One Typst page rendered for live preview (either zero-PNG in-memory straight RGBA8 pixels,
+/// disk-backed vector SVG/PNG files, or inline light/dark `data:` URIs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderedTypstPage {
     /// 0-based page index in document order.
     pub page_index: usize,
-    /// Raw byte length of the rendered image/SVG payload.
+    /// Raw byte length of the rendered image/SVG/RGBA payload.
     pub png_bytes_len: usize,
     /// Natural width in pixels (or rounded Typst points for vector SVG pages).
     pub width_px: u32,
@@ -665,8 +727,7 @@ pub struct RenderedTypstPage {
     /// Exact Typst page height in points (`height_pt * 100` stored as integer tenths-of-pt for `Eq`).
     #[serde(default)]
     pub height_pt_x100: u32,
-    /// Optional disk path to a live vector `.svg` page emitted by `typst watch --format svg`.
-    /// Loaded lazily ONLY for currently visible viewport pages so 147+ page documents use minimal RAM.
+    /// Optional disk path to a live vector `.svg` or `.png` page emitted by subprocess `typst watch`.
     #[serde(default)]
     pub svg_path: Option<PathBuf>,
     /// Monotonic compile revision stamped on this page so reactive image closures refresh in place.
@@ -676,9 +737,45 @@ pub struct RenderedTypstPage {
     pub data_uri: String,
     /// Inline hue-preserving dark-mode `data:` URI.
     pub dark_data_uri: String,
+    /// Direct in-memory straight-RGBA8 pixel buffer (light mode) uploaded directly to NSH
+    /// `ImageSrc::rgba` with zero PNG compression and zero disk I/O.
+    #[serde(skip)]
+    pub rgba_buffer: Option<RgbaPageBuffer>,
+    /// Optional worker-precomputed themed straight-RGBA8 pixel buffer for
+    /// `(effective_theme, preserve_images)` so tinted/dark reading themes switch in ~1 ms with
+    /// zero UI-thread work and zero disk sidecars.
+    #[serde(skip)]
+    pub themed_rgba_buffer: Option<(PreviewBackgroundTheme, bool, RgbaPageBuffer)>,
 }
 
 impl RenderedTypstPage {
+    /// Creates a zero-PNG, zero-disk in-memory RGBA page descriptor backed by `rgba_buffer`.
+    #[must_use]
+    pub fn from_rgba_buffer(
+        page_index: usize,
+        rgba_buffer: RgbaPageBuffer,
+        width_pt: f32,
+        height_pt: f32,
+        render_rev: u64,
+    ) -> Self {
+        let w_pt = width_pt.max(1.0);
+        let h_pt = height_pt.max(1.0);
+        Self {
+            page_index,
+            png_bytes_len: rgba_buffer.pixels.len(),
+            width_px: rgba_buffer.width,
+            height_px: rgba_buffer.height,
+            width_pt_x100: (w_pt * 100.0).round() as u32,
+            height_pt_x100: (h_pt * 100.0).round() as u32,
+            svg_path: None,
+            render_rev,
+            data_uri: String::new(),
+            dark_data_uri: String::new(),
+            rgba_buffer: Some(rgba_buffer),
+            themed_rgba_buffer: None,
+        }
+    }
+
     /// Creates a lightweight vector SVG page descriptor backed by `svg_path` on disk.
     #[must_use]
     pub fn from_svg_file(
@@ -702,14 +799,12 @@ impl RenderedTypstPage {
             render_rev,
             data_uri: String::new(),
             dark_data_uri: String::new(),
+            rgba_buffer: None,
+            themed_rgba_buffer: None,
         }
     }
 
     /// Creates a lightweight direct-disk PNG page descriptor emitted by `typst watch --format png`.
-    ///
-    /// Storing only the revision-scoped file path avoids base64 encoding, UI-thread file I/O, and
-    /// `resvg` SVG rasterization lag: NSH decodes the PNG directly on its background decode pool
-    /// in ~3 ms while honoring the process decoded-image memory budget.
     #[must_use]
     pub fn from_png_file(
         page_index: usize,
@@ -736,7 +831,61 @@ impl RenderedTypstPage {
             render_rev,
             data_uri: String::new(),
             dark_data_uri: String::new(),
+            rgba_buffer: None,
+            themed_rgba_buffer: None,
         }
+    }
+
+    /// Creates a lightweight un-rasterized page placeholder with exact Typst point dimensions so
+    /// multi-page documents (50–500+ pages) display page 1 in `< 200 ms` and rasterize off-screen
+    /// pages lazily on demand as the user scrolls.
+    #[must_use]
+    pub fn lazy_placeholder(
+        page_index: usize,
+        width_pt: f32,
+        height_pt: f32,
+        render_rev: u64,
+    ) -> Self {
+        let w = width_pt.max(1.0);
+        let h = height_pt.max(1.0);
+        Self {
+            page_index,
+            png_bytes_len: 0,
+            width_px: w.round().max(1.0) as u32,
+            height_px: h.round().max(1.0) as u32,
+            width_pt_x100: (w * 100.0).round() as u32,
+            height_pt_x100: (h * 100.0).round() as u32,
+            svg_path: None,
+            render_rev,
+            data_uri: String::new(),
+            dark_data_uri: String::new(),
+            rgba_buffer: None,
+            themed_rgba_buffer: None,
+        }
+    }
+
+    /// Returns `true` when this page already has rendered pixels (in-memory RGBA, disk PNG/SVG, or
+    /// inline `data:` URI).
+    #[must_use]
+    pub fn is_rendered(&self) -> bool {
+        self.rgba_buffer.is_some() || self.svg_path.is_some() || !self.data_uri.is_empty()
+    }
+
+    /// Returns `true` when this page is backed by a direct in-memory straight-RGBA8 pixel buffer.
+    #[must_use]
+    pub fn is_rgba(&self) -> bool {
+        self.rgba_buffer.is_some()
+    }
+
+    /// Attaches a worker-precomputed themed straight-RGBA8 pixel buffer for
+    /// `(theme, preserve_images)`.
+    pub fn set_themed_rgba(
+        &mut self,
+        theme: PreviewBackgroundTheme,
+        preserve_images: bool,
+        buffer: RgbaPageBuffer,
+    ) {
+        self.themed_rgba_buffer = Some((theme, preserve_images, buffer));
     }
 
     /// Returns `true` when this page is backed by a direct PNG file on disk (decoded directly by
@@ -909,6 +1058,8 @@ pub(crate) fn build_rendered_page_fast(
         render_rev: 0,
         data_uri,
         dark_data_uri,
+        rgba_buffer: None,
+        themed_rgba_buffer: None,
     }
 }
 

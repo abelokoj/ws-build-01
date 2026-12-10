@@ -18,21 +18,25 @@
 //!   dual-pane Speaker Console with live `MM:SS` elapsed timer and next-slide preview.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ecclesia_typst::{
-    DetectedTool, InProcessCompileOutput, PageTextLayer, PreviewLinkHotspot, PreviewLinkTarget,
-    RenderedTypstPage, SelectionHighlightRect, TypstPreviewResult, invert_png_preserving_images,
+    DetectedTool, InProcessCompileOutput, PageTextLayer, PreviewBackgroundTheme,
+    PreviewLinkHotspot, PreviewLinkTarget, RenderedTypstPage, RgbaPageBuffer,
+    SelectionHighlightRect, TypstPreviewResult, recolor_png_for_theme, recolor_rgba_for_theme,
+    themed_rgba_content_hash,
 };
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button, compact_toolbar_icon_button, pill_badge, search_input,
-    status_pill,
+    ButtonVariant, action_button, bar_tooltip, close_action_button, close_x_button,
+    compact_toolbar_icon_button, pill_badge, search_input, status_pill, top_tooltip,
 };
 use ecclesia_ui::icons::{Icon, icon_view};
 use nsh_base::{MarkdownOptions, button, input, text_view, theme};
-use nsh_core::element::TouchClaim;
+use nsh_core::element::{ImageSrc, TouchClaim};
 use nsh_core::geometry::{deg, point};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
@@ -810,30 +814,29 @@ fn flatten_ink_points(
     out
 }
 
-/// Resolves the image URI/path for `page` under `(dark_mode, preserve_images_in_dark)` and
-/// reports whether NSH's fast GPU CSS `invert + hue-rotate` filter should be applied.
-///
-/// When `dark_mode && preserve_images_in_dark && page.is_file_png()`, lazily writes and caches a
-/// revision-scoped `.dark-preserve.png` sidecar using [`invert_png_preserving_images`] so
-/// photographs, charts, and diagrams keep their natural colors while paper and text invert cleanly.
-fn resolve_page_image_source(
-    page: &RenderedTypstPage,
-    dark_mode: bool,
-    preserve_images_in_dark: bool,
-) -> (String, bool) {
-    if !dark_mode {
-        return (page.image_source_uri(false), false);
-    }
-    if page.is_file_png() {
-        if preserve_images_in_dark
-            && let Some(path) = page.svg_path.as_deref()
-            && let Some(preserved_path) = ensure_preserved_dark_png(path)
+/// Per-viewport `O(1)` cache mapping `page_index -> (content_hash, ImageSrc)` so unchanged
+/// in-memory RGBA pages hand NSH the exact same `ImageSrc` (`nsh-rgba://...` key) and hit NSH's
+/// Direct2D GPU bitmap cache with zero texture re-upload, while edited or scrolled-off pages drop
+/// their previous lease so NSH `v0.9.0` `#4152` immediately evicts stale GPU bitmaps.
+#[derive(Clone, Default)]
+struct RgbaImageSrcCache(Rc<RefCell<HashMap<usize, (u128, ImageSrc)>>>);
+
+impl RgbaImageSrcCache {
+    fn get_or_insert(&self, page_index: usize, buf: &RgbaPageBuffer) -> ImageSrc {
+        let mut map = self.0.borrow_mut();
+        if let Some((cached_hash, cached_src)) = map.get(&page_index)
+            && *cached_hash == buf.content_hash
         {
-            return (preserved_path.to_string_lossy().into_owned(), false);
+            return cached_src.clone();
         }
-        return (page.image_source_uri(true), true);
+        let src = ImageSrc::rgba(buf.width, buf.height, Arc::clone(&buf.pixels));
+        map.insert(page_index, (buf.content_hash, src.clone()));
+        src
     }
-    (page.image_source_uri(true), false)
+
+    fn retain_visible(&self, lo: usize, hi: usize) {
+        self.0.borrow_mut().retain(|&idx, _| idx >= lo && idx <= hi);
+    }
 }
 
 /// Fast non-decoding check for whether `page` needs NSH's CSS dark-mode inversion filter.
@@ -842,16 +845,16 @@ fn page_needs_css_dark_invert(
     dark_mode: bool,
     preserve_images_in_dark: bool,
 ) -> bool {
-    if !dark_mode || !page.is_file_png() {
-        return false;
-    }
-    if preserve_images_in_dark
-        && let Some(path) = page.svg_path.as_deref()
-        && preserved_dark_sidecar_path(path).is_file()
-    {
-        return false;
-    }
-    true
+    themed_page_needs_css_dark_invert(
+        page,
+        if dark_mode {
+            PreviewBackgroundTheme::Dark
+        } else {
+            PreviewBackgroundTheme::Original
+        },
+        dark_mode,
+        preserve_images_in_dark,
+    )
 }
 
 fn preserved_dark_sidecar_path(png_path: &Path) -> PathBuf {
@@ -862,8 +865,70 @@ fn preserved_dark_sidecar_path(png_path: &Path) -> PathBuf {
     png_path.with_file_name(format!("{stem}.dark-preserve.png"))
 }
 
-fn ensure_preserved_dark_png(png_path: &Path) -> Option<PathBuf> {
-    let sidecar = preserved_dark_sidecar_path(png_path);
+fn rgb_to_hsla([r, g, b]: [u8; 3]) -> Hsla {
+    let hex = format!("#{r:02x}{g:02x}{b:02x}");
+    Hsla::parse_hex(&hex).unwrap_or_else(|_| hsla(0.0, 0.0, 0.5, 1.0))
+}
+
+fn themed_png_sidecar_path(
+    png_path: &Path,
+    bg_theme: PreviewBackgroundTheme,
+    preserve_images: bool,
+) -> PathBuf {
+    let stem = png_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("page");
+    let tag = if preserve_images { "keep" } else { "all" };
+    png_path.with_file_name(format!("{stem}.bg-{}-{tag}.png", bg_theme.id()))
+}
+
+/// Pre-builds themed in-memory RGBA buffers (or legacy disk sidecars) on a background worker
+/// thread before publishing compiled pages to the UI thread (zero UI-thread pixel work).
+pub(crate) fn prebuild_themed_pages(
+    pages: &mut [RenderedTypstPage],
+    bg_theme: PreviewBackgroundTheme,
+    dark_mode: bool,
+    preserve_images: bool,
+) {
+    let eff = effective_preview_theme(bg_theme, dark_mode);
+    if eff == PreviewBackgroundTheme::Original {
+        for page in pages {
+            page.themed_rgba_buffer = None;
+        }
+        return;
+    }
+    for page in pages {
+        if let Some(base) = page.rgba_buffer.as_ref() {
+            let expected_hash = themed_rgba_content_hash(base.content_hash, eff, preserve_images);
+            let already_ready = page
+                .themed_rgba_buffer
+                .as_ref()
+                .is_some_and(|(t, keep, b)| {
+                    *t == eff && *keep == preserve_images && b.content_hash == expected_hash
+                });
+            if !already_ready {
+                let recolored = recolor_rgba_for_theme(&base.pixels, eff, preserve_images);
+                if let Some(buf) =
+                    RgbaPageBuffer::new(base.width, base.height, expected_hash, recolored)
+                {
+                    page.set_themed_rgba(eff, preserve_images, buf);
+                }
+            }
+        } else if page.is_file_png()
+            && let Some(path) = page.svg_path.as_deref()
+        {
+            let _ = ensure_themed_png(path, eff, preserve_images);
+        }
+    }
+}
+
+fn ensure_themed_png(
+    png_path: &Path,
+    bg_theme: PreviewBackgroundTheme,
+    preserve_images: bool,
+) -> Option<PathBuf> {
+    let sidecar = themed_png_sidecar_path(png_path, bg_theme, preserve_images);
     if sidecar.is_file() {
         return Some(sidecar);
     }
@@ -871,9 +936,95 @@ fn ensure_preserved_dark_png(png_path: &Path) -> Option<PathBuf> {
     if bytes.is_empty() {
         return None;
     }
-    let inverted = invert_png_preserving_images(&bytes)?;
-    std::fs::write(&sidecar, &inverted).ok()?;
+    let recolored = recolor_png_for_theme(&bytes, bg_theme, preserve_images)?;
+    std::fs::write(&sidecar, &recolored).ok()?;
     Some(sidecar)
+}
+
+/// Resolves the active effective [`PreviewBackgroundTheme`] combining explicit background palette
+/// selection and the quick dark-mode toggle.
+#[must_use]
+fn effective_preview_theme(
+    bg_theme: PreviewBackgroundTheme,
+    dark_mode: bool,
+) -> PreviewBackgroundTheme {
+    if bg_theme == PreviewBackgroundTheme::Original && dark_mode {
+        PreviewBackgroundTheme::Dark
+    } else {
+        bg_theme
+    }
+}
+
+/// Non-blocking [`ImageSrc`] resolver for `page` under `(bg_theme, dark_mode, preserve_images)`:
+///
+/// - For in-process RGBA pages (`page.rgba_buffer.is_some()`): hands NSH a zero-PNG, zero-disk
+///   [`ImageSrc::rgba`] cached by `(page_index, content_hash)` in `rgba_cache` so unchanged pages
+///   hit NSH's Direct2D GPU bitmap cache with zero re-upload and zero UI-thread pixel work!
+/// - For legacy subprocess disk PNG/SVG pages: falls back seamlessly to `ImageSrc::from(uri)`.
+fn resolve_themed_page_image_src(
+    page: &RenderedTypstPage,
+    bg_theme: PreviewBackgroundTheme,
+    dark_mode: bool,
+    preserve_images: bool,
+    rgba_cache: &RgbaImageSrcCache,
+) -> ImageSrc {
+    let eff = effective_preview_theme(bg_theme, dark_mode);
+    if eff == PreviewBackgroundTheme::Original {
+        if let Some(buf) = page.rgba_buffer.as_ref() {
+            return rgba_cache.get_or_insert(page.page_index, buf);
+        }
+        return ImageSrc::from(page.image_source_uri(false));
+    }
+    if let Some((t, keep, tbuf)) = page.themed_rgba_buffer.as_ref()
+        && *t == eff
+        && *keep == preserve_images
+    {
+        return rgba_cache.get_or_insert(page.page_index, tbuf);
+    }
+    if let Some(buf) = page.rgba_buffer.as_ref() {
+        return rgba_cache.get_or_insert(page.page_index, buf);
+    }
+    if page.is_file_png() {
+        if let Some(path) = page.svg_path.as_deref() {
+            let sidecar = themed_png_sidecar_path(path, eff, preserve_images);
+            if sidecar.is_file() {
+                return ImageSrc::from(sidecar.to_string_lossy().into_owned());
+            }
+        }
+        return ImageSrc::from(page.image_source_uri(eff.is_dark()));
+    }
+    ImageSrc::from(page.image_source_uri(eff.is_dark()))
+}
+
+/// Fast non-decoding check for whether `page` needs NSH's CSS dark-mode inversion filter while
+/// waiting for a background worker to attach its pre-recolored RGBA buffer / disk sidecar.
+fn themed_page_needs_css_dark_invert(
+    page: &RenderedTypstPage,
+    bg_theme: PreviewBackgroundTheme,
+    dark_mode: bool,
+    preserve_images: bool,
+) -> bool {
+    let eff = effective_preview_theme(bg_theme, dark_mode);
+    if !eff.is_dark() {
+        return false;
+    }
+    if page.is_rgba() {
+        let ready = page
+            .themed_rgba_buffer
+            .as_ref()
+            .is_some_and(|(t, keep, _)| *t == eff && *keep == preserve_images);
+        return !ready;
+    }
+    if !page.is_file_png() {
+        return false;
+    }
+    if let Some(path) = page.svg_path.as_deref()
+        && (themed_png_sidecar_path(path, eff, preserve_images).is_file()
+            || (preserve_images && preserved_dark_sidecar_path(path).is_file()))
+    {
+        return false;
+    }
+    true
 }
 
 /// Reactive signals driving the right-side Typst Live Preview pane, top/bottom chrome strips,
@@ -883,7 +1034,11 @@ pub(crate) struct TypstPreviewSignals {
     pub live_state: Signal<TypstLiveState>,
     pub zoom_percent: Signal<u32>,
     pub zoom_f32: Signal<f32>,
+    pub fit_width_active: Signal<bool>,
+    pub preview_scroll_y: Signal<f32>,
     pub preview_dark: Signal<bool>,
+    pub bg_theme: Signal<PreviewBackgroundTheme>,
+    pub bg_picker_open: Signal<bool>,
     pub preserve_images_in_dark: Signal<bool>,
     pub slide_mode: Signal<bool>,
     pub icon_size_px: Signal<u16>,
@@ -921,13 +1076,16 @@ pub(crate) fn typst_top_toolbar_controls(
     let live_state = sigs.live_state;
     let zoom_percent = sigs.zoom_percent;
     let zoom_f32 = sigs.zoom_f32;
+    let fit_width_active = sigs.fit_width_active;
     let preview_dark = sigs.preview_dark;
+    let bg_theme = sigs.bg_theme;
+    let bg_picker_open = sigs.bg_picker_open;
     let slide_mode = sigs.slide_mode;
     let icon_size_px = sigs.icon_size_px;
     let pinned_main = sigs.pinned_main;
     let search = sigs.search;
     let layout_split = sigs.layout_split;
-    let toolbar_icon_px = move || (f32::from(icon_size_px.get()) * 0.84).clamp(13.0, 18.0);
+    let toolbar_icon_px = move || f32::from(icon_size_px.get()).clamp(14.0, 32.0);
 
     view()
         .test_id("typst-top-toolbar")
@@ -935,7 +1093,21 @@ pub(crate) fn typst_top_toolbar_controls(
         .items_center()
         .gap_1()
         .flex_shrink(0.0)
-        // Group (8): Dark Mode, Slide Mode, Zoom Out / % / Zoom In, Fit Width, Fit Page
+        // Group (8): Preview Background Palette, Dark Mode, Slide Mode, Zoom, Fit Width, Fit Page
+        .child(
+            view().test_id("typst-preview-bg-button").child(
+                compact_toolbar_icon_button(
+                    Icon::Palette,
+                    toolbar_icon_px,
+                    "Change Typst Preview Background Theme (Original, Soft Paper, Sepia, Dark, Charcoal, Espresso, OLED, High Contrast)",
+                    move || {
+                        bg_picker_open.get()
+                            || bg_theme.get() != PreviewBackgroundTheme::Original
+                    },
+                    move || bg_picker_open.update(|open| *open = !*open),
+                ),
+            ),
+        )
         .child(when(
             move || !preview_dark.get(),
             move || {
@@ -972,14 +1144,21 @@ pub(crate) fn typst_top_toolbar_controls(
             toolbar_icon_px,
             "Zoom Out Preview",
             move || false,
-            move || zoom_percent.update(|z| *z = z.saturating_sub(15).max(50)),
+            move || {
+                fit_width_active.set(false);
+                zoom_percent.update(|z| *z = z.saturating_sub(15).max(50));
+            },
         ))
         .child(
             button()
                 .accessibility_label("Reset Preview Zoom to 100%")
-                .on_press(move || zoom_percent.set(100))
-                .h(px(22.0))
-                .px(px(5.0))
+                .tooltip(bar_tooltip("Reset Preview Zoom to 100%"))
+                .on_press(move || {
+                    fit_width_active.set(false);
+                    zoom_percent.set(100);
+                })
+                .h(px(28.0))
+                .px(px(6.0))
                 .rounded(px(4.0))
                 .items_center()
                 .justify_center()
@@ -996,13 +1175,16 @@ pub(crate) fn typst_top_toolbar_controls(
             toolbar_icon_px,
             "Zoom In Preview",
             move || false,
-            move || zoom_percent.update(|z| *z = (*z + 15).min(300)),
+            move || {
+                fit_width_active.set(false);
+                zoom_percent.update(|z| *z = (*z + 15).min(300));
+            },
         ))
         .child(compact_toolbar_icon_button(
             Icon::Maximize,
             toolbar_icon_px,
-            "Fit Preview Page to Width",
-            move || false,
+            "Fit Preview Page to Width (Default)",
+            move || fit_width_active.get(),
             on_fit_width,
         ))
         .child(compact_toolbar_icon_button(
@@ -1052,16 +1234,17 @@ pub(crate) fn typst_top_toolbar_controls(
         .child(
             button()
                 .accessibility_label("Cycle Editor / Preview Layout Mode")
+                .tooltip(bar_tooltip("Cycle Editor / Preview Layout Mode"))
                 .on_press(on_cycle_layout)
-                .h(px(24.0))
-                .px(px(6.0))
+                .h(px(30.0))
+                .px(px(7.0))
                 .flex_row()
                 .items_center()
                 .gap_1()
                 .rounded(move || theme().radius * 0.55)
                 .hover(|s| s.bg(move || theme().sidebar_accent))
                 .active(|s| s.opacity(0.82))
-                .child(icon_view(Icon::LayoutGrid, 13.0))
+                .child(icon_view(Icon::LayoutGrid, 17.0))
                 .child(
                     text(move || layout_split.get().label())
                         .text_xs()
@@ -1073,10 +1256,13 @@ pub(crate) fn typst_top_toolbar_controls(
             button()
                 .test_id("typst-html-preview-toggle")
                 .accessibility_label("Toggle Live Typst HTML Preview Mode (Ctrl+Alt+H)")
+                .tooltip(bar_tooltip(
+                    "Toggle Live Typst HTML / Paged Preview (Ctrl+Alt+H)",
+                ))
                 .selected(move || live_state.with(|s| s.html_preview_mode))
                 .on_press(on_toggle_html_mode)
-                .h(px(24.0))
-                .px(px(6.0))
+                .h(px(30.0))
+                .px(px(7.0))
                 .flex_row()
                 .items_center()
                 .gap_1()
@@ -1242,6 +1428,7 @@ pub(crate) fn typst_bottom_status_strip(
                 button()
                     .test_id("typst-diag-badge")
                     .accessibility_label("Jump to First Typst Diagnostic")
+                    .tooltip(top_tooltip("Jump to First Typst Diagnostic"))
                     .on_press(on_click_diagnostics)
                     .px(px(6.0))
                     .py(px(2.0))
@@ -1318,9 +1505,13 @@ pub(crate) fn typst_bottom_status_strip(
                         let val = goto_page_input.get_untracked();
                         submit_page_jump(&val);
                     }))
-                    .child(status_pill("×", "Cancel page jump", move || {
-                        goto_open.set(false);
-                    }))
+                    .child(close_x_button(
+                        "Cancel page jump",
+                        18.0,
+                        10.0,
+                        4.0,
+                        move || goto_open.set(false),
+                    ))
             },
         ))
         .child(when(
@@ -1388,7 +1579,11 @@ fn render_preview_viewport_core(
     let live_state = sigs.live_state;
     let zoom_percent = sigs.zoom_percent;
     let zoom_f32 = sigs.zoom_f32;
+    let fit_width_active = sigs.fit_width_active;
+    let preview_scroll_y = sigs.preview_scroll_y;
     let preview_dark = sigs.preview_dark;
+    let bg_theme = sigs.bg_theme;
+    let bg_picker_open = sigs.bg_picker_open;
     let preserve_images_in_dark = sigs.preserve_images_in_dark;
     let slide_mode = sigs.slide_mode;
     let selection = sigs.selection;
@@ -1404,6 +1599,102 @@ fn render_preview_viewport_core(
     let last_scroll_y = Rc::new(Cell::new(0.0_f32));
     let last_viewport_h = Rc::new(Cell::new(760.0_f32));
     let visible_window: Signal<(usize, usize)> = signal((0, VIRTUAL_OVERSCAN_PAGES + 2));
+    let themed_sidecar_rev: Signal<u64> = signal(0);
+    let rgba_src_cache = RgbaImageSrcCache::default();
+
+    // Evict off-screen `ImageSrc::rgba` cache entries whenever the visible page window scrolls so
+    // NSH `v0.9.0` `#4152` immediately releases GPU Direct2D bitmaps for off-screen pages, AND
+    // pre-recolor visible pages OFF the UI thread whenever the background theme changes (~1 ms).
+    {
+        let cache_for_effect = rgba_src_cache.clone();
+        effect(move || {
+            let theme_now = bg_theme.get();
+            let dark_now = preview_dark.get();
+            let keep_img = preserve_images_in_dark.get();
+            let (lo, hi) = visible_window.get();
+            cache_for_effect.retain_visible(lo, hi);
+            let eff = effective_preview_theme(theme_now, dark_now);
+            if eff == PreviewBackgroundTheme::Original {
+                return;
+            }
+            let (missing_rgba, missing_png): (Vec<(usize, RgbaPageBuffer)>, Vec<PathBuf>) =
+                live_state.with(|s| {
+                    if s.pages.is_empty() {
+                        return (Vec::new(), Vec::new());
+                    }
+                    let max_i = s.pages.len().saturating_sub(1);
+                    let mut rgba_jobs = Vec::new();
+                    let mut png_jobs = Vec::new();
+                    for idx in lo..=hi.min(max_i) {
+                        let Some(p) = s.pages.get(idx) else {
+                            continue;
+                        };
+                        if let Some(base) = p.rgba_buffer.as_ref() {
+                            let expected_hash =
+                                themed_rgba_content_hash(base.content_hash, eff, keep_img);
+                            let ready = p.themed_rgba_buffer.as_ref().is_some_and(|(t, k, b)| {
+                                *t == eff && *k == keep_img && b.content_hash == expected_hash
+                            });
+                            if !ready {
+                                rgba_jobs.push((idx, base.clone()));
+                            }
+                        } else if p.is_file_png()
+                            && let Some(path) = p.svg_path.as_deref()
+                            && !themed_png_sidecar_path(path, eff, keep_img).is_file()
+                        {
+                            png_jobs.push(path.to_path_buf());
+                        }
+                    }
+                    (rgba_jobs, png_jobs)
+                });
+            if missing_rgba.is_empty() && missing_png.is_empty() {
+                return;
+            }
+            spawn(async move {
+                let (recolored_rgba, png_count) = blocking(move || {
+                    let mut out_rgba = Vec::with_capacity(missing_rgba.len());
+                    for (idx, base) in missing_rgba {
+                        let t_hash = themed_rgba_content_hash(base.content_hash, eff, keep_img);
+                        let pixels = recolor_rgba_for_theme(&base.pixels, eff, keep_img);
+                        if let Some(tbuf) =
+                            RgbaPageBuffer::new(base.width, base.height, t_hash, pixels)
+                        {
+                            out_rgba.push((idx, base.content_hash, tbuf));
+                        }
+                    }
+                    let mut count = 0usize;
+                    for path in missing_png {
+                        if ensure_themed_png(&path, eff, keep_img).is_some() {
+                            count += 1;
+                        }
+                    }
+                    (out_rgba, count)
+                })
+                .await
+                .unwrap_or_default();
+
+                let mut changed = png_count > 0;
+                if !recolored_rgba.is_empty() {
+                    live_state.update(|st| {
+                        for (idx, base_hash, tbuf) in recolored_rgba {
+                            if let Some(slot) = st.pages.get_mut(idx)
+                                && slot
+                                    .rgba_buffer
+                                    .as_ref()
+                                    .is_some_and(|b| b.content_hash == base_hash)
+                            {
+                                slot.set_themed_rgba(eff, keep_img, tbuf);
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+                if changed {
+                    themed_sidecar_rev.update(|r| *r = r.wrapping_add(1));
+                }
+            });
+        });
+    }
 
     // Smooth 60Hz zoom controller driving continuous fractional `zoom_f32` transitions with
     // viewport-centered scroll anchoring.
@@ -1459,7 +1750,48 @@ fn render_preview_viewport_core(
         }
     };
 
-    // Whenever discrete `zoom_percent` changes (toolbar +/- / Fit Width / Fit Page / shortcuts),
+    // Whenever Fit-Width mode is active (default on open, or toggled via Fit Width button),
+    // automatically snap the preview zoom to fill the available viewport width whenever the
+    // viewport resizes (window resize, sidebar drag, or editor/preview splitter drag) or when
+    // the first compiled page arrives — directly snapping `zoom_f32` without running the
+    // scroll-anchoring pump so the page never bounces!
+    {
+        let smooth_fit = Rc::clone(&smooth_zoom);
+        effect(move || {
+            if !fit_width_active.get() {
+                return;
+            }
+            let (vw, _) = viewport_size.get();
+            let sm = slide_mode.get();
+            let first_page = live_state.with(|s| s.pages.first().cloned());
+            if vw < 140.0 {
+                return;
+            }
+            let Some(page) = first_page else {
+                return;
+            };
+            let target = compute_fit_width_zoom(&page, vw, sm);
+            let cur = zoom_f32.get_untracked();
+            if (target - cur).abs() >= 1.5 {
+                {
+                    let mut st = smooth_fit.borrow_mut();
+                    st.current_pct = target;
+                    st.target_pct = target;
+                    st.animating = false;
+                }
+                zoom_f32.set(target);
+                let rounded = target.round().clamp(50.0, 300.0) as u32;
+                if zoom_percent.get_untracked() != rounded {
+                    zoom_percent.set(rounded);
+                }
+                let (lo, hi) = visible_window.get_untracked();
+                let target_px_per_pt = ((target / 100.0) * 2.0).clamp(1.5, 6.0);
+                on_zoom_settled(lo, hi, target_px_per_pt);
+            }
+        });
+    }
+
+    // Whenever discrete `zoom_percent` changes (toolbar +/- / Fit Page / shortcuts),
     // smoothly ease `zoom_f32` toward the new target without choppy jumps.
     {
         let smooth_eff = Rc::clone(&smooth_zoom);
@@ -1563,6 +1895,22 @@ fn render_preview_viewport_core(
         });
     }
 
+    // Lazily rasterize any un-rendered placeholder pages as soon as they scroll into view.
+    effect(move || {
+        let (lo, hi) = visible_window.get();
+        let needs_lazy_render = live_state.with_untracked(|s| {
+            !s.pages.is_empty()
+                && s.in_process_active
+                && (lo..=hi.min(s.pages.len().saturating_sub(1)))
+                    .any(|idx| s.pages.get(idx).is_some_and(|p| !p.is_rendered()))
+        });
+        if needs_lazy_render {
+            let z = zoom_f32.get_untracked();
+            let scale = ((z / 100.0) * 2.0).clamp(1.5, 4.0);
+            on_zoom_settled(lo, hi, scale);
+        }
+    });
+
     let sy_on_scroll = Rc::clone(&last_scroll_y);
     let vh_on_scroll = Rc::clone(&last_viewport_h);
     let refresh_on_scroll = refresh_window.clone();
@@ -1577,12 +1925,155 @@ fn render_preview_viewport_core(
         .min_w(px(0.0))
         .flex_col()
         .bg(move || {
-            if preview_dark.get() {
-                theme().background
-            } else {
+            let eff = effective_preview_theme(bg_theme.get(), preview_dark.get());
+            if eff == PreviewBackgroundTheme::Original {
                 theme().sidebar
+            } else {
+                rgb_to_hsla(eff.palette().canvas).into()
             }
         })
+        // Inline EcclesiaPDF-style Preview Background / Reading-Theme Swatch Bar
+        .child(when(
+            move || bg_picker_open.get(),
+            move || {
+                let mut swatches = view()
+                    .flex_1()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1();
+                for choice in PreviewBackgroundTheme::ALL {
+                    let pal = choice.palette();
+                    let paper_color = rgb_to_hsla(pal.paper);
+                    let ink_color = rgb_to_hsla(pal.ink);
+                    let is_active = move || {
+                        effective_preview_theme(bg_theme.get(), preview_dark.get()) == choice
+                    };
+                    swatches = swatches.child(
+                        button()
+                            .test_id(format!("preview-bg-swatch-{}", choice.id()).as_str())
+                            .accessibility_label(format!("Preview Background: {}", choice.label()))
+                            .tooltip(bar_tooltip(format!(
+                                "Set Typst preview background to {}",
+                                choice.label()
+                            )))
+                            .selected(is_active)
+                            .on_press(move || {
+                                bg_theme.set(choice);
+                                preview_dark.set(choice.is_dark());
+                            })
+                            .cursor(Cursor::Pointer)
+                            .h(px(28.0))
+                            .pl(px(4.0))
+                            .pr(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || {
+                                if is_active() {
+                                    theme().primary
+                                } else {
+                                    theme().border
+                                }
+                            })
+                            .bg(move || {
+                                if is_active() {
+                                    theme().background
+                                } else {
+                                    theme().secondary
+                                }
+                            })
+                            .hover(|s| s.bg(move || theme().accent))
+                            .child(
+                                view()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(paper_color)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        text("A")
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ink_color),
+                                    ),
+                            )
+                            .child(
+                                text(choice.label())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                            ),
+                    );
+                }
+
+                view()
+                    .test_id("typst-preview-bg-bar")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .bg(move || theme().popover)
+                    .border_b_1()
+                    .border_color(move || theme().border)
+                    .child(icon_view(Icon::Palette, 16.0))
+                    .child(swatches)
+                    .child(
+                        button()
+                            .accessibility_label("Keep Photos & Charts Un-tinted")
+                            .tooltip(bar_tooltip(
+                                "Preserve photographic and chart colors on tinted or dark preview backgrounds",
+                            ))
+                            .selected(move || preserve_images_in_dark.get())
+                            .on_press(move || preserve_images_in_dark.update(|v| *v = !*v))
+                            .cursor(Cursor::Pointer)
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(move || {
+                                if preserve_images_in_dark.get() {
+                                    theme().primary
+                                } else {
+                                    theme().border
+                                }
+                            })
+                            .bg(move || {
+                                if preserve_images_in_dark.get() {
+                                    theme().secondary
+                                } else {
+                                    theme().background
+                                }
+                            })
+                            .hover(|s| s.bg(move || theme().accent))
+                            .child(
+                                text(move || {
+                                    if preserve_images_in_dark.get() {
+                                        "Images: Keep"
+                                    } else {
+                                        "Images: Tint"
+                                    }
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                            ),
+                    )
+                    .child(close_x_button(
+                        "Close Preview Background Picker",
+                        24.0,
+                        13.0,
+                        5.0,
+                        move || bg_picker_open.set(false),
+                    ))
+            },
+        ))
         // Inline Preview Full-Text Search Bar (shown when `search.open` is true)
         .child(when(
             move || search.with(|s| s.open),
@@ -1664,11 +2155,11 @@ fn render_preview_viewport_core(
                             scroll_to_rect(rect);
                         }
                     }))
-                    .child(compact_toolbar_icon_button(
-                        Icon::Close,
-                        move || 14.0,
+                    .child(close_x_button(
                         "Close Preview Search",
-                        move || false,
+                        22.0,
+                        12.0,
+                        5.0,
                         move || {
                             search.update(|s| {
                                 s.open = false;
@@ -1685,7 +2176,11 @@ fn render_preview_viewport_core(
                 .smooth_wheel(true)
                 .flex_1()
                 .on_scroll(move |e: &ScrollEvent| {
-                    sy_on_scroll.set(e.offset.y.0);
+                    let sy = e.offset.y.0;
+                    sy_on_scroll.set(sy);
+                    if (sy - preview_scroll_y.get_untracked()).abs() > 2.0 {
+                        preview_scroll_y.set(sy);
+                    }
                     if e.size.height.0 > 0.0 {
                         vh_on_scroll.set(e.size.height.0);
                     }
@@ -1714,6 +2209,7 @@ fn render_preview_viewport_core(
                             0.0_f32
                         };
                         if delta_pct.abs() > 0.0 {
+                            fit_width_active.set(false);
                             let target_u32 = {
                                 let mut st = smooth_on_wheel.borrow_mut();
                                 st.current_pct = zoom_f32.get_untracked();
@@ -1726,10 +2222,11 @@ fn render_preview_viewport_core(
                     }
                 })
                 .bg(move || {
-                    if preview_dark.get() {
-                        theme().background
-                    } else {
+                    let eff = effective_preview_theme(bg_theme.get(), preview_dark.get());
+                    if eff == PreviewBackgroundTheme::Original {
                         theme().sidebar
+                    } else {
+                        rgb_to_hsla(eff.palette().canvas).into()
                     }
                 })
                 .child(
@@ -1859,7 +2356,7 @@ fn render_preview_viewport_core(
                                                 move || {
                                                     let raw = live_state
                                                         .with_untracked(|s| s.html_source.clone());
-                                                    drop(set_clipboard(raw));
+                                                    drop(set_clipboard_text(raw));
                                                 },
                                             )),
                                     )
@@ -1915,13 +2412,14 @@ fn render_preview_viewport_core(
                                 live_state.with(|s| !s.html_preview_mode && !s.pages.is_empty())
                             },
                             move || {
+                                let cache_for_rows = rgba_src_cache.clone();
                                 view()
                                     .flex_col()
                                     .items_center()
                                     .gap(px(PREVIEW_PAGE_GAP_PX))
                                     .child(each(
                                         move || live_state.with(|s| s.pages.clone()),
-                                        RenderedTypstPage::unique_page_key,
+                                        |p: &RenderedTypstPage| p.page_index,
                                         move |page_sig, _idx| {
                                             let p_idx = page_sig.get_untracked().page_index;
                                             let is_visible = move || {
@@ -1969,16 +2467,11 @@ fn render_preview_viewport_core(
                                                 .rounded(px(3.0))
                                                 .overflow_hidden()
                                                 .bg(move || {
-                                                    if preview_dark.get() {
-                                                        hsla(
-                                                            228.0 / 360.0,
-                                                            0.185,
-                                                            0.106,
-                                                            1.0,
-                                                        )
-                                                    } else {
-                                                        white()
-                                                    }
+                                                    let eff = effective_preview_theme(
+                                                        bg_theme.get(),
+                                                        preview_dark.get(),
+                                                    );
+                                                    rgb_to_hsla(eff.palette().paper)
                                                 })
                                                 .border_1()
                                                 .border_color(move || theme().border)
@@ -2173,34 +2666,77 @@ fn render_preview_viewport_core(
                                                     });
                                                     on_click_sync(p_idx, x_pt, y_pt);
                                                 })
-                                                // 1. Virtualized Direct-File Crisp High-DPI Page Image
-                                                //    with optional Image-Preserving Smart Dark Mode
-                                                .child(when(is_visible, move || {
-                                                    image(move || {
-                                                        let p = page_sig.get();
-                                                        resolve_page_image_source(
-                                                            &p,
-                                                            preview_dark.get(),
-                                                            preserve_images_in_dark.get(),
-                                                        )
-                                                        .0
-                                                    })
-                                                    .w(page_w_fn)
-                                                    .h(page_h_fn)
-                                                    .object_fit(ResizeMode::Contain)
-                                                    .style_when(
+                                                // 1. Virtualized Zero-PNG In-Memory RGBA Page Image
+                                                //    (`ImageSrc::rgba` direct to GPU, with legacy PNG fallback)
+                                                .child(when(
+                                                    move || {
+                                                        is_visible()
+                                                            && page_sig.with(|p| p.is_rendered())
+                                                    },
+                                                    {
+                                                        let page_rgba_cache =
+                                                            cache_for_rows.clone();
                                                         move || {
-                                                            page_sig.with(|p| {
-                                                                page_needs_css_dark_invert(
-                                                                    p,
+                                                            let img_cache = page_rgba_cache.clone();
+                                                            image(move || {
+                                                                let _rev = themed_sidecar_rev.get();
+                                                                let p = page_sig.get();
+                                                                resolve_themed_page_image_src(
+                                                                    &p,
+                                                                    bg_theme.get(),
                                                                     preview_dark.get(),
                                                                     preserve_images_in_dark.get(),
+                                                                    &img_cache,
                                                                 )
                                                             })
-                                                        },
-                                                        |s| s.invert(0.89).hue_rotate(deg(180.0)),
-                                                    )
-                                                }))
+                                                            .w(page_w_fn)
+                                                            .h(page_h_fn)
+                                                            .object_fit(ResizeMode::Contain)
+                                                            .style_when(
+                                                                move || {
+                                                                    let _rev =
+                                                                        themed_sidecar_rev.get();
+                                                                    page_sig.with(|p| {
+                                                                        themed_page_needs_css_dark_invert(
+                                                                            p,
+                                                                            bg_theme.get(),
+                                                                            preview_dark.get(),
+                                                                            preserve_images_in_dark
+                                                                                .get(),
+                                                                        )
+                                                                    })
+                                                                },
+                                                                |s| {
+                                                                    s.invert(0.89)
+                                                                        .hue_rotate(deg(180.0))
+                                                                },
+                                                            )
+                                                        }
+                                                    },
+                                                ))
+                                                // 1a. Brief placeholder while lazy off-screen page rasterizes (~15ms)
+                                                .child(when(
+                                                    move || {
+                                                        is_visible()
+                                                            && page_sig.with(|p| !p.is_rendered())
+                                                    },
+                                                    move || {
+                                                        view()
+                                                            .flex_1()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                text(format!(
+                                                                    "Rendering page {}...",
+                                                                    p_idx + 1
+                                                                ))
+                                                                .text_xs()
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                            )
+                                                    },
+                                                ))
                                                 // 1b. Clickable Link Hotspot Subtle Indicators (`#link(...)`, TOC, `#ref`)
                                                 .child(when(
                                                     move || {
@@ -2727,14 +3263,17 @@ pub(crate) fn typst_popout_window_view(
     let live_state = popout_sigs.live_state;
     let zoom_percent = popout_sigs.zoom_percent;
     let zoom_f32 = popout_sigs.zoom_f32;
+    let fit_width_active = popout_sigs.fit_width_active;
     let preview_dark = popout_sigs.preview_dark;
+    let bg_theme = popout_sigs.bg_theme;
+    let bg_picker_open = popout_sigs.bg_picker_open;
     let preserve_images_in_dark = popout_sigs.preserve_images_in_dark;
     let slide_mode = popout_sigs.slide_mode;
     let icon_size_px = popout_sigs.icon_size_px;
     let search = popout_sigs.search;
     let current_page = popout_sigs.current_page;
     let jump_flash = popout_sigs.jump_flash;
-    let toolbar_icon_px = move || (f32::from(icon_size_px.get()) * 0.84).clamp(13.0, 18.0);
+    let toolbar_icon_px = move || f32::from(icon_size_px.get()).clamp(14.0, 32.0);
 
     // Mirror SyncTeX jump events into this detached window's own scroll container.
     effect(move || {
@@ -2788,6 +3327,15 @@ pub(crate) fn typst_popout_window_view(
                     })
                 }))
                 .child(view().flex_1())
+                .child(compact_toolbar_icon_button(
+                    Icon::Palette,
+                    toolbar_icon_px,
+                    "Change Typst Preview Background Theme",
+                    move || {
+                        bg_picker_open.get() || bg_theme.get() != PreviewBackgroundTheme::Original
+                    },
+                    move || bg_picker_open.update(|open| *open = !*open),
+                ))
                 .child(when(
                     move || !preview_dark.get(),
                     move || {
@@ -2833,12 +3381,19 @@ pub(crate) fn typst_popout_window_view(
                     toolbar_icon_px,
                     "Zoom Out Preview",
                     move || false,
-                    move || zoom_percent.update(|z| *z = z.saturating_sub(15).max(50)),
+                    move || {
+                        fit_width_active.set(false);
+                        zoom_percent.update(|z| *z = z.saturating_sub(15).max(50));
+                    },
                 ))
                 .child(
                     button()
                         .accessibility_label("Reset Zoom to 100%")
-                        .on_press(move || zoom_percent.set(100))
+                        .tooltip(bar_tooltip("Reset Zoom to 100%"))
+                        .on_press(move || {
+                            fit_width_active.set(false);
+                            zoom_percent.set(100);
+                        })
                         .h(px(22.0))
                         .px(px(5.0))
                         .rounded(px(4.0))
@@ -2857,14 +3412,18 @@ pub(crate) fn typst_popout_window_view(
                     toolbar_icon_px,
                     "Zoom In Preview",
                     move || false,
-                    move || zoom_percent.update(|z| *z = (*z + 15).min(300)),
+                    move || {
+                        fit_width_active.set(false);
+                        zoom_percent.update(|z| *z = (*z + 15).min(300));
+                    },
                 ))
                 .child(compact_toolbar_icon_button(
                     Icon::Maximize,
                     toolbar_icon_px,
                     "Fit Preview to Width",
-                    move || false,
+                    move || fit_width_active.get(),
                     move || {
+                        fit_width_active.set(true);
                         let (vw, _) = popout_viewport.get_untracked();
                         let fit = live_state.with_untracked(|s| {
                             s.pages
@@ -2884,6 +3443,7 @@ pub(crate) fn typst_popout_window_view(
                     "Fit Whole Page in Window",
                     move || false,
                     move || {
+                        fit_width_active.set(false);
                         let (vw, vh) = popout_viewport.get_untracked();
                         let fit = live_state.with_untracked(|s| {
                             s.pages.first().map(|p| {
@@ -3101,17 +3661,28 @@ pub(crate) fn typst_presentation_overlay(
                                     }
                                 });
                             })
-                            // Rendered Slide Image
-                            .child(
+                            // Rendered Slide Image (zero-PNG in-memory RGBA or legacy fallback)
+                            .child({
+                                let pres_cache = RgbaImageSrcCache::default();
                                 image(move || {
-                                    current_page_opt().map_or_else(String::new, |p| {
-                                        resolve_page_image_source(
-                                            &p,
-                                            preview_dark.get(),
-                                            preserve_images_in_dark.get(),
-                                        )
-                                        .0
-                                    })
+                                    current_page_opt().map_or_else(
+                                        || ImageSrc::from(""),
+                                        |p| {
+                                            let is_dark = preview_dark.get();
+                                            let theme = if is_dark {
+                                                PreviewBackgroundTheme::Dark
+                                            } else {
+                                                PreviewBackgroundTheme::Original
+                                            };
+                                            resolve_themed_page_image_src(
+                                                &p,
+                                                theme,
+                                                is_dark,
+                                                preserve_images_in_dark.get(),
+                                                &pres_cache,
+                                            )
+                                        },
+                                    )
                                 })
                                 .w(move || px(slide_dims().0))
                                 .h(move || px(slide_dims().1))
@@ -3127,8 +3698,8 @@ pub(crate) fn typst_presentation_overlay(
                                         })
                                     },
                                     |s| s.invert(0.89).hue_rotate(deg(180.0)),
-                                ),
-                            )
+                                )
+                            })
                             // Live Freehand Ink / Highlighter Overlay
                             .child(
                                 view()
@@ -3208,7 +3779,11 @@ pub(crate) fn typst_presentation_overlay(
                     ButtonVariant::Secondary,
                     on_open_speaker,
                 ))
-                .child(action_button("Exit (Esc)", ButtonVariant::Primary, on_exit)),
+                .child(close_action_button(
+                    "Exit (Esc)",
+                    "Exit Slide Presentation (Esc)",
+                    on_exit,
+                )),
         )
 }
 
@@ -3349,9 +3924,9 @@ pub(crate) fn typst_speaker_window_view(
                         presentation.update(PresentationState::clear_ink);
                     },
                 ))
-                .child(action_button(
+                .child(close_action_button(
                     "Close",
-                    ButtonVariant::Ghost,
+                    "Close Speaker Console",
                     on_close_speaker,
                 )),
         )
@@ -3411,17 +3986,25 @@ pub(crate) fn typst_speaker_window_view(
                                             })
                                             .border_1()
                                             .border_color(move || theme().border)
-                                            .child(
+                                            .child({
+                                                let spk_cur_cache = RgbaImageSrcCache::default();
                                                 image(move || {
                                                     current_page_opt().map_or_else(
-                                                        String::new,
+                                                        || ImageSrc::from(""),
                                                         |p| {
-                                                            resolve_page_image_source(
+                                                            let is_dark = preview_dark.get();
+                                                            let theme = if is_dark {
+                                                                PreviewBackgroundTheme::Dark
+                                                            } else {
+                                                                PreviewBackgroundTheme::Original
+                                                            };
+                                                            resolve_themed_page_image_src(
                                                                 &p,
-                                                                preview_dark.get(),
+                                                                theme,
+                                                                is_dark,
                                                                 preserve_images_in_dark.get(),
+                                                                &spk_cur_cache,
                                                             )
-                                                            .0
                                                         },
                                                     )
                                                 })
@@ -3439,8 +4022,8 @@ pub(crate) fn typst_speaker_window_view(
                                                         })
                                                     },
                                                     |s| s.invert(0.89).hue_rotate(deg(180.0)),
-                                                ),
-                                            )
+                                                )
+                                            })
                                             // Mirror active ink strokes cleanly on speaker view
                                             .child(
                                                 view()
@@ -3543,16 +4126,27 @@ pub(crate) fn typst_speaker_window_view(
                                             })
                                             .border_1()
                                             .border_color(move || theme().border)
-                                            .child(
+                                            .child({
+                                                let spk_next_cache = RgbaImageSrcCache::default();
                                                 image(move || {
-                                                    next_page_opt().map_or_else(String::new, |p| {
-                                                        resolve_page_image_source(
-                                                            &p,
-                                                            preview_dark.get(),
-                                                            preserve_images_in_dark.get(),
-                                                        )
-                                                        .0
-                                                    })
+                                                    next_page_opt().map_or_else(
+                                                        || ImageSrc::from(""),
+                                                        |p| {
+                                                            let is_dark = preview_dark.get();
+                                                            let theme = if is_dark {
+                                                                PreviewBackgroundTheme::Dark
+                                                            } else {
+                                                                PreviewBackgroundTheme::Original
+                                                            };
+                                                            resolve_themed_page_image_src(
+                                                                &p,
+                                                                theme,
+                                                                is_dark,
+                                                                preserve_images_in_dark.get(),
+                                                                &spk_next_cache,
+                                                            )
+                                                        },
+                                                    )
                                                 })
                                                 .w(move || px(next_slide_dims().0))
                                                 .h(move || px(next_slide_dims().1))
@@ -3568,8 +4162,8 @@ pub(crate) fn typst_speaker_window_view(
                                                         })
                                                     },
                                                     |s| s.invert(0.89).hue_rotate(deg(180.0)),
-                                                ),
-                                            )
+                                                )
+                                            })
                                     },
                                 )),
                         )
@@ -3855,5 +4449,100 @@ mod tests {
         let (sw, sh) = fit_slide_in_stage(&slide, 1000.0, 600.0, 20.0);
         assert!((sw / sh - 16.0 / 9.0).abs() < 0.02);
         assert!(sw <= 960.0 + 0.1 && sh <= 560.0 + 0.1);
+    }
+
+    #[test]
+    fn rgba_image_src_cache_reuses_unchanged_pages_prebuilds_themes_and_evicts_offscreen() {
+        let white_black: Arc<[u8]> = Arc::from(vec![
+            255, 255, 255, 255, // white paper
+            0, 0, 0, 255, // black ink
+            220, 40, 40, 255, // vivid red artwork
+            255, 255, 255, 255, // white paper
+        ]);
+        let buf0 = RgbaPageBuffer::new(2, 2, 0xAAAA_0001, Arc::clone(&white_black))
+            .expect("valid 2x2 RGBA page 0");
+        let buf1 = RgbaPageBuffer::new(2, 2, 0xBBBB_0002, Arc::clone(&white_black))
+            .expect("valid 2x2 RGBA page 1");
+        let mut pages = vec![
+            RenderedTypstPage::from_rgba_buffer(0, buf0, 595.0, 842.0, 1),
+            RenderedTypstPage::from_rgba_buffer(1, buf1, 595.0, 842.0, 1),
+        ];
+
+        let cache = RgbaImageSrcCache::default();
+        // Original theme: repeated resolves for an unchanged page return the EXACT same ImageSrc
+        // (same `nsh-rgba://...` URI) so NSH hits its GPU bitmap cache with zero re-upload!
+        let s0_a = resolve_themed_page_image_src(
+            &pages[0],
+            PreviewBackgroundTheme::Original,
+            false,
+            true,
+            &cache,
+        );
+        let s0_b = resolve_themed_page_image_src(
+            &pages[0],
+            PreviewBackgroundTheme::Original,
+            false,
+            true,
+            &cache,
+        );
+        assert_eq!(s0_a, s0_b);
+        assert!(!themed_page_needs_css_dark_invert(
+            &pages[0],
+            PreviewBackgroundTheme::Original,
+            false,
+            true,
+        ));
+
+        // Before worker prebuild, Dark theme temporarily uses CSS invert fallback; after
+        // `prebuild_themed_pages`, it attaches an exact in-memory themed RGBA buffer and disables
+        // CSS invert with zero PNG files created on disk!
+        assert!(themed_page_needs_css_dark_invert(
+            &pages[0],
+            PreviewBackgroundTheme::Dark,
+            true,
+            true,
+        ));
+        prebuild_themed_pages(&mut pages, PreviewBackgroundTheme::Dark, true, true);
+        assert!(!themed_page_needs_css_dark_invert(
+            &pages[0],
+            PreviewBackgroundTheme::Dark,
+            true,
+            true,
+        ));
+        let (t, keep, tbuf) = pages[0]
+            .themed_rgba_buffer
+            .as_ref()
+            .expect("worker attached in-memory Dark RGBA buffer");
+        assert_eq!(*t, PreviewBackgroundTheme::Dark);
+        assert!(*keep);
+        // Dark paper (#1E1E1E), light ink (#DCDCDC), vivid red artwork preserved!
+        assert_eq!(&tbuf.pixels[0..4], &[0x1E, 0x1E, 0x1E, 255]);
+        assert_eq!(&tbuf.pixels[4..8], &[0xDC, 0xDC, 0xDC, 255]);
+        assert_eq!(&tbuf.pixels[8..12], &[220, 40, 40, 255]);
+
+        let dark_src = resolve_themed_page_image_src(
+            &pages[0],
+            PreviewBackgroundTheme::Dark,
+            true,
+            true,
+            &cache,
+        );
+        assert_ne!(
+            dark_src, s0_a,
+            "switching to Dark theme produces a new ImageSrc::rgba"
+        );
+
+        // Caching page 1 and then scrolling window to [0, 0] evicts page 1's lease immediately.
+        let _ = resolve_themed_page_image_src(
+            &pages[1],
+            PreviewBackgroundTheme::Dark,
+            true,
+            true,
+            &cache,
+        );
+        assert_eq!(cache.0.borrow().len(), 2);
+        cache.retain_visible(0, 0);
+        assert_eq!(cache.0.borrow().len(), 1);
+        assert!(cache.0.borrow().contains_key(&0));
     }
 }

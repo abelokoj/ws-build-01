@@ -127,6 +127,7 @@ pub fn App() -> impl IntoElement {
         .restore_bounds(true)
         .on_open_change(move |event: &OpenChange| {
             if !event.open && !closed.replace(true) {
+                ecclesia_shell::flush_last_session_before_close();
                 quit();
             }
         })
@@ -202,6 +203,7 @@ pub fn launch_config_from_cli(cmd: &ecclesia_cli::CliCommand) -> ShellLaunchConf
                 note_title: None,
                 initial_files,
                 start_hex: matches!(view_mode, ecclesia_cli::OpenViewMode::Hex),
+                ..ShellLaunchConfig::default()
             }
         }
         ecclesia_cli::CliCommand::Note { target, options } => ShellLaunchConfig {
@@ -211,6 +213,7 @@ pub fn launch_config_from_cli(cmd: &ecclesia_cli::CliCommand) -> ShellLaunchConf
             note_title: target.clone(),
             initial_files: Vec::new(),
             start_hex: false,
+            ..ShellLaunchConfig::default()
         },
         ecclesia_cli::CliCommand::Diff {
             left,
@@ -226,6 +229,7 @@ pub fn launch_config_from_cli(cmd: &ecclesia_cli::CliCommand) -> ShellLaunchConf
             note_title: None,
             initial_files: vec![left.clone(), right.clone()],
             start_hex: false,
+            ..ShellLaunchConfig::default()
         },
         ecclesia_cli::CliCommand::Merge {
             local,
@@ -248,12 +252,24 @@ pub fn launch_config_from_cli(cmd: &ecclesia_cli::CliCommand) -> ShellLaunchConf
                 note_title: None,
                 initial_files,
                 start_hex: false,
+                ..ShellLaunchConfig::default()
             }
         }
         ecclesia_cli::CliCommand::Help | ecclesia_cli::CliCommand::Version => {
             ShellLaunchConfig::default()
         }
     }
+}
+
+/// Builds the desktop binary's [`ShellLaunchConfig`] from raw OS CLI arguments, enabling
+/// global last-session resume (`last_session.json`) while letting explicit CLI paths win.
+#[must_use]
+pub fn launch_config_for_desktop_args(raw_args: &[String]) -> ShellLaunchConfig {
+    let mut cfg = ecclesia_cli::parse_args(raw_args)
+        .map(|cmd| launch_config_from_cli(&cmd))
+        .unwrap_or_default();
+    cfg.use_global_session = true;
+    cfg
 }
 
 #[cfg(test)]
@@ -337,13 +353,13 @@ mod tests {
         h.wait_for("TYPST STUDIO (TINYMIST)")
             .expect("typst studio drawer title");
         h.wait_for("Symbols").expect("symbols tab");
-        h.wait_for("18px").expect("default typst icon size");
+        h.wait_for("20px").expect("default toolbar/typst icon size");
         h.press("Increase Typst Icon Size")
             .expect("increase typst icon size");
-        h.wait_for("20px").expect("increased typst icon size");
+        h.wait_for("22px").expect("increased typst icon size");
         h.press("Decrease Typst Icon Size")
             .expect("decrease typst icon size");
-        h.wait_for("18px").expect("restored typst icon size");
+        h.wait_for("20px").expect("restored typst icon size");
         h.wait_for("Greek").expect("math symbol category pills");
         h.press("Docs").expect("switch to docs tab");
         h.press("Templates").expect("switch to templates tab");
@@ -359,7 +375,7 @@ mod tests {
             .expect("native NSH Markdown preview pane");
 
         // 2c. Open Settings modal -> verify paste inputs for `typst` and `tinymist` paths!
-        h.press("Settings (Typst & Tinymist Paths)")
+        h.press("Settings (Appearance, Toolbar Icon Size, Typst & Tinymist)")
             .expect("open settings modal");
         h.wait_for("System Typst Binary Path")
             .expect("typst path setting");
@@ -425,7 +441,7 @@ mod tests {
 
         // --- 2. Settings (`Ctrl+,`), Start Page (`Ctrl+Shift+H`), Word Summary (`Ctrl+Shift+C`), Terminal (`Ctrl+\``) ---
         h.press_key("ctrl+,").expect("Ctrl+, opens settings");
-        h.wait_for("Typst Icons & Math Symbols Size")
+        h.wait_for("Toolbar, Sidebar & Math Icons Size")
             .expect("settings modal opened via Ctrl+,");
         h.press_key("escape").expect("Escape closes settings");
 
@@ -608,14 +624,14 @@ mod tests {
             .expect("late-catalog symbol ∞ rendered under All (no 48-symbol truncation)");
         h.press_key("ctrl+alt+]")
             .expect("Ctrl+Alt+] increases Typst icon size");
-        h.wait_for("20px").expect("icon size 20px via Ctrl+Alt+]");
+        h.wait_for("22px").expect("icon size 22px via Ctrl+Alt+]");
         h.press_key("ctrl+alt+[")
             .expect("Ctrl+Alt+[ decreases Typst icon size");
-        h.wait_for("18px").expect("icon size 18px via Ctrl+Alt+[");
-        h.press_key("ctrl+alt+]").expect("bump to 20px");
+        h.wait_for("20px").expect("icon size 20px via Ctrl+Alt+[");
+        h.press_key("ctrl+alt+]").expect("bump to 22px");
         h.press_key("ctrl+alt+0")
             .expect("Ctrl+Alt+0 resets Typst icon size");
-        h.wait_for("18px").expect("icon size reset via Ctrl+Alt+0");
+        h.wait_for("20px").expect("icon size reset via Ctrl+Alt+0");
 
         // Dark mode (`Ctrl+Alt+D` + `Ctrl+K D`)
         h.press_key("ctrl+alt+d")
@@ -825,15 +841,14 @@ mod tests {
         let mut h = Headless::start(engine_cfg).expect("headless boot");
         h.wait_for("notes.txt").expect("initial notes.txt tab");
 
-        // 1. Alt+Z -> Toggle Word Wrap
-        h.wait_for("Wrap: OFF").expect("initial Wrap: OFF pill");
-        h.press_key("alt+z").expect("Alt+Z enables word wrap");
-        h.wait_for("Wrap: ON").expect("Wrap: ON after Alt+Z");
-        h.wait_for("Word Wrap: ON (Alt+Z)")
-            .expect("word wrap toast");
+        // 1. Alt+Z -> Toggle Word Wrap (Word Wrap is ON by default)
+        h.wait_for("Wrap: ON").expect("initial Wrap: ON pill");
         h.press_key("alt+z").expect("Alt+Z disables word wrap");
-        h.wait_for("Wrap: OFF")
-            .expect("Wrap: OFF after second Alt+Z");
+        h.wait_for("Wrap: OFF").expect("Wrap: OFF after Alt+Z");
+        h.wait_for("Word Wrap: OFF (Alt+Z)")
+            .expect("word wrap off toast");
+        h.press_key("alt+z").expect("Alt+Z re-enables word wrap");
+        h.wait_for("Wrap: ON").expect("Wrap: ON after second Alt+Z");
 
         // 2. Ctrl+G -> Go to Line modal + Escape dismissal
         h.press_key("ctrl+g").expect("Ctrl+G opens Go to Line");
@@ -932,8 +947,8 @@ mod tests {
             ("r", "Render Whitespace: OFF"),
             ("i", "Line Numbers: OFF"),
             ("i", "Line Numbers: ON"),
-            ("n", "Word Wrap: ON (Alt+Z)"),
             ("n", "Word Wrap: OFF (Alt+Z)"),
+            ("n", "Word Wrap: ON (Alt+Z)"),
         ] {
             h.press_key("ctrl+k").expect("Ctrl+K chord prefix");
             h.press_key(chord_key)
@@ -1232,10 +1247,20 @@ mod tests {
                 .expect("overlay page badge test_id on page 1");
         }
 
-        // 5. Bounded global scrollbar dimensions (16px wide, ~3-4 cm thumb: 104-148 px).
+        // 5. Auto-expanding bounded global scrollbar dimensions (6px visible idle -> 16px expanded,
+        //    ~3-4 cm bounded thumb: 104-148 px, hidden when content does not overflow).
+        assert_eq!(ecclesia_ui::theme::SCROLLBAR_IDLE_WIDTH_PX, 6.0);
         assert_eq!(ecclesia_ui::theme::SCROLLBAR_TRACK_WIDTH_PX, 16.0);
         assert_eq!(ecclesia_ui::theme::SCROLLBAR_MIN_THUMB_PX, 104.0);
         assert_eq!(ecclesia_ui::theme::SCROLLBAR_MAX_THUMB_PX, 148.0);
+        assert_eq!(
+            ecclesia_ui::theme::compute_scrollbar_display_width(6.0, 16.0, 0.0),
+            6.0
+        );
+        assert_eq!(
+            ecclesia_ui::theme::compute_scrollbar_display_width(6.0, 16.0, 1.0),
+            16.0
+        );
         let short_thumb = ecclesia_ui::theme::compute_bounded_thumb_length(800.0, 800.0, 960.0);
         assert!((104.0..=148.0).contains(&short_thumb));
         assert_eq!(
@@ -1333,19 +1358,39 @@ mod tests {
             .expect("Alt+Shift+[ heading down");
         h.press_key("alt+shift+l").expect("Alt+Shift+L cycle list");
 
-        // 5. Smooth Zoom In / Out / Reset (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`).
+        // 5. Resizable pane splitters + Smooth Zoom Reset / In / Out (`Ctrl+0`, `Ctrl+=`, `Ctrl+-`).
+        h.wait_for("id:sidebar-resize-handle")
+            .expect("left/right sidebar resize splitter mounted");
+        h.wait_for("id:preview-resize-handle")
+            .expect("left/right editor/preview resize splitter mounted");
+        h.press_key("ctrl+0").expect("Ctrl+0 reset zoom to 100%");
+        h.wait_for("Zoom reset: 100% (13.0pt)")
+            .expect("zoom reset toast");
         h.press_key("ctrl+=").expect("Ctrl+= smooth zoom in");
         h.wait_for("Zoom: 115% (14.5pt)")
             .expect("zoom in target toast");
         h.press_key("ctrl+-").expect("Ctrl+- smooth zoom out");
         h.wait_for("Zoom: 100% (13.0pt)")
             .expect("zoom out target toast");
-        h.press_key("ctrl+0").expect("Ctrl+0 reset zoom");
-        h.wait_for("Zoom reset: 100% (13.0pt)")
-            .expect("zoom reset toast");
 
-        // 6. Settings Modal: Typst Experience & Smooth Scrolling section (`Ctrl+,`).
+        // 5b. Typst Preview Background Reading-Theme Switcher (EcclesiaPDF parity).
+        h.press("Change Typst Preview Background Theme (Original, Soft Paper, Sepia, Dark, Charcoal, Espresso, OLED, High Contrast)")
+            .expect("open Typst preview background palette bar");
+        h.wait_for("id:typst-preview-bg-bar")
+            .expect("preview background swatch bar visible");
+        h.press("Preview Background: Sepia")
+            .expect("select Sepia preview background");
+        h.press("Close Preview Background Picker")
+            .expect("close preview background bar");
+
+        // 6. Settings Modal: Resizable Toolbar Icons + Typst Experience (`Ctrl+,`).
         h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+        h.wait_for("Toolbar, Sidebar & Math Icons Size")
+            .expect("Toolbar icon resize section");
+        h.press("Set Toolbar Icon Size to 24px Large")
+            .expect("resize toolbar icons to 24px");
+        h.wait_for("Toolbar & sidebar icon size: 24px")
+            .expect("toolbar icon resize toast");
         h.wait_for("Typst Experience & Smooth Scrolling")
             .expect("Typst Experience settings section");
         h.press_key("escape").expect("Escape closes settings");
@@ -1394,5 +1439,258 @@ mod tests {
             .expect("references popover visible");
         h.press_key("escape")
             .expect("Escape closes references popover");
+    }
+
+    #[test]
+    fn remember_last_workspace_and_document_resumes_and_respects_toggle() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("session_resume");
+        let project_dir = tmp.0.join("thesis_project");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+        let appendix_path = project_dir.join("appendix.typ");
+        std::fs::write(&appendix_path, "= Appendix\n\nSecond open tab.\n")
+            .expect("write appendix.typ");
+        let chapter_path = project_dir.join("chapter1.typ");
+        std::fs::write(
+            &chapter_path,
+            "= Unique Thesis Resume Marker\n\nResuming seamlessly from disk.\n",
+        )
+        .expect("write chapter1.typ");
+        let session_file = tmp.0.join("config").join("last_session.json");
+
+        // 1. Launch #1 with workspace + 2 open files, change sidebar, zoom, and dark mode before closing.
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(project_dir.clone()),
+            initial_files: vec![appendix_path, chapter_path.clone()],
+            session_state_path: Some(session_file.clone()),
+            ..Default::default()
+        });
+        {
+            let mut engine_cfg = EngineConfig::new(root());
+            engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+            engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+            let mut h = Headless::start(engine_cfg).expect("headless boot #1");
+            h.wait_for("WORKSPACE: THESIS_PROJECT")
+                .expect("initial workspace folder");
+            h.wait_for("appendix.typ").expect("second open tab");
+            h.wait_for("chapter1.typ").expect("active doc tab");
+            h.wait_for("= Unique Thesis Resume Marker")
+                .expect("initial doc content");
+            h.wait_for("Pg 1 / 1")
+                .expect("typst live preview finished compiling (not stuck)");
+
+            // Mutate workbench state before closing: switch sidebar, set manual zoom to 115%, enable preview dark mode.
+            h.press("Typst Studio")
+                .expect("switch to Typst Studio panel");
+            h.wait_for("TYPST STUDIO (TINYMIST)")
+                .expect("Typst Studio panel active");
+            h.press_key("ctrl+0").expect("reset zoom to 100%");
+            h.wait_for("100%").expect("100% zoom badge");
+            h.press_key("ctrl+=").expect("zoom preview/editor to 115%");
+            h.wait_for("115%").expect("115% zoom badge");
+            h.press("Switch Output Document to Dark Mode")
+                .expect("enable preview dark mode");
+            h.wait_for("Switch Output Document to Light Mode")
+                .expect("dark mode active before close");
+            ecclesia_shell::flush_last_session_before_close();
+        }
+
+        let saved = ecclesia_shell::LastSessionState::load_from_path(&session_file);
+        assert!(saved.remember_last_session);
+        assert!(saved.last_workspace_root.is_some());
+        assert_eq!(
+            saved.last_document_path.as_deref(),
+            Some(chapter_path.as_path())
+        );
+        assert_eq!(saved.open_tabs.len(), 2, "both open tabs persisted");
+        assert_eq!(saved.sidebar_panel.as_deref(), Some("typst_studio"));
+        assert_eq!(saved.preview_zoom_percent, Some(115));
+        assert_eq!(saved.preview_fit_width, Some(false));
+        assert_eq!(saved.preview_dark_mode, Some(true));
+
+        // 2. Launch #2 with NO CLI args: restores FULL last state before close!
+        set_launch_config(ShellLaunchConfig {
+            session_state_path: Some(session_file.clone()),
+            ..Default::default()
+        });
+        {
+            let mut engine_cfg = EngineConfig::new(root());
+            engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+            engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+            let mut h = Headless::start(engine_cfg).expect("headless boot #2");
+            h.wait_for("TYPST STUDIO (TINYMIST)")
+                .expect("restored sidebar panel");
+            h.wait_for("appendix.typ")
+                .expect("restored second open tab");
+            h.wait_for("chapter1.typ").expect("restored active doc tab");
+            h.wait_for("= Unique Thesis Resume Marker")
+                .expect("restored active doc content");
+            h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+                .expect("restored typst live preview");
+            h.wait_for("Pg 1 / 1")
+                .expect("restored preview rendered cleanly");
+            h.wait_for("115%").expect("restored zoom level");
+            h.wait_for("Switch Output Document to Light Mode")
+                .expect("restored preview dark mode");
+
+            // Open Settings (`Ctrl+,`) and toggle Remember Last Workspace & Document OFF.
+            h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+            h.wait_for("Startup & Session Resume")
+                .expect("Startup & Session Resume section");
+            h.wait_for("Resume On").expect("resume on pill");
+            h.press("Remember Last Workspace & Document")
+                .expect("toggle remember last session off");
+            h.wait_for("Fresh Start").expect("fresh start pill");
+            h.press_key("escape").expect("close settings");
+        }
+
+        let after_toggle = ecclesia_shell::LastSessionState::load_from_path(&session_file);
+        assert!(!after_toggle.remember_last_session);
+
+        // 3. Launch #3 with resume toggled OFF: starts fresh on starter `main.rs`, NOT chapter1.typ.
+        set_launch_config(ShellLaunchConfig {
+            session_state_path: Some(session_file),
+            ..Default::default()
+        });
+        {
+            let mut engine_cfg = EngineConfig::new(root());
+            engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+            engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+            let mut h = Headless::start(engine_cfg).expect("headless boot #3");
+            h.wait_for("main.rs")
+                .expect("starter main.rs tab on fresh start");
+        }
+    }
+
+    #[test]
+    fn lazyvim_top_features_picker_grug_trouble_flash_themes_and_lualine_e2e() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("lazyvim_features_e2e");
+        let app_rs = tmp.0.join("app.rs");
+        let notes_md = tmp.0.join("notes.md");
+        std::fs::write(
+            &app_rs,
+            "fn main() {\n    // TODO: wire fuzzy picker telemetry\n    // FIXME: handle empty glob\n    println!(\"ecclesia_marker\");\n}\n",
+        )
+        .expect("write app.rs");
+        std::fs::write(
+            &notes_md,
+            "# Architecture Notes\n\nTarget marker: ecclesia_marker\n",
+        )
+        .expect("write notes.md");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![app_rs],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1440.0), px(900.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        // 1. Lualine mode pill, live TODO counter pill, and cursor Ln/Col indicator.
+        h.wait_for("app.rs").expect("initial app.rs tab");
+        h.wait_for("id:lualine-mode-pill")
+            .expect("Lualine mode pill in bottom status bar");
+        h.wait_for("TODOs: 2")
+            .expect("live buffer TODO count pill in status bar");
+        h.wait_for("Ln 1:1 · 16%")
+            .expect("cursor Ln/Col pill in status bar");
+
+        // 2. Tokyo Night & Catppuccin built-in theme presets in Settings (`Ctrl+,`).
+        h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+        h.wait_for("Tokyo Night").expect("Tokyo Night theme button");
+        h.wait_for("Catppuccin").expect("Catppuccin theme button");
+        h.press("Tokyo Night").expect("select Tokyo Night theme");
+        h.wait_for("Tokyo Night Palette: Background #1A1B26 · Foreground #C0CAF5 · Accent #7AA2F7")
+            .expect("Tokyo Night palette summary");
+        h.press("Catppuccin").expect("select Catppuccin theme");
+        h.wait_for(
+            "Catppuccin Mocha Palette: Background #1E1E2E · Foreground #CDD6F4 · Accent #CBA6F7",
+        )
+        .expect("Catppuccin Mocha palette summary");
+        h.press_key("escape").expect("Escape closes settings");
+
+        // 3. Unified Split-Preview Fuzzy Picker (`Alt+P`) across Files / Buffers / Symbols.
+        h.press_key("alt+p")
+            .expect("Alt+P opens split-preview fuzzy picker");
+        h.wait_for("id:fuzzy-picker-modal")
+            .expect("Fuzzy Picker modal mounted");
+        h.wait_for("notes.md")
+            .expect("workspace file notes.md indexed in Fuzzy Picker");
+        h.press("Symbols").expect("switch Fuzzy Picker to Symbols");
+        h.wait_for("main")
+            .expect("Rust fn main symbol in Symbols tab");
+        h.press_key("escape").expect("Escape closes Fuzzy Picker");
+
+        // 4. Workspace Search & Replace (`grug-far`, `Ctrl+Shift+R`).
+        h.press_key("ctrl+shift+r")
+            .expect("Ctrl+Shift+R opens grug-far modal");
+        h.wait_for("id:grug-far-modal")
+            .expect("grug-far modal mounted");
+        h.wait_for("Workspace Search & Replace")
+            .expect("grug-far modal title");
+        h.wait_for("Preview Matches")
+            .expect("grug-far Preview Matches button");
+        h.press_key("escape").expect("Escape closes grug-far modal");
+
+        // 5. Unified Problems, TODOs & References Drawer (`Trouble`, `Ctrl+Alt+T`).
+        h.press_key("ctrl+alt+t")
+            .expect("Ctrl+Alt+T opens Trouble bottom drawer");
+        h.wait_for("id:trouble-drawer")
+            .expect("Trouble bottom drawer mounted");
+        h.wait_for("TODO: wire fuzzy picker telemetry")
+            .expect("TODO item listed in Trouble drawer");
+        h.wait_for("FIXME: handle empty glob")
+            .expect("FIXME item listed in Trouble drawer");
+        h.press_key("ctrl+alt+t")
+            .expect("Ctrl+Alt+T closes Trouble drawer");
+
+        // 6. Flash Jump (`Alt+J`) + Escape dismissal.
+        h.press_key("alt+j").expect("Alt+J starts Flash Jump");
+        h.wait_for("id:flash-jump-bar")
+            .expect("Flash Jump floating bar mounted");
+        h.press_key("escape").expect("Escape cancels Flash Jump");
+
+        // 7. Zen Focus Paragraph Dimming (`Alt+Shift+Z`) toggle.
+        h.press_key("alt+shift+z")
+            .expect("Alt+Shift+Z enables Zen Focus Dimming");
+        h.wait_for("Zen Focus Dimming: ON (Alt+Shift+Z)")
+            .expect("Zen Focus Dimming ON toast");
+        h.press_key("alt+shift+z")
+            .expect("Alt+Shift+Z disables Zen Focus Dimming");
+        h.wait_for("Zen Focus Dimming: OFF")
+            .expect("Zen Focus Dimming OFF toast");
+
+        // 8. Full `mini.animate` GPU cursor overlay, `Ctrl+Alt+A` toggle, and Settings style cycle.
+        h.wait_for("id:mini-animate-cursor-overlay")
+            .expect("GPU mini.animate cursor trail canvas overlay mounted");
+        h.press_key("ctrl+alt+a")
+            .expect("Ctrl+Alt+A disables Mini Animate");
+        h.wait_for("Mini Animate: OFF")
+            .expect("Mini Animate OFF toast");
+        h.press_key("ctrl+alt+a")
+            .expect("Ctrl+Alt+A re-enables Mini Animate");
+        h.wait_for("Mini Animate: ON (Cursor Trail, Panels & Modals)")
+            .expect("Mini Animate ON toast");
+        h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+        h.wait_for("Mini Animate (Smooth Cursor, Panels & Modals)")
+            .expect("Mini Animate toggle row in Settings");
+        h.wait_for("Cursor: Comet")
+            .expect("default Comet cursor animation style");
+        h.press("Cursor: Comet")
+            .expect("cycle cursor style Comet -> Path Line");
+        h.wait_for("Cursor: Path Line")
+            .expect("Path Line cursor style");
+        h.press("Cursor: Path Line")
+            .expect("cycle cursor style Path Line -> Glow Pulse");
+        h.wait_for("Cursor: Glow Pulse")
+            .expect("Glow Pulse cursor style");
+        h.press_key("escape").expect("Escape closes settings");
     }
 }

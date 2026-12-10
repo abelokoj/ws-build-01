@@ -3,23 +3,36 @@
 //! Provides line manipulation, a column editor with live preview, 5-color
 //! independent style tokens, bookmarks, text transforms/encoders/hashes, an
 //! offline JWT inspector, a zero-dependency JSON formatter/minifier, a hex data
-//! inspector, a structured macro recorder, and ripgrep-powered project search.
+//! inspector, a structured macro recorder, ripgrep-powered project search,
+//! fuzzy file/grep picking, workspace search-and-replace previews, TODO comment
+//! scanning, and big-file/indent-scope/focus-dimming guards.
+
+#![forbid(unsafe_code)]
 
 pub mod column_editor;
 pub mod find_replace;
+pub mod fuzzy_picker;
 pub mod hex_inspector;
 pub mod line_ops;
 pub mod macro_rec;
 pub mod mark_style;
+pub mod snacks_guard;
 pub mod spellcheck;
 pub mod text_tools;
+pub mod todo_comments;
 pub mod transforms;
+pub mod workspace_replace;
 
 pub use column_editor::{ColumnSpec, Padding, Radix, apply_column_edit, preview_column_values};
 pub use find_replace::{
     CaseSensitivity, DotMatchesNewline, FileSearchMatches, MatchSpan, ProjectLineMatch,
     SearchError, SearchMode, SearchOptions, WordBoundary, find_matches, replace_all,
     search_project, unescape_extended,
+};
+pub use fuzzy_picker::{
+    LiveGrepHit, PickerCategory, ScoredFileHit, WorkspaceFileEntry,
+    extract_buffer_word_completions, fuzzy_filter_files, fuzzy_score_match, index_workspace_files,
+    live_grep_workspace, read_file_preview_excerpt,
 };
 pub use hex_inspector::{
     ByteArrayLang, BytesPerRow, DataInspection, Endianness, HexRow, format_as_byte_array,
@@ -35,16 +48,25 @@ pub use macro_rec::{
     MacroPlayCount, MacroRecorder, MacroStep, RecordedMacro, RecorderState, replay_steps,
 };
 pub use mark_style::{BookmarkSet, StyleSlot, StyleTokenManager, StyleTokenRule, StyleTokenSpan};
+pub use snacks_guard::{
+    BIG_FILE_BYTES_THRESHOLD, BIG_FILE_LINES_THRESHOLD, BigFileStatus, IndentScope,
+    classify_big_file, compute_active_indent_scope, compute_focus_paragraph_range,
+};
 pub use spellcheck::{SpellChecker, SpellIssue, WordSpanAtCursor};
 pub use text_tools::{
     TextStats, collapse_whitespace, compute_text_stats, extract_emails, extract_urls, number_lines,
     reverse_characters, rot13, slugify, smart_quotes, smart_title_case, straighten_quotes,
     toggle_bullet_lines, toggle_quote_lines,
 };
+pub use todo_comments::{TodoCommentMatch, TodoKind, scan_buffer_todos, scan_workspace_todos};
 pub use transforms::{
     Base64Variant, CaseKind, HashAlgo, HexCase, JwtInspection, TransformError, base64_decode,
     base64_encode, compute_hash, format_json, hex_decode, hex_encode, html_escape, html_unescape,
     inspect_jwt_offline, minify_json, transform_case, url_decode, url_encode,
+};
+pub use workspace_replace::{
+    FileReplacePreview, ReplaceLinePreview, WorkspaceReplaceQuery, WorkspaceReplaceSummary,
+    apply_workspace_replace, matches_glob_pattern, preview_workspace_replace,
 };
 
 #[cfg(test)]

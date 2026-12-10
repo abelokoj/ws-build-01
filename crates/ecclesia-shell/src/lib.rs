@@ -8,7 +8,10 @@ pub mod clipboard_img;
 pub mod commands;
 mod context_menu;
 pub mod file_drop;
+mod fuzzy_picker_ui;
+mod grug_far_ui;
 pub mod markdown;
+pub mod mini_animate;
 pub mod panels;
 pub mod preview_tabs;
 pub mod services;
@@ -17,19 +20,21 @@ mod settings_ui;
 mod shortcuts;
 pub mod smooth_motion;
 pub mod start_page;
+mod trouble_ui;
 pub mod typst_assist;
 pub mod typst_modals;
 pub mod typst_preview;
 pub mod typst_studio;
 pub mod workbench;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clipboard_img::{
-    decode_clipboard_image_data_uri, read_clipboard_image_png, save_clipboard_png_to_assets,
+    DecodedClipboardImage, decode_clipboard_image_data_uri, decode_clipboard_image_data_uri_typed,
+    read_clipboard_image_png, save_clipboard_image_to_assets,
 };
 use commands::{CommandId, eval_quick_input, filter_commands, parse_go_to_line_query};
 use context_menu::{ContextMenuAction, EditorContextMenuState, editor_context_menu_view};
@@ -37,14 +42,23 @@ use ecclesia_editor::{
     DocumentMetrics, ensure_pygments_highlighter, register_all_pygments_languages,
 };
 use ecclesia_ext::{SnippetContext, SnippetSession, expand_snippet};
-use ecclesia_modal::InputProfile;
+use ecclesia_git::{
+    BlameLineInfo, GitFileBadge, GutterHunk, HunkKind, WorkspaceGitSummary, compute_gutter_hunks,
+    file_blame_lines, head_file_content, inspect_workspace_git_summary,
+};
+use ecclesia_modal::{FlashJumpState, InputProfile, add_surround};
 use ecclesia_net::NetworkMode;
 use ecclesia_search::{
-    Base64Variant, BytesPerRow, CaseKind, DuplicateMode, EmptyMode, HashAlgo, SortKind, SortOrder,
-    SpellChecker, SpellIssue, TrimSide, WordSpanAtCursor, base64_decode, base64_encode,
-    collapse_whitespace, compute_hash, compute_text_stats, format_hex_dump, format_json,
-    html_escape, html_unescape, join_lines, minify_json, number_lines, remove_duplicate_lines,
-    remove_empty_lines, reverse_lines, slugify, smart_quotes, smart_title_case, sort_lines,
+    BIG_FILE_BYTES_THRESHOLD, Base64Variant, BytesPerRow, CaseKind, DuplicateMode, EmptyMode,
+    FileReplacePreview, HashAlgo, SortKind, SortOrder, SpellChecker, SpellIssue, TodoKind,
+    TrimSide, WordSpanAtCursor, WorkspaceFileEntry, WorkspaceReplaceQuery, apply_workspace_replace,
+    base64_decode, base64_encode, classify_big_file, collapse_whitespace,
+    compute_active_indent_scope, compute_focus_paragraph_range, compute_hash, compute_text_stats,
+    extract_buffer_word_completions, format_hex_dump, format_json, fuzzy_filter_files,
+    fuzzy_score_match, html_escape, html_unescape, index_workspace_files, join_lines,
+    live_grep_workspace, minify_json, number_lines, preview_workspace_replace,
+    read_file_preview_excerpt, remove_duplicate_lines, remove_empty_lines, reverse_lines,
+    scan_buffer_todos, scan_workspace_todos, slugify, smart_quotes, smart_title_case, sort_lines,
     split_lines_at_width, straighten_quotes, toggle_bullet_lines, toggle_quote_lines,
     transform_case, trim_whitespace, url_decode, url_encode,
 };
@@ -53,20 +67,21 @@ use ecclesia_text::{Rope, decode_bytes};
 use ecclesia_typst::{
     DocumentSnapshot, EditPlan, EditPosition, EditRange, ExportOptions, InProcessJump,
     InlineFormatKind, LspCodeAction, LspFoldingRange, LspHoverInfo, LspInlayHint, LspSemanticToken,
-    MathConcealConfig, MathConcealMode, MathSpanStyle, OwnedTypstSnippet, ReviewComment,
-    TypstCursorContext, adjust_heading_level, apply_lsp_text_edits, complete_typst_prefix,
-    compute_math_conceals, cycle_typst_list, detect_typst_context, extract_identifier_at_end,
-    extract_snippet_trigger_at_cursor, extract_typst_color_swatches, extract_typst_labels,
-    extract_typst_pdf_text_layers, filter_conceals_for_active_lines, find_exact_typst_snippet,
-    handle_smart_backspace, handle_smart_ctrl_enter, handle_smart_enter, handle_smart_tab,
-    lookup_typst_doc, match_typst_snippets, renumber_ordered_lists, search_symbols,
-    toggle_inline_wrap, wrap_inline_math,
+    MathConcealConfig, MathConcealMode, MathSpanStyle, OwnedTypstSnippet, PreviewBackgroundTheme,
+    ReviewComment, TypstCursorContext, adjust_heading_level, apply_lsp_text_edits,
+    complete_typst_prefix, compute_math_conceals, cycle_typst_list, detect_typst_context,
+    extract_identifier_at_end, extract_snippet_trigger_at_cursor, extract_typst_color_swatches,
+    extract_typst_labels, extract_typst_pdf_text_layers, filter_conceals_for_active_lines,
+    find_exact_typst_snippet, handle_smart_backspace, handle_smart_ctrl_enter, handle_smart_enter,
+    handle_smart_tab, lookup_typst_doc, match_typst_snippets, renumber_ordered_lists,
+    search_symbols, toggle_inline_wrap, wrap_inline_math,
 };
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button, keycap, pill_badge, rail_icon_button, search_input_with_focus,
-    status_pill,
+    ButtonVariant, action_button, action_button_with_tooltip, bar_tooltip, close_action_button,
+    close_x_button, keycap, pill_badge, rail_icon_button_sized, search_input_with_focus,
+    status_pill, vertical_resize_handle,
 };
-use ecclesia_ui::icons::{Icon, icon_view};
+use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized};
 use ecclesia_ui::theme::{
     DEFAULT_CODE_FONT_STACK, DEFAULT_MATH_FONT_STACK, Density, FAMILIES, ThemeChoice,
     apply as apply_theme,
@@ -75,12 +90,20 @@ use file_drop::{
     DroppedFileKind, MAX_DROPPED_FILE_BYTES, classify_dropped_file, format_typst_dropped_asset,
     format_url_paste_over_selection, parse_file_uri,
 };
+use fuzzy_picker_ui::{
+    FuzzyPickerEntry, FuzzyPickerState, FuzzyPickerTab, fuzzy_picker_modal_view,
+};
+use grug_far_ui::{GrugFarState, GrugFileEntry, GrugLineDiff, grug_far_modal_view};
 use markdown::{MARKDOWN_SAMPLE, MarkdownViewMode, markdown_preview_pane, toggle_markdown_task};
+use mini_animate::{
+    CursorMotionStyle, CursorTrailRig, MotionMode, modal_enter_motion,
+    trigger_panel_resize_animation,
+};
 use nsh_base::editor::{
     EditorBlock, EditorCodeActionRequest, EditorCompletionItem, EditorCompletionKind,
     EditorCompletionRequest, EditorDecoration, EditorDefinitionRequest, EditorDefinitionTrigger,
-    EditorEdit, EditorEvent, EditorFoldRange, EditorGutterMark, EditorHoverEvent,
-    EditorTextPressEvent, EditorToken,
+    EditorEdit, EditorEvent, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
+    EditorHoverEvent, EditorTextPressEvent, EditorToken,
 };
 use nsh_base::{
     Editor, EditorApi, EditorCommand, EditorContextMenuEvent, EditorDiagnostic,
@@ -99,9 +122,11 @@ use preview_tabs::{
     preview_tab_bar_view,
 };
 use services::{NoteSummaryItem, ServiceHandle, ShellServices};
+pub use settings::{LastSessionState, SavedSessionTab};
 use settings_ui::{TypstExperienceSettings, settings_modal_with_experience};
 use smooth_motion::{SmoothScrollState, SmoothZoomState, compute_anchored_scroll_y};
 use start_page::start_page_view;
+use trouble_ui::{TroubleFilter, TroubleItem, TroubleSeverity, trouble_drawer_view};
 use typst_assist::{TypstAssistState, typst_assist_popup};
 use typst_modals::{
     AssetPreviewInfo, CodeActionsState, ColorPickerState, CommentComposerState, ExportModalState,
@@ -114,13 +139,13 @@ use typst_modals::{
 use typst_preview::{
     PresentationState, PreviewJumpFlash, PreviewLayoutSplit, PreviewSearchState,
     PreviewSelectionState, TypstLiveState, TypstPreviewSignals, compute_fit_page_zoom,
-    compute_fit_width_zoom, compute_page_scroll_y_f32, typst_bottom_status_strip,
-    typst_live_preview_pane, typst_popout_window_view, typst_presentation_overlay,
-    typst_speaker_window_view, typst_top_toolbar_controls,
+    compute_fit_width_zoom, compute_page_scroll_y_f32, prebuild_themed_pages,
+    typst_bottom_status_strip, typst_live_preview_pane, typst_popout_window_view,
+    typst_presentation_overlay, typst_speaker_window_view, typst_top_toolbar_controls,
 };
 use typst_studio::{TypstExportAction, TypstStudioAction, TypstStudioContext, TypstStudioTab};
 use workbench::{
-    PanelBehavior, SidePanel, StackDisplayMode, TabKind, TabVisualStyle, TileLayout,
+    PanelBehavior, SidePanel, StackDisplayMode, TabId, TabKind, TabVisualStyle, TileLayout,
     WorkbenchState, WorkspaceId,
 };
 
@@ -156,10 +181,80 @@ def fibonacci(n: int) -> list[int]:
 print(fibonacci(10))
 "#;
 
+/// Latest in-memory session snapshot kept synchronized with the live workbench so closing the
+/// window (`Alt+F4` / titlebar `×`) always flushes the exact final state before process exit.
+static LATEST_SESSION_SNAPSHOT: std::sync::Mutex<Option<(PathBuf, LastSessionState)>> =
+    std::sync::Mutex::new(None);
+
+/// Synchronously flushes the latest captured workbench state to `last_session.json` right before
+/// the application window closes.
+pub fn flush_last_session_before_close() {
+    let snapshot = LATEST_SESSION_SNAPSHOT.lock().ok().and_then(|g| g.clone());
+    if let Some((path, state)) = snapshot {
+        let _ = state.save_to_path(&path);
+    }
+}
+
+fn update_close_flush_snapshot(path: Option<&PathBuf>, state: &LastSessionState) {
+    if let Ok(mut guard) = LATEST_SESSION_SNAPSHOT.lock() {
+        *guard = path.map(|p| (p.clone(), state.clone()));
+    }
+}
+
+fn side_panel_to_key(panel: Option<SidePanel>) -> String {
+    match panel {
+        None => "closed".to_owned(),
+        Some(SidePanel::Explorer) => "explorer".to_owned(),
+        Some(SidePanel::Workspaces) => "workspaces".to_owned(),
+        Some(SidePanel::BufferNotes) => "buffer_notes".to_owned(),
+        Some(SidePanel::Search) => "search".to_owned(),
+        Some(SidePanel::SourceControl) => "source_control".to_owned(),
+        Some(SidePanel::TypstStudio) => "typst_studio".to_owned(),
+        Some(SidePanel::Outline) => "outline".to_owned(),
+        Some(SidePanel::Diagnostics) => "diagnostics".to_owned(),
+        Some(SidePanel::Sessions) => "sessions".to_owned(),
+        Some(SidePanel::Terminal) => "terminal".to_owned(),
+    }
+}
+
+fn side_panel_from_key(key: &str) -> Option<Option<SidePanel>> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "closed" | "none" => Some(None),
+        "explorer" => Some(Some(SidePanel::Explorer)),
+        "workspaces" => Some(Some(SidePanel::Workspaces)),
+        "buffer_notes" | "notes" => Some(Some(SidePanel::BufferNotes)),
+        "search" => Some(Some(SidePanel::Search)),
+        "source_control" | "git" => Some(Some(SidePanel::SourceControl)),
+        "typst_studio" => Some(Some(SidePanel::TypstStudio)),
+        "outline" => Some(Some(SidePanel::Outline)),
+        "diagnostics" => Some(Some(SidePanel::Diagnostics)),
+        "sessions" => Some(Some(SidePanel::Sessions)),
+        "terminal" => Some(Some(SidePanel::Terminal)),
+        _ => None,
+    }
+}
+
+fn md_mode_to_key(mode: MarkdownViewMode) -> String {
+    match mode {
+        MarkdownViewMode::Split => "split".to_owned(),
+        MarkdownViewMode::PreviewOnly => "preview".to_owned(),
+        MarkdownViewMode::SourceOnly => "source".to_owned(),
+    }
+}
+
+fn md_mode_from_key(key: &str) -> Option<MarkdownViewMode> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "split" => Some(MarkdownViewMode::Split),
+        "preview" => Some(MarkdownViewMode::PreviewOnly),
+        "source" => Some(MarkdownViewMode::SourceOnly),
+        _ => None,
+    }
+}
+
 /// Startup configuration passed from `ecclesia-app` / `ecclesia-cli` into the shell.
 #[derive(Debug, Clone, Default)]
 pub struct ShellLaunchConfig {
-    /// Initial workspace root directory (defaults to current directory).
+    /// Initial workspace root directory (defaults to remembered workspace or current directory).
     pub workspace_root: Option<PathBuf>,
     /// Start immediately in Air-Gapped Offline Mode (`--offline`).
     pub start_offline: bool,
@@ -171,6 +266,11 @@ pub struct ShellLaunchConfig {
     pub initial_files: Vec<PathBuf>,
     /// Start directly in the Hex Inspector view (`--hex`).
     pub start_hex: bool,
+    /// Enable reading and writing the OS-global last-session file (`last_session.json`).
+    /// Defaults to `false` so automated tests stay hermetic; enabled by the desktop binary.
+    pub use_global_session: bool,
+    /// Optional explicit path for `last_session.json` (used by tests and portable profiles).
+    pub session_state_path: Option<PathBuf>,
 }
 
 /// Renders the complete frameless Vivaldi-inspired NSH shell with default launch config.
@@ -183,14 +283,68 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     register_all_pygments_languages();
     shortcuts::register_typst_editor_language();
 
+    let session_file = config.session_state_path.clone().or_else(|| {
+        config
+            .use_global_session
+            .then(LastSessionState::default_file_path)
+            .flatten()
+    });
+    let initial_session = session_file
+        .as_deref()
+        .map(LastSessionState::load_from_path)
+        .unwrap_or_default();
+    let resumed_workspace = if config.workspace_root.is_none() {
+        initial_session.resolved_workspace_root()
+    } else {
+        None
+    };
+    let should_restore_full_state = initial_session.remember_last_session
+        && config.initial_files.is_empty()
+        && !config.start_in_note
+        && !config.start_hex;
+    let resumed_open_tabs = if should_restore_full_state {
+        initial_session.resolved_open_tabs()
+    } else {
+        Vec::new()
+    };
+    let resumed_document = if should_restore_full_state {
+        initial_session
+            .resolved_document_path()
+            .or_else(|| resumed_open_tabs.last().map(|t| t.path.clone()))
+    } else {
+        None
+    };
+    let resumed_cursor = (
+        initial_session.last_cursor_line,
+        initial_session.last_cursor_col,
+    );
+    let has_explicit_cli_target =
+        config.workspace_root.is_some() || !config.initial_files.is_empty();
+
     let workspace_root = config
         .workspace_root
+        .clone()
+        .or_else(|| resumed_workspace.clone())
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let services = ServiceHandle::new(ShellServices::initialize(
         workspace_root,
         config.start_offline,
     ));
+
+    let initial_remember_session = if session_file.is_some() {
+        services.with_mut(|mut s| {
+            s.user_settings.remember_last_session = initial_session.remember_last_session;
+        });
+        initial_session.remember_last_session
+    } else {
+        services.with(|s| s.user_settings.remember_last_session)
+    };
+    let remember_last_session = signal(initial_remember_session);
+    let session_file_sig = signal(session_file);
+    let last_session_state = signal(initial_session.clone());
+    let session_summary = signal(initial_session.summary_label());
+    let session_cursor_save_seq = signal(0_u64);
 
     let initial_wb = WorkbenchState::starter(RUST_SAMPLE, TYPST_SAMPLE, PYTHON_SAMPLE);
     let initial_active_id = initial_wb.active_tab().map(|t| t.id);
@@ -200,8 +354,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
 
     let offline_mode = signal(config.start_offline);
     let workspace_trusted = signal(services.with(|s| s.is_workspace_trusted()));
-    let active_panel = signal(Some(SidePanel::Explorer));
-    let last_active_panel = signal(SidePanel::Explorer);
+    let restored_panel = if should_restore_full_state {
+        initial_session
+            .sidebar_panel
+            .as_deref()
+            .and_then(side_panel_from_key)
+            .unwrap_or(Some(SidePanel::Explorer))
+    } else {
+        Some(SidePanel::Explorer)
+    };
+    let active_panel = signal(restored_panel);
+    let last_active_panel = signal(restored_panel.unwrap_or(SidePanel::Explorer));
     let workspace_root_rev = signal(0_u64);
     let expanded_dirs = signal(HashSet::<PathBuf>::new());
     let file_drag_active = signal(false);
@@ -232,11 +395,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let ws_popover_open = signal(false);
     let summary_open = signal(false);
     let break_mode = signal(false);
-    let home_open = signal(false);
-    let terminal_open = signal(false);
-    let hex_mode = signal(config.start_hex);
+    let home_open = signal(should_restore_full_state && initial_session.start_page_open);
+    let terminal_open = signal(should_restore_full_state && initial_session.terminal_open);
+    let hex_mode =
+        signal(config.start_hex || (should_restore_full_state && initial_session.hex_mode));
     let settings_open = signal(false);
-    let md_mode = signal(MarkdownViewMode::Split);
+    let md_mode = signal(if should_restore_full_state {
+        initial_session
+            .markdown_view_mode
+            .as_deref()
+            .and_then(md_mode_from_key)
+            .unwrap_or(MarkdownViewMode::Split)
+    } else {
+        MarkdownViewMode::Split
+    });
     let preview_area = signal(PreviewAreaState::default());
     let preview_selection = signal(PreviewSelectionState::default());
     let preview_scroll_ref = element_ref();
@@ -245,10 +417,47 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let editor_focus_rev = signal(0_u64);
     let editor_focused = signal(false);
     let editor_completion_open = signal(false);
-    let editor_font_size = signal(13.0_f32);
-    let typst_zoom = signal(100_u32);
-    let typst_zoom_f32 = signal(100.0_f32);
+    let restored_font_pt = if should_restore_full_state {
+        initial_session
+            .editor_font_size_x10
+            .map(|v| (v as f32 / 10.0).clamp(9.0, 28.0))
+            .unwrap_or(13.0)
+    } else {
+        13.0
+    };
+    let editor_font_size = signal(restored_font_pt);
+    let restored_zoom = if should_restore_full_state {
+        initial_session
+            .preview_zoom_percent
+            .map(|z| z.clamp(50, 300))
+            .unwrap_or(100)
+    } else {
+        100
+    };
+    let restored_fit_width = if should_restore_full_state {
+        initial_session.preview_fit_width.unwrap_or(true)
+    } else {
+        true
+    };
+    let typst_zoom = signal(restored_zoom);
+    let typst_zoom_f32 = signal(restored_zoom as f32);
+    let preview_fit_width = signal(restored_fit_width);
+    let preview_scroll_y = signal(0.0_f32);
+    let default_sidebar_w = Density::Regular.metrics().drawer_default_width;
+    let sidebar_width_px = signal(default_sidebar_w);
+    let sidebar_drag_start = signal(default_sidebar_w);
+    let preview_split_ratio = signal(0.50_f32);
+    let split_drag_start = signal(0.50_f32);
+    let split_row_width = signal(1000.0_f32);
     let smooth_scrolling = signal(services.with(|s| s.user_settings.typst_smooth_scrolling));
+    let mini_animate_enabled = signal(services.with(|s| s.user_settings.mini_animate_enabled));
+    let mini_animate_cursor_style = signal(services.with(|s| {
+        s.user_settings
+            .mini_animate_cursor_style
+            .parse::<CursorMotionStyle>()
+            .unwrap_or_default()
+    }));
+    let cursor_rig = CursorTrailRig::new();
     let smooth_scroll = signal(SmoothScrollState::new());
     let smooth_scroll_pumping = signal(false);
     let smooth_zoom = signal(SmoothZoomState::new());
@@ -271,9 +480,41 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
 
     let snippet_session = signal(Option::<SnippetSession>::None);
     let current_cursor_line = signal(1_u32);
+    let current_cursor_col = signal(0_u32);
     let active_caret_lines = signal(vec![0_u32]);
 
-    let typst_preview_dark = signal(services.with(|s| s.user_settings.typst_preview_dark_mode));
+    let initial_preview_dark = if should_restore_full_state {
+        initial_session
+            .preview_dark_mode
+            .unwrap_or_else(|| services.with(|s| s.user_settings.typst_preview_dark_mode))
+    } else {
+        services.with(|s| s.user_settings.typst_preview_dark_mode)
+    };
+    let fallback_bg_theme = if initial_preview_dark {
+        PreviewBackgroundTheme::Dark
+    } else {
+        PreviewBackgroundTheme::Original
+    };
+    let initial_preview_bg_theme = if should_restore_full_state {
+        initial_session
+            .preview_bg_theme
+            .as_deref()
+            .and_then(PreviewBackgroundTheme::parse)
+            .unwrap_or_else(|| {
+                services.with(|s| {
+                    PreviewBackgroundTheme::parse(&s.user_settings.typst_preview_bg_theme)
+                        .unwrap_or(fallback_bg_theme)
+                })
+            })
+    } else {
+        services.with(|s| {
+            PreviewBackgroundTheme::parse(&s.user_settings.typst_preview_bg_theme)
+                .unwrap_or(fallback_bg_theme)
+        })
+    };
+    let typst_preview_dark = signal(initial_preview_dark || initial_preview_bg_theme.is_dark());
+    let typst_preview_bg_theme = signal(initial_preview_bg_theme);
+    let typst_bg_picker_open = signal(false);
     let typst_icon_size_px = signal(services.with(|s| s.user_settings.clamped_typst_icon_size()));
     let typst_slide_mode = signal(false);
     let typst_pinned_main = signal(None::<String>);
@@ -312,7 +553,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let lsp_semantic_tokens = signal(Vec::<LspSemanticToken>::new());
     let lsp_folding_ranges = signal(Vec::<LspFoldingRange>::new());
     let lsp_decor_seq = signal(0_u64);
-    let inproc_compile_seq = signal(0_u64);
+    let inproc_compile_seqs = signal(std::collections::HashMap::<workbench::TabId, u64>::new());
+    let inproc_worker_running = signal(false);
+    let inproc_pending = signal(HashMap::<workbench::TabId, (String, bool)>::new());
+    let inproc_hidpi_kick = signal(Option::<(workbench::TabId, u64)>::None);
+    let inproc_hidpi_seq = signal(0_u64);
+    let inproc_kick_rev = signal(0_u64);
 
     let preview_jump_flash = signal(Option::<PreviewJumpFlash>::None);
     let preview_jump_seq = signal(0_u64);
@@ -345,8 +591,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
 
     let active_lang = signal(SharedString::from("rust"));
     let buffer_text = signal(RUST_SAMPLE.to_owned());
+    // Debounced snapshot of `buffer_text` (updated 160 ms after typing pauses or immediately on
+    // tab switches / programmatic edits) so heavy document analytics (outline, spell check, git
+    // diff hunks, decorations, stats) NEVER stall keystrokes on the UI thread.
+    let analysis_text = signal(RUST_SAMPLE.to_owned());
+    let analysis_seq = signal(0_u64);
+    let analysis_pending_lsp = signal(false);
+    let spell_job_seq = signal(0_u64);
+    let git_hunk_job_seq = signal(0_u64);
     let rope_state = signal(Rope::from_text(RUST_SAMPLE));
     let metrics = Density::Regular.metrics();
+
+    let mut resumed_preview_tab_ids: Vec<(workbench::TabId, String, PreviewKind)> = Vec::new();
+    let mut restored_active_preview = false;
+    let restored_html_mode = should_restore_full_state && initial_session.preview_html_mode;
 
     if !config.initial_files.is_empty() {
         for file_path in &config.initial_files {
@@ -406,52 +664,179 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             buffer_text.set(note.content.clone());
             rope_state.set(Rope::from_text(&note.content));
         }
+    } else if !resumed_open_tabs.is_empty() {
+        let mut active_restored_id: Option<workbench::TabId> = None;
+        let mut active_restored_title = String::new();
+        let mut active_restored_lang = String::from("text");
+        let mut active_restored_text = String::new();
+        let mut active_restored_cursor = resumed_cursor;
+
+        for saved_tab in &resumed_open_tabs {
+            let Ok(raw) = std::fs::read(&saved_tab.path) else {
+                continue;
+            };
+            let decoded = decode_bytes(&raw).text;
+            let title = saved_tab
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            let lang = ecclesia_editor::detect_language(Some(&title), &decoded)
+                .unwrap_or("text")
+                .to_owned();
+            ensure_pygments_highlighter(&lang);
+            let is_typst = is_typst_document(&lang, &title);
+            let mut opened_id = None;
+            wb.update(|w| {
+                w.open_tab(
+                    title.clone(),
+                    lang.clone(),
+                    decoded.clone(),
+                    TabKind::File {
+                        path: Some(saved_tab.path.to_string_lossy().into_owned()),
+                    },
+                    is_typst,
+                );
+                opened_id = w.active_tab().map(|t| t.id);
+            });
+            if let Some(tid) = opened_id {
+                if saved_tab.preview_open
+                    && let Some(kind) = detect_preview_kind(&lang, &title, false)
+                {
+                    resumed_preview_tab_ids.push((tid, title.clone(), kind));
+                }
+                let is_saved_active = resumed_document.as_deref() == Some(saved_tab.path.as_path());
+                if is_saved_active || active_restored_id.is_none() {
+                    active_restored_id = Some(tid);
+                    active_restored_title = title;
+                    active_restored_lang = lang;
+                    active_restored_text = decoded;
+                    active_restored_cursor = if is_saved_active {
+                        resumed_cursor
+                    } else {
+                        (saved_tab.cursor_line, saved_tab.cursor_col)
+                    };
+                    restored_active_preview = saved_tab.preview_open;
+                }
+            }
+        }
+        if let Some(tid) = active_restored_id {
+            wb.update(|w| w.activate_tab(tid));
+            active_tab_id.set(Some(tid));
+            active_lang.set(SharedString::from(active_restored_lang));
+            buffer_text.set(active_restored_text.clone());
+            rope_state.set(Rope::from_text(&active_restored_text));
+            current_cursor_line.set(active_restored_cursor.0.saturating_add(1));
+            current_cursor_col.set(active_restored_cursor.1);
+            let ws_label = services.with(|s| s.workspace_folder_name());
+            toast_status.set(SharedString::from(format!(
+                "Resumed: {active_restored_title} ({ws_label})"
+            )));
+        }
+    } else if resumed_workspace.is_some() {
+        let ws_label = services.with(|s| s.workspace_folder_name());
+        toast_status.set(SharedString::from(format!("Resumed workspace: {ws_label}")));
     }
+
+    // Synchronize initial `analysis_text` with whichever file or session was loaded at boot.
+    analysis_text.set(buffer_text.get_untracked());
+
+    // Whenever the user switches tabs, flush `analysis_text` immediately so outline, spell check,
+    // git gutter hunks, and decorations reflect the newly focused document right away.
+    effect(move || {
+        let _ = active_tab_id.get();
+        let current = buffer_text.get_untracked();
+        if analysis_text.with_untracked(|cur| cur != &current) {
+            analysis_text.set(current);
+        }
+    });
 
     let doc_metrics = computed(move || rope_state.with(|r| DocumentMetrics::from_rope(r, None)));
     let prose_metrics = computed(move || {
         let lang = active_lang.get();
         rope_state.with(|r| analyze_prose(r, lang.as_str(), None))
     });
-    let doc_text_stats = computed(move || buffer_text.with(|txt| compute_text_stats(txt)));
+    let doc_text_stats = computed(move || analysis_text.with(|txt| compute_text_stats(txt)));
     let selection_stats = computed(move || selected_text_sig.with(|sel| compute_text_stats(sel)));
     // Reactive Markdown source for whichever Markdown tab is active in the right-side Preview Area.
+    // Guarded on `PreviewKind::Markdown` so typing in Typst/Rust/Python files never triggers
+    // Markdown preview or prose recomputation!
     let preview_md_source = computed(move || {
-        let target_id = preview_area.with(|p| p.active_source_id);
-        let active_id = active_tab_id.get();
-        if target_id == active_id {
+        let md_target_id = preview_area.with(|p| {
+            p.active_tab()
+                .filter(|t| t.kind == PreviewKind::Markdown)
+                .map(|t| t.source_tab_id)
+        });
+        let Some(target_id) = md_target_id else {
+            return String::new();
+        };
+        if Some(target_id) == active_tab_id.get() {
             buffer_text.get()
-        } else if let Some(tid) = target_id {
+        } else {
             wb.with(|w| {
                 w.tabs
                     .iter()
-                    .find(|t| t.id == tid)
+                    .find(|t| t.id == target_id)
                     .map_or_else(String::new, |t| t.content.clone())
             })
-        } else {
-            String::new()
         }
     });
     let preview_md_prose = computed(move || {
-        let src = preview_md_source.get();
-        let r = Rope::from_text(&src);
-        analyze_prose(&r, "markdown", None)
+        let md_target_id = preview_area.with(|p| {
+            p.active_tab()
+                .filter(|t| t.kind == PreviewKind::Markdown)
+                .map(|t| t.source_tab_id)
+        });
+        let Some(target_id) = md_target_id else {
+            return ecclesia_syntax::ProseMetrics::default();
+        };
+        if Some(target_id) == active_tab_id.get() {
+            rope_state.with(|r| analyze_prose(r, "markdown", None))
+        } else {
+            let src = wb.with(|w| {
+                w.tabs
+                    .iter()
+                    .find(|t| t.id == target_id)
+                    .map_or_else(String::new, |t| t.content.clone())
+            });
+            let r = Rope::from_text(&src);
+            analyze_prose(&r, "markdown", None)
+        }
     });
-    let live_spell_issues = computed(move || {
+    // Off-thread spell checker fed by debounced `analysis_text` so typing never runs Levenshtein
+    // distance checks synchronously on the UI thread.
+    let live_spell_issues = signal(Vec::<SpellIssue>::new());
+    effect(move || {
         let _ = spell_rev.get();
         if !spell_check_enabled.get() {
-            return Vec::<SpellIssue>::new();
-        }
-        buffer_text.with(|txt| {
-            if txt.len() > 250_000 {
-                return Vec::new();
+            if !live_spell_issues.with_untracked(Vec::is_empty) {
+                live_spell_issues.set(Vec::new());
             }
-            services.with(|s| s.spell_checker.check_text(txt, 120))
-        })
+            return;
+        }
+        let txt = analysis_text.get();
+        if txt.len() > 250_000 {
+            if !live_spell_issues.with_untracked(Vec::is_empty) {
+                live_spell_issues.set(Vec::new());
+            }
+            return;
+        }
+        let checker = services.with(|s| s.spell_checker.clone());
+        let seq = spell_job_seq.get_untracked().wrapping_add(1);
+        spell_job_seq.set(seq);
+        spawn(async move {
+            let issues = blocking(move || checker.check_text(&txt, 120))
+                .await
+                .unwrap_or_default();
+            if spell_job_seq.get_untracked() == seq {
+                live_spell_issues.set(issues);
+            }
+        });
     });
 
     let typst_studio_cx = TypstStudioContext {
-        buffer_text,
+        buffer_text: analysis_text,
         sym_query: typst_sym_query,
         sym_category: typst_sym_category,
         recent_symbols: typst_recent_symbols,
@@ -471,6 +856,43 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         review_comments: active_review_comments,
         snapshots: active_snapshots,
     };
+
+    let git_file_badges = signal(HashMap::<PathBuf, GitFileBadge>::new());
+    let git_summary = signal(WorkspaceGitSummary::default());
+    let active_head_text = signal(Option::<String>::None);
+    let active_git_hunks = signal(Vec::<GutterHunk>::new());
+    let active_git_blame = signal(HashMap::<u32, BlameLineInfo>::new());
+    let git_blame_enabled = signal(true);
+
+    let fuzzy_picker = signal(FuzzyPickerState::default());
+    let fuzzy_picker_query = signal(String::new());
+    let workspace_file_index = signal(Vec::<WorkspaceFileEntry>::new());
+
+    let grug_far = signal(GrugFarState::default());
+    let grug_find_pattern = signal(String::new());
+    let grug_replace_with = signal(String::new());
+    let grug_include_globs = signal(String::new());
+    let grug_exclude_globs = signal(String::new());
+
+    let trouble_open = signal(false);
+    let trouble_filter = signal(TroubleFilter::All);
+    let trouble_items = signal(Vec::<TroubleItem>::new());
+
+    let flash_state = signal(FlashJumpState::new());
+    let flash_query = signal(String::new());
+    let focus_dim_enabled = signal(false);
+    let auto_pairs_enabled = signal(true);
+
+    let big_file_status = computed(move || analysis_text.with(|txt| classify_big_file(txt)));
+    let buffer_todo_count = computed(move || {
+        analysis_text.with(|txt| {
+            if txt.len() < BIG_FILE_BYTES_THRESHOLD {
+                scan_buffer_todos(txt).len()
+            } else {
+                0
+            }
+        })
+    });
 
     let panel_cx = PanelContext {
         wb,
@@ -496,11 +918,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         spell_check_enabled,
         spell_rev,
         active_asset_preview,
+        git_file_badges,
         typst_studio: typst_studio_cx,
     };
 
     let typst_experience = TypstExperienceSettings {
         smooth_scrolling,
+        mini_animate_enabled,
+        mini_animate_cursor_style,
         math_conceal_enabled,
         math_conceal_mode,
         auto_renumber_lists,
@@ -508,6 +933,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         preserve_images_in_dark,
         prose_shortcuts,
         auto_expand_math_snippets,
+        remember_last_session,
+        session_summary,
     };
 
     let active_file_key = move || -> String {
@@ -544,9 +971,103 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     };
     refresh_review_and_snapshots();
 
+    let persist_session_state = move |workspace_changed: bool| {
+        let remember = remember_last_session.get_untracked();
+        let prev = last_session_state.get_untracked();
+        let mut next = prev.clone();
+        next.remember_last_session = remember;
+        if remember {
+            let ws = services.with(|s| s.workspace_root.clone());
+            next.last_workspace_root = Some(ws.clone());
+            let cur_line0 = current_cursor_line.get_untracked().saturating_sub(1);
+            let cur_col0 = current_cursor_col.get_untracked();
+            let active_tid = active_tab_id.get_untracked();
+
+            // Capture ALL open disk-backed tabs in order (preserving preview & caret state).
+            let mut open_tabs: Vec<SavedSessionTab> = Vec::new();
+            let mut active_disk_path: Option<PathBuf> = None;
+            wb.with_untracked(|w| {
+                for tab in &w.tabs {
+                    if let TabKind::File { path: Some(p) } = &tab.kind {
+                        let pb = PathBuf::from(p);
+                        if workspace_changed && !pb.starts_with(&ws) {
+                            continue;
+                        }
+                        let is_active = Some(tab.id) == active_tid;
+                        let (c_line, c_col) = if is_active {
+                            (cur_line0, cur_col0)
+                        } else {
+                            prev.open_tabs
+                                .iter()
+                                .find(|st| st.path == pb)
+                                .map_or((0, 0), |st| (st.cursor_line, st.cursor_col))
+                        };
+                        let preview_open = preview_area.with_untracked(|pa| pa.has_tab(tab.id));
+                        if is_active {
+                            active_disk_path = Some(pb.clone());
+                        }
+                        open_tabs.push(SavedSessionTab {
+                            path: pb,
+                            cursor_line: c_line,
+                            cursor_col: c_col,
+                            preview_open,
+                        });
+                    }
+                }
+            });
+
+            next.open_tabs = open_tabs;
+            match active_disk_path {
+                Some(doc) => {
+                    next.last_document_path = Some(doc);
+                    next.last_cursor_line = cur_line0;
+                    next.last_cursor_col = cur_col0;
+                }
+                None if workspace_changed => {
+                    next.last_document_path = None;
+                    next.last_cursor_line = 0;
+                    next.last_cursor_col = 0;
+                }
+                None => {}
+            }
+
+            next.sidebar_panel = Some(side_panel_to_key(active_panel.get_untracked()));
+            next.preview_zoom_percent = Some(typst_zoom.get_untracked());
+            next.preview_fit_width = Some(preview_fit_width.get_untracked());
+            next.preview_dark_mode = Some(typst_preview_dark.get_untracked());
+            next.preview_bg_theme = Some(typst_preview_bg_theme.get_untracked().id().to_owned());
+            next.preview_html_mode = typst_live.with_untracked(|s| s.html_preview_mode);
+            next.editor_font_size_x10 =
+                Some((editor_font_size.get_untracked() * 10.0).round() as u32);
+            next.markdown_view_mode = Some(md_mode_to_key(md_mode.get_untracked()));
+            next.terminal_open = terminal_open.get_untracked();
+            next.hex_mode = hex_mode.get_untracked();
+            next.start_page_open = home_open.get_untracked();
+        }
+        let target_path = session_file_sig.get_untracked();
+        update_close_flush_snapshot(target_path.as_ref(), &next);
+        let needs_initial_write = target_path.as_ref().is_some_and(|p| !p.exists());
+        if next != prev || needs_initial_write {
+            last_session_state.set(next.clone());
+            session_summary.set(next.summary_label());
+            if let Some(path) = target_path {
+                let _ = next.save_to_path(&path);
+            }
+        }
+    };
+
+    if has_explicit_cli_target {
+        persist_session_state(false);
+    }
+
     let save_typst_experience = move || {
         services.with_mut(|mut s| {
             s.user_settings.typst_smooth_scrolling = smooth_scrolling.get_untracked();
+            s.user_settings.mini_animate_enabled = mini_animate_enabled.get_untracked();
+            s.user_settings.mini_animate_cursor_style = mini_animate_cursor_style
+                .get_untracked()
+                .as_str()
+                .to_owned();
             s.user_settings.typst_math_conceal_enabled = math_conceal_enabled.get_untracked();
             s.user_settings.typst_math_conceal_mode = math_conceal_mode.get_untracked();
             s.user_settings.typst_auto_renumber_lists = auto_renumber_lists.get_untracked();
@@ -555,8 +1076,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             s.user_settings.typst_prose_shortcuts = prose_shortcuts.get_untracked();
             s.user_settings.typst_auto_expand_math_snippets =
                 auto_expand_math_snippets.get_untracked();
+            s.user_settings.remember_last_session = remember_last_session.get_untracked();
             s.save_typst_experience_settings();
         });
+        persist_session_state(false);
     };
 
     // 60/120 Hz silky-smooth editor scroll pump (frame-rate independent exponential glide).
@@ -603,9 +1126,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             loop {
                 next_frame().await;
                 let old_pt = editor_font_size.get_untracked();
+                let old_pct = typst_zoom_f32.get_untracked();
                 let mut updated = false;
                 let mut next_pt = old_pt;
-                let mut next_pct = typst_zoom_f32.get_untracked();
+                let mut next_pct = old_pct;
                 let mut still_animating = false;
                 smooth_zoom.update(|z| {
                     let (u, pt, pct) = z.step_frame();
@@ -634,10 +1158,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             api.set_scroll_offset(nsh_core::geometry::point(px(x), px(anchored_y)));
                         }
                     }
-                    typst_zoom_f32.set(next_pct);
-                    let rounded_pct = next_pct.round().clamp(50.0, 300.0) as u32;
-                    if typst_zoom.get_untracked() != rounded_pct {
-                        typst_zoom.set(rounded_pct);
+                    if (next_pct - old_pct).abs() > 0.001 {
+                        typst_zoom_f32.set(next_pct);
+                        let rounded_pct = next_pct.round().clamp(50.0, 300.0) as u32;
+                        if typst_zoom.get_untracked() != rounded_pct {
+                            typst_zoom.set(rounded_pct);
+                        }
                     }
                 }
                 if !still_animating {
@@ -652,7 +1178,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         live_state: typst_live,
         zoom_percent: typst_zoom,
         zoom_f32: typst_zoom_f32,
+        fit_width_active: preview_fit_width,
+        preview_scroll_y,
         preview_dark: typst_preview_dark,
+        bg_theme: typst_preview_bg_theme,
+        bg_picker_open: typst_bg_picker_open,
         preserve_images_in_dark,
         slide_mode: typst_slide_mode,
         icon_size_px: typst_icon_size_px,
@@ -746,132 +1276,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
-    // Instant incremental live preview backed by a single active persistent warm `typst watch`
-    // (direct-file high-DPI PNG with hibernation on background tabs, zero polling via Condvar
-    // Starts/updates the zero-subprocess native in-process Typst 0.15.1 engine for `tab_id`
-    // (extracting crisp direct-file PNG pages, clickable internal/external links, native page text
-    // layers, and optional live HTML preview completely in-process without spawning `typst.exe`).
-    let start_typst_preview_for_tab = move |tab_id: workbench::TabId, source: String| {
-        let (file_path, file_dir): (Option<PathBuf>, Option<PathBuf>) = wb.with_untracked(|w| {
-            w.tabs
-                .iter()
-                .find(|t| t.id == tab_id)
-                .and_then(|t| match &t.kind {
-                    TabKind::File { path: Some(p) } => {
-                        let pb = PathBuf::from(p);
-                        let dir = pb
-                            .parent()
-                            .filter(|d| !d.as_os_str().is_empty())
-                            .map(std::path::Path::to_path_buf);
-                        Some((Some(pb), dir))
-                    }
-                    _ => None,
-                })
-                .unwrap_or((None, None))
-        });
-
-        let dark_now = typst_preview_dark.get_untracked();
-        let preserve_dark = preserve_images_in_dark.get_untracked();
-        let inproc_dark = dark_now && preserve_dark;
-        let zoom_now = typst_zoom_f32.get_untracked();
-        let target_scale = ((zoom_now / 100.0) * 2.0).clamp(1.5, 4.0);
-        let html_mode_now = preview_area
-            .with_untracked(|p| p.typst_state_for(tab_id).html_preview_mode)
-            || typst_live.with_untracked(|s| s.html_preview_mode);
-
-        let (session, ws_root) = services.with_mut(|mut s| {
-            s.sync_typst_source_to_lsp(&source);
-            let sess = s.in_process_typst_for_tab(tab_id.0);
-            let root = file_dir.clone().unwrap_or_else(|| s.workspace_root.clone());
-            (sess, root)
-        });
-        let entry_path = file_path.unwrap_or_else(|| ws_root.join("paper.typ"));
-
-        let next_seq = inproc_compile_seq.get_untracked().wrapping_add(1);
-        inproc_compile_seq.set(next_seq);
-
-        preview_area.update(|p| {
-            let entry = p.typst_states.entry(tab_id).or_default();
-            entry.in_process_active = true;
-            if entry.pages.is_empty() {
-                entry.compiling = true;
-            }
-        });
-        if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
-            typst_live.update(|st| {
-                st.in_process_active = true;
-                if st.pages.is_empty() {
-                    st.compiling = true;
-                }
-            });
-        }
-
-        spawn(async move {
-            let sess_clone = Arc::clone(&session);
-            let root_clone = ws_root.clone();
-            let entry_clone = entry_path.clone();
-            let src_clone = source.clone();
-            let outcome = blocking(move || {
-                let paged = sess_clone.compile_paged(
-                    &root_clone,
-                    &entry_clone,
-                    &src_clone,
-                    target_scale,
-                    inproc_dark,
-                );
-                let html = if html_mode_now {
-                    sess_clone
-                        .compile_html(&root_clone, &entry_clone, &src_clone)
-                        .ok()
-                } else {
-                    None
-                };
-                (paged, html)
-            })
-            .await;
-
-            if inproc_compile_seq.get_untracked() != next_seq {
-                return;
-            }
-            if let Ok((res, html_opt)) = outcome {
-                let count = res.pages.len();
-                let ms = res.compile_time_ms;
-                let ok = res.succeeded;
-                preview_area.update(|p| {
-                    let entry = p.typst_states.entry(tab_id).or_default();
-                    entry.apply_in_process_result(res.clone());
-                    if let Some(h) = &html_opt {
-                        entry.html_source = h.html_source.clone();
-                        entry.html_preview_markdown = h.preview_markdown.clone();
-                    }
-                });
-                if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
-                    typst_live.update(|st| {
-                        st.apply_in_process_result(res);
-                        if let Some(h) = html_opt {
-                            st.html_source = h.html_source;
-                            st.html_preview_markdown = h.preview_markdown;
-                        }
-                    });
-                    if ok && count > 0 {
-                        let cur_toast = toast_status.get_untracked();
-                        if matches!(cur_toast.as_str(), "Ready" | "Edited")
-                            || cur_toast.starts_with("Typst live:")
-                        {
-                            toast_status.set(SharedString::from(format!(
-                                "Typst live: {count}p in {ms}ms"
-                            )));
-                        }
-                    }
-                }
-            } else {
-                typst_live.update(|st| st.compiling = false);
-            }
-        });
-    };
-
-    // Re-rasterizes visible preview pages directly from cached `Arc<PagedDocument>` at crisp
-    // zoom-exact resolution (`1.5..=6.0 px/pt`) once smooth zoom settles (zero recompilation).
+    // Re-rasterizes visible preview pages directly from cached `Arc<PagedDocument>` (both lazy
+    // off-screen pages scrolling into view and zoom-exact crisp re-renders at `1.5..=6.0 px/pt`),
+    // pre-building any active background theme sidecar PNGs on the worker thread.
     let on_zoom_settled_preview = move |lo: usize, hi: usize, pixel_per_pt: f32| {
         let target_tab = preview_area
             .with_untracked(|p| p.active_source_id)
@@ -882,19 +1289,47 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let Some(session) = services.with(|s| s.get_in_process_typst_for_tab(tid.0)) else {
             return;
         };
-        let dark = typst_preview_dark.get_untracked() && preserve_images_in_dark.get_untracked();
+        let target_ppi = (pixel_per_pt * 72.0).round() as u32;
+        let pages_to_render: Vec<usize> = preview_area.with_untracked(|p| {
+            let entry = p.typst_state_for(tid);
+            if entry.pages.is_empty() {
+                return Vec::new();
+            }
+            let end = hi.min(entry.pages.len().saturating_sub(1));
+            (lo..=end)
+                .filter(|&idx| {
+                    entry.pages.get(idx).is_some_and(|pg| {
+                        !pg.is_rendered()
+                            || (pg.width_px as f32 / pg.width_pt().max(1.0) * 72.0
+                                - target_ppi as f32)
+                                .abs()
+                                > 18.0
+                    })
+                })
+                .collect()
+        });
+        if pages_to_render.is_empty() {
+            return;
+        }
+        let bg_theme_now = typst_preview_bg_theme.get_untracked();
+        let dark_now = typst_preview_dark.get_untracked();
+        let keep_img_now = preserve_images_in_dark.get_untracked();
         spawn(async move {
             let updated_pages = blocking(move || {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(pages_to_render.len());
                 let count = session.cached_page_count();
                 if count == 0 {
                     return out;
                 }
-                let end = hi.min(count.saturating_sub(1));
-                for idx in lo..=end {
-                    if let Some(page) = session.render_page_at_scale(idx, pixel_per_pt, dark) {
+                for idx in pages_to_render {
+                    if idx < count
+                        && let Some(page) = session.render_page_at_scale(idx, pixel_per_pt, false)
+                    {
                         out.push(page);
                     }
+                }
+                if !out.is_empty() {
+                    prebuild_themed_pages(&mut out, bg_theme_now, dark_now, keep_img_now);
                 }
                 out
             })
@@ -922,6 +1357,275 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 });
             }
         });
+    };
+
+    // Root-owned debounced idle HiDPI sharpen pass (220 ms after live typing settles):
+    // re-rasterizes the active visible pages straight from the cached `PagedDocument` with zero
+    // Typst recompilation. Because it lives in its own root `effect`, any newer edit automatically
+    // supersedes an older 220 ms timer cleanly.
+    effect(move || {
+        let Some((tab_id, expected_seq)) = inproc_hidpi_kick.get() else {
+            return;
+        };
+        spawn(async move {
+            timer(Duration::from_millis(220)).await;
+            if inproc_hidpi_seq.get_untracked() != expected_seq
+                || inproc_worker_running.get_untracked()
+            {
+                return;
+            }
+            if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
+                let z = typst_zoom_f32.get_untracked();
+                let exact_scale = ((z / 100.0) * 2.0).clamp(1.5, 4.0);
+                let center = preview_current_page.get_untracked();
+                on_zoom_settled_preview(
+                    center.saturating_sub(1),
+                    center.saturating_add(1),
+                    exact_scale,
+                );
+            }
+        });
+    });
+
+    // Root-owned single-flight worker dispatcher for in-process Typst compiles.
+    // `inproc_kick_rev` ONLY increments when `inproc_worker_running` transitions `false -> true`,
+    // so the root `effect` NEVER cancels an in-flight compile and closing any popover/modal/button
+    // can NEVER wedge `inproc_worker_running`.
+    effect(move || {
+        let rev = inproc_kick_rev.get();
+        if rev == 0 {
+            return;
+        }
+        spawn(async move {
+            loop {
+                // Prefer the currently active preview tab if multiple tabs queued an edit.
+                let preferred_tab = preview_area.with_untracked(|p| p.active_source_id);
+                let mut next_job: Option<(workbench::TabId, String, bool)> = None;
+                inproc_pending.update(|map| {
+                    let chosen_tid = preferred_tab
+                        .filter(|tid| map.contains_key(tid))
+                        .or_else(|| map.keys().next().copied());
+                    if let Some(tid) = chosen_tid
+                        && let Some((src, fast)) = map.remove(&tid)
+                    {
+                        next_job = Some((tid, src, fast));
+                    }
+                });
+                let Some((tab_id, cur_source, cur_fast)) = next_job else {
+                    inproc_worker_running.set(false);
+                    break;
+                };
+
+                let (file_path, file_dir): (Option<PathBuf>, Option<PathBuf>) =
+                    wb.with_untracked(|w| {
+                        w.tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| match &t.kind {
+                                TabKind::File { path: Some(p) } => {
+                                    let pb = PathBuf::from(p);
+                                    let dir = pb
+                                        .parent()
+                                        .filter(|d| !d.as_os_str().is_empty())
+                                        .map(std::path::Path::to_path_buf);
+                                    Some((Some(pb), dir))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or((None, None))
+                    });
+
+                let (session, ws_root) = services.with_mut(|mut s| {
+                    let sess = s.in_process_typst_for_tab(tab_id.0);
+                    // Prefer workspace_root when `file_path` lives inside it so `#import "../..."`
+                    // and `/assets/...` project-rooted paths resolve cleanly.
+                    let root = match &file_path {
+                        Some(fp) if fp.starts_with(&s.workspace_root) => s.workspace_root.clone(),
+                        _ => file_dir.clone().unwrap_or_else(|| s.workspace_root.clone()),
+                    };
+                    (sess, root)
+                });
+                let entry_path = file_path.unwrap_or_else(|| ws_root.join("paper.typ"));
+
+                inproc_compile_seqs.update(|map| {
+                    let slot = map.entry(tab_id).or_insert(0);
+                    *slot = slot.wrapping_add(1);
+                });
+
+                let zoom_now = typst_zoom_f32.get_untracked();
+                let target_scale = ((zoom_now / 100.0) * 2.0).clamp(1.5, 4.0);
+                let compile_scale = if cur_fast {
+                    target_scale.min(1.35)
+                } else {
+                    target_scale
+                };
+                let priority_page = preview_current_page.get_untracked();
+                let html_mode_now = preview_area
+                    .with_untracked(|p| p.typst_state_for(tab_id).html_preview_mode)
+                    || typst_live.with_untracked(|s| s.html_preview_mode);
+                let bg_theme_now = typst_preview_bg_theme.get_untracked();
+                let dark_now = typst_preview_dark.get_untracked();
+                let keep_img_now = preserve_images_in_dark.get_untracked();
+
+                let sess_clone = Arc::clone(&session);
+                let root_clone = ws_root.clone();
+                let entry_clone = entry_path.clone();
+                let src_clone = cur_source;
+                let fast_flag = cur_fast;
+                let outcome = blocking(move || {
+                    // Always rasterize clean Light Mode PNGs; pre-build any active
+                    // reading-theme sidecars right here on the worker thread so the UI
+                    // thread NEVER blocks decoding or recoloring PNGs!
+                    let mut paged = if fast_flag {
+                        sess_clone.compile_paged_with_options(
+                            &root_clone,
+                            &entry_clone,
+                            &src_clone,
+                            compile_scale,
+                            false,
+                            priority_page,
+                            2,
+                        )
+                    } else {
+                        sess_clone.compile_paged_with_priority(
+                            &root_clone,
+                            &entry_clone,
+                            &src_clone,
+                            compile_scale,
+                            false,
+                            priority_page,
+                        )
+                    };
+                    if paged.succeeded && !paged.pages.is_empty() {
+                        prebuild_themed_pages(
+                            &mut paged.pages,
+                            bg_theme_now,
+                            dark_now,
+                            keep_img_now,
+                        );
+                    }
+                    let html = if html_mode_now {
+                        sess_clone
+                            .compile_html(&root_clone, &entry_clone, &src_clone)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    (paged, html)
+                })
+                .await;
+
+                let last_ok_count = if let Ok((res, html_opt)) = outcome {
+                    let count = res.pages.len();
+                    let ms = res.compile_time_ms;
+                    let ok = res.succeeded;
+                    preview_area.update(|p| {
+                        let entry = p.typst_states.entry(tab_id).or_default();
+                        entry.apply_in_process_result(res.clone());
+                        if let Some(h) = &html_opt {
+                            entry.html_source = h.html_source.clone();
+                            entry.html_preview_markdown = h.preview_markdown.clone();
+                        }
+                    });
+                    if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
+                        typst_live.update(|st| {
+                            st.apply_in_process_result(res);
+                            if let Some(h) = html_opt {
+                                st.html_source = h.html_source;
+                                st.html_preview_markdown = h.preview_markdown;
+                            }
+                        });
+                        if ok && count > 0 {
+                            let cur_toast = toast_status.get_untracked();
+                            if matches!(cur_toast.as_str(), "Ready" | "Edited")
+                                || cur_toast.starts_with("Typst live:")
+                            {
+                                toast_status.set(SharedString::from(format!(
+                                    "Typst live: {count}p in {ms}ms"
+                                )));
+                            }
+                        }
+                    }
+                    if ok { count } else { 0 }
+                } else {
+                    preview_area.update(|p| {
+                        let entry = p.typst_states.entry(tab_id).or_default();
+                        entry.compiling = false;
+                        if entry.pages.is_empty() && entry.error_text.is_none() {
+                            entry.error_text =
+                                Some("Typst compilation worker interrupted".to_owned());
+                        }
+                    });
+                    if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
+                        typst_live.update(|st| {
+                            st.compiling = false;
+                            if st.pages.is_empty() && st.error_text.is_none() {
+                                st.error_text =
+                                    Some("Typst compilation worker interrupted".to_owned());
+                            }
+                        });
+                    }
+                    0
+                };
+
+                // Schedule idle HiDPI sharpen pass when the queue is empty after a fast pass.
+                if cur_fast
+                    && last_ok_count > 0
+                    && target_scale > 1.45
+                    && inproc_pending.with_untracked(HashMap::is_empty)
+                {
+                    let seq = inproc_hidpi_seq.get_untracked().wrapping_add(1);
+                    inproc_hidpi_seq.set(seq);
+                    inproc_hidpi_kick.set(Some((tab_id, seq)));
+                }
+            }
+        });
+    });
+
+    // Zero-lag, single-flight coalescing native in-process Typst 0.15.1 preview trigger for
+    // `tab_id`: strictly O(1) on the UI thread, enqueuing only the newest snapshot and kicking
+    // the root-owned worker dispatcher above when idle.
+    let start_typst_preview_for_tab_mode =
+        move |tab_id: workbench::TabId, source: String, interactive_fast: bool| {
+            // Cancel any pending idle HiDPI sharpen pass while a newer edit is in flight.
+            inproc_hidpi_seq.update(|s| *s = s.wrapping_add(1));
+
+            // Only flip `compiling = true` / mutate reactive preview signals when no pages exist
+            // yet — avoiding wasted preview DOM re-renders on every live keystroke!
+            let needs_initial_flag = preview_area.with_untracked(|p| {
+                p.typst_states
+                    .get(&tab_id)
+                    .is_none_or(|e| !e.in_process_active || e.pages.is_empty())
+            });
+            if needs_initial_flag {
+                preview_area.update(|p| {
+                    let entry = p.typst_states.entry(tab_id).or_default();
+                    entry.in_process_active = true;
+                    if entry.pages.is_empty() {
+                        entry.compiling = true;
+                    }
+                });
+                if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
+                    typst_live.update(|st| {
+                        st.in_process_active = true;
+                        if st.pages.is_empty() {
+                            st.compiling = true;
+                        }
+                    });
+                }
+            }
+
+            inproc_pending.update(|map| {
+                map.insert(tab_id, (source, interactive_fast));
+            });
+            if !inproc_worker_running.get_untracked() {
+                inproc_worker_running.set(true);
+                inproc_kick_rev.update(|r| *r = r.wrapping_add(1));
+            }
+        };
+
+    let start_typst_preview_for_tab = move |tab_id: workbench::TabId, source: String| {
+        start_typst_preview_for_tab_mode(tab_id, source, false);
     };
 
     // Opens a clicked external URL from a Typst preview page safely, honoring Air-Gapped Offline Mode.
@@ -1082,8 +1786,24 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 // stays minimal while the target tab's disk-cached PNGs render in 0ms!
                 services.with_mut(|mut s| s.hibernate_other_typst_sessions(Some(tab_id.0)));
                 let cached = preview_area.with_untracked(|p| p.typst_state_for(tab_id));
+                let needs_compile =
+                    cached.pages.is_empty() && !cached.compiling && cached.error_text.is_none();
                 typst_live.set(cached);
                 preview_scroll_ref.scroll_to(nsh_core::geometry::point(px(0.0), px(0.0)), false);
+                if needs_compile {
+                    let src = if active_tab_id.get_untracked() == Some(tab_id) {
+                        buffer_text.get_untracked()
+                    } else {
+                        wb.with_untracked(|w| {
+                            w.tabs
+                                .iter()
+                                .find(|t| t.id == tab_id)
+                                .map(|t| t.content.clone())
+                                .unwrap_or_default()
+                        })
+                    };
+                    start_typst_preview_for_tab(tab_id, src);
+                }
             }
             Some(PreviewKind::Markdown) => {
                 services.with_mut(|mut s| s.hibernate_other_typst_sessions(None));
@@ -1320,13 +2040,73 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         save_toolchain_paths();
     };
 
+    // Root-owned debounced off-thread document analysis: updates `analysis_text`, `rope_state`,
+    // and Tinymist LSP sync 160 ms after typing pauses so keystrokes stay <1 ms on the UI thread
+    // and unmounting sidebar/popover buttons NEVER cancel the pending analysis timer.
+    let services_for_analysis = services;
+    effect(move || {
+        let seq = analysis_seq.get();
+        if seq == 0 {
+            return;
+        }
+        let sync_typst_lsp = analysis_pending_lsp.get_untracked();
+        spawn(async move {
+            timer(Duration::from_millis(160)).await;
+            if analysis_seq.get_untracked() != seq {
+                return;
+            }
+            let next = buffer_text.get_untracked();
+            if analysis_text.with_untracked(|cur| cur != &next) {
+                analysis_text.set(next.clone());
+            }
+            let lsp_handle = if sync_typst_lsp {
+                services_for_analysis.with_mut(|mut s| s.take_typst_lsp_sync_handle())
+            } else {
+                None
+            };
+            let rope_opt = blocking(move || {
+                if let Some((lsp, uri, version, is_open)) = lsp_handle {
+                    if is_open {
+                        lsp.did_open(&uri, &next);
+                    } else {
+                        lsp.did_change(&uri, version, &next);
+                    }
+                }
+                Rope::from_text(&next)
+            })
+            .await
+            .ok();
+            if analysis_seq.get_untracked() == seq
+                && let Some(rope) = rope_opt
+            {
+                rope_state.set(rope);
+            }
+        });
+    });
+
+    let schedule_idle_analysis = move |_next: String, sync_typst_lsp: bool| {
+        analysis_pending_lsp.set(sync_typst_lsp);
+        analysis_seq.update(|s| *s = s.wrapping_add(1));
+    };
+
+    // Immediate analysis flush used by explicit programmatic edits (spelling fix, format, etc.)
+    // so downstream analytics update without waiting for the typing debounce window.
+    let flush_analysis_now = move |next: String| {
+        analysis_pending_lsp.set(false);
+        analysis_seq.update(|s| *s = s.wrapping_add(1));
+        if analysis_text.with_untracked(|cur| cur != &next) {
+            analysis_text.set(next.clone());
+        }
+        rope_state.set(Rope::from_text(&next));
+    };
+
     // Fast keystroke handler invoked directly by `editor().on_change(...)`:
-    // Avoids bouncing text back into `editor().value(...)` and avoids mutating `wb` on every
-    // keystroke (only flipping `dirty` on the clean->dirty transition) for instant 0ms typing!
+    // Keeps UI-thread work strictly O(1) — zero synchronous Rope rebuild, zero synchronous spell
+    // checking, zero synchronous Git diff, zero synchronous outline/decoration scans, and 0 ms
+    // single-flight coalesced Typst preview compilation!
     let services_for_edit = services;
     let on_editor_text_changed = move |next: String, status: &'static str| {
         buffer_text.set(next.clone());
-        rope_state.set(Rope::from_text(&next));
 
         let active_meta = wb.with_untracked(|w| {
             w.active_tab().map(|tab| {
@@ -1351,15 +2131,18 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 notes_revision.update(|r| *r += 1);
             }
         }
-        if active_lang.get_untracked().as_str() == "typst"
-            && services_for_edit.with(|s| s.user_settings.typst_auto_compile)
-        {
+        let is_typst = active_lang.get_untracked().as_str() == "typst";
+        schedule_idle_analysis(next.clone(), is_typst);
+
+        if is_typst && services_for_edit.with(|s| s.user_settings.typst_auto_compile) {
             if let Some(tid) = active_tab_id.get_untracked()
                 && preview_area.with_untracked(|p| p.has_tab(tid))
             {
-                start_typst_preview_for_tab(tid, next.clone());
+                start_typst_preview_for_tab_mode(tid, next.clone(), true);
             }
-            open_or_refresh_typst_assist(false);
+            if typst_assist.with_untracked(|a| a.open) {
+                open_or_refresh_typst_assist(false);
+            }
             refresh_typst_lsp_decorations();
             if let Some(api) = editor_ref.api::<EditorApi>()
                 && let Some(sel) = api.selections().last()
@@ -1373,7 +2156,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 }
             }
         }
-        toast_status.set(SharedString::from(status));
+        if toast_status.get_untracked().as_str() != status {
+            toast_status.set(SharedString::from(status));
+        }
     };
 
     // Programmatic full-buffer replacement (Format, Line Ops, Template, Markdown Task Toggle):
@@ -1388,7 +2173,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 tab.dirty = true;
             }
         });
-        on_editor_text_changed(next, status);
+        on_editor_text_changed(next.clone(), status);
+        flush_analysis_now(next);
     };
 
     // Inserts a Typst symbol, command snippet, `#import`, or font rule directly at the editor caret!
@@ -1459,7 +2245,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             );
             api.edit(vec![EditorEdit::new(range, replacement)]);
             let updated = api.value();
-            on_editor_text_changed(updated, "Applied spelling suggestion");
+            on_editor_text_changed(updated.clone(), "Applied spelling suggestion");
+            flush_analysis_now(updated);
             toast_status.set(SharedString::from(msg));
             return;
         }
@@ -1524,6 +2311,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 api.reveal_position(pos, true);
             }
             api.focus();
+            let ed_anim = editor_ref;
+            let mode = MotionMode::resolve(
+                mini_animate_enabled.get_untracked(),
+                big_file_status.with_untracked(|b| b.is_big_file),
+                reduce_motion(),
+            );
+            spawn(async move {
+                next_frame().await;
+                cursor_rig.sync_from_editor(ed_anim, mode);
+            });
             toast_status.set(SharedString::from(format!(
                 "Jumped to line {}, col {}",
                 target_line + 1,
@@ -1709,6 +2506,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         refresh_review_and_snapshots();
         active_panel.set(Some(SidePanel::Explorer));
         last_active_panel.set(SidePanel::Explorer);
+        persist_session_state(true);
         toast_status.set(SharedString::from(format!("Opened folder: {folder_name}")));
     };
 
@@ -1853,6 +2651,734 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
+    let resolve_motion_mode = move || -> MotionMode {
+        MotionMode::resolve(
+            mini_animate_enabled.get_untracked(),
+            big_file_status.with_untracked(|b| b.is_big_file),
+            reduce_motion(),
+        )
+    };
+
+    // Reset cursor trail anchor when switching tabs so stale coords never sweep across files.
+    effect(move || {
+        let _ = active_tab_id.get();
+        cursor_rig.reset();
+    });
+
+    // --- LazyVim Power-Tool Coordinators (Git Gutter/Blame, Fuzzy Picker, Grug-Far, Trouble, Surround) ---
+    let refresh_git_workspace_and_buffer = move || {
+        let ws_root = services.with(|s| s.workspace_root.clone());
+        let active_path = wb.with_untracked(|w| {
+            w.active_tab().and_then(|t| match &t.kind {
+                TabKind::File { path: Some(p) } => Some(PathBuf::from(p)),
+                _ => None,
+            })
+        });
+        let live_src = buffer_text.get_untracked();
+        spawn(async move {
+            let ws_for_bg = ws_root.clone();
+            let path_for_bg = active_path.clone();
+            let result = blocking(move || {
+                let summary = inspect_workspace_git_summary(&ws_for_bg);
+                let (head_txt, hunks, blame) = if let Some(ref fp) = path_for_bg {
+                    let head = head_file_content(&ws_for_bg, fp);
+                    let hunks = head
+                        .as_deref()
+                        .map_or_else(Vec::new, |h| compute_gutter_hunks(h, &live_src));
+                    let blame = file_blame_lines(&ws_for_bg, fp);
+                    (head, hunks, blame)
+                } else {
+                    (None, Vec::new(), HashMap::new())
+                };
+                (summary, head_txt, hunks, blame)
+            })
+            .await;
+            if let Ok((summary, head_txt, hunks, blame)) = result {
+                git_file_badges.set(summary.file_badges.clone());
+                git_summary.set(summary);
+                active_head_text.set(head_txt);
+                active_git_hunks.set(hunks);
+                active_git_blame.set(blame);
+            }
+        });
+    };
+
+    // Re-sync Git status, gutter hunks, and blame when switching tabs or opening a folder.
+    effect(move || {
+        let _ = workspace_root_rev.get();
+        let _ = active_tab_id.get();
+        refresh_git_workspace_and_buffer();
+    });
+
+    // Off-thread recomputation of Git gutter diff hunks against cached HEAD text fed by
+    // debounced `analysis_text` so typing never runs a full-document diff on the UI thread.
+    effect(move || {
+        if big_file_status.with(|b| b.is_big_file) {
+            if !active_git_hunks.with_untracked(Vec::is_empty) {
+                active_git_hunks.set(Vec::new());
+            }
+            return;
+        }
+        let Some(head) = active_head_text.get() else {
+            if !active_git_hunks.with_untracked(Vec::is_empty) {
+                active_git_hunks.set(Vec::new());
+            }
+            return;
+        };
+        let src = analysis_text.get();
+        let seq = git_hunk_job_seq.get_untracked().wrapping_add(1);
+        git_hunk_job_seq.set(seq);
+        spawn(async move {
+            let hunks = blocking(move || compute_gutter_hunks(&head, &src))
+                .await
+                .unwrap_or_default();
+            if git_hunk_job_seq.get_untracked() == seq
+                && active_git_hunks.with_untracked(|cur| *cur != hunks)
+            {
+                active_git_hunks.set(hunks);
+            }
+        });
+    });
+
+    let update_fuzzy_picker_preview = move |idx: usize| {
+        let entry_opt = fuzzy_picker.with_untracked(|s| s.entries.get(idx).cloned());
+        let Some(entry) = entry_opt else {
+            fuzzy_picker.update(|s| {
+                s.preview_title.clear();
+                s.preview_lines.clear();
+                s.preview_highlight_line = 0;
+            });
+            return;
+        };
+        let highlight_line = entry.line_1based;
+        let preview_title = if entry.subtitle.is_empty() {
+            entry.title.clone()
+        } else {
+            format!("{} — {}", entry.title, entry.subtitle)
+        };
+        if let Some(tid) = entry.tab_id {
+            let content_opt = wb.with_untracked(|w| {
+                w.tabs
+                    .iter()
+                    .find(|t| t.id == TabId(tid))
+                    .map(|t| t.content.clone())
+            });
+            if let Some(content) = content_opt {
+                let all_lines: Vec<&str> = content.lines().collect();
+                let center = highlight_line.max(1);
+                let start_1 = center.saturating_sub(14).max(1);
+                let end_1 = (start_1 + 36).min(all_lines.len().max(1));
+                let preview_lines: Vec<(usize, String)> = all_lines
+                    .iter()
+                    .enumerate()
+                    .skip(start_1.saturating_sub(1))
+                    .take(end_1.saturating_sub(start_1) + 1)
+                    .map(|(i, l)| (i + 1, (*l).to_owned()))
+                    .collect();
+                fuzzy_picker.update(|s| {
+                    s.preview_title = preview_title;
+                    s.preview_lines = preview_lines;
+                    s.preview_highlight_line = highlight_line;
+                });
+                return;
+            }
+        }
+        if let Some(path) = entry.file_path {
+            let center = highlight_line.max(1);
+            spawn(async move {
+                let lines_res =
+                    blocking(move || read_file_preview_excerpt(&path, center, 16)).await;
+                if let Ok(lines) = lines_res {
+                    fuzzy_picker.update(|s| {
+                        s.preview_title = preview_title;
+                        s.preview_lines = lines;
+                        s.preview_highlight_line = highlight_line;
+                    });
+                }
+            });
+        } else {
+            let content = buffer_text.get_untracked();
+            let all_lines: Vec<&str> = content.lines().collect();
+            let center = highlight_line.max(1);
+            let start_1 = center.saturating_sub(14).max(1);
+            let preview_lines: Vec<(usize, String)> = all_lines
+                .iter()
+                .enumerate()
+                .skip(start_1.saturating_sub(1))
+                .take(36)
+                .map(|(i, l)| (i + 1, (*l).to_owned()))
+                .collect();
+            fuzzy_picker.update(|s| {
+                s.preview_title = preview_title;
+                s.preview_lines = preview_lines;
+                s.preview_highlight_line = highlight_line;
+            });
+        }
+    };
+
+    let populate_fuzzy_picker = move |tab: FuzzyPickerTab, query: String| match tab {
+        FuzzyPickerTab::Files => {
+            let files = workspace_file_index.get_untracked();
+            let hits = fuzzy_filter_files(&files, &query, 120);
+            let entries: Vec<FuzzyPickerEntry> = hits
+                .into_iter()
+                .map(|hit| {
+                    let badge = hit
+                        .entry
+                        .abs_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map_or_else(String::new, |ext| format!(".{ext}"));
+                    FuzzyPickerEntry {
+                        id: format!("file:{}", hit.entry.rel_path),
+                        title: hit.entry.file_name,
+                        subtitle: hit.entry.rel_path,
+                        badge,
+                        file_path: Some(hit.entry.abs_path),
+                        tab_id: None,
+                        line_1based: 1,
+                    }
+                })
+                .collect();
+            fuzzy_picker.update(|s| {
+                s.entries = entries;
+                s.selected_idx = 0;
+                s.clamp_selection();
+            });
+            update_fuzzy_picker_preview(0);
+        }
+        FuzzyPickerTab::Grep => {
+            let trimmed = query.trim().to_owned();
+            if trimmed.is_empty() {
+                fuzzy_picker.update(|s| {
+                    s.entries.clear();
+                    s.selected_idx = 0;
+                    s.preview_title.clear();
+                    s.preview_lines.clear();
+                    s.preview_highlight_line = 0;
+                });
+                return;
+            }
+            let ws_root = services.with(|s| s.workspace_root.clone());
+            let expected_query = query;
+            spawn(async move {
+                let q_bg = trimmed.clone();
+                let hits_res = blocking(move || live_grep_workspace(&ws_root, &q_bg, 120)).await;
+                if let Ok(hits) = hits_res {
+                    let still_same = fuzzy_picker.with_untracked(|s| {
+                        s.open && s.tab == FuzzyPickerTab::Grep && s.query == expected_query
+                    });
+                    if !still_same {
+                        return;
+                    }
+                    let entries: Vec<FuzzyPickerEntry> = hits
+                        .into_iter()
+                        .map(|h| FuzzyPickerEntry {
+                            id: format!("grep:{}:{}:{}", h.rel_path, h.line_number, h.col_number),
+                            title: h.line_text.trim().to_owned(),
+                            subtitle: format!("{}:{}", h.rel_path, h.line_number),
+                            badge: format!("L{}", h.line_number),
+                            file_path: Some(h.abs_path),
+                            tab_id: None,
+                            line_1based: h.line_number,
+                        })
+                        .collect();
+                    fuzzy_picker.update(|s| {
+                        s.entries = entries;
+                        s.selected_idx = 0;
+                    });
+                    update_fuzzy_picker_preview(0);
+                }
+            });
+        }
+        FuzzyPickerTab::Buffers => {
+            let mut entries: Vec<(i32, FuzzyPickerEntry)> = wb.with_untracked(|w| {
+                w.tabs
+                    .iter()
+                    .filter_map(|t| {
+                        let path_opt = match &t.kind {
+                            TabKind::File { path: Some(p) } => Some(PathBuf::from(p)),
+                            _ => None,
+                        };
+                        let subtitle = path_opt
+                            .as_deref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| t.language.clone());
+                        let score = if query.trim().is_empty() {
+                            100
+                        } else {
+                            fuzzy_score_match(&query, &format!("{} {subtitle}", t.title))
+                                .map(|(sc, _)| sc)?
+                        };
+                        Some((
+                            score,
+                            FuzzyPickerEntry {
+                                id: format!("buf:{}", t.id.0),
+                                title: t.title.clone(),
+                                subtitle,
+                                badge: if t.dirty {
+                                    format!("{}*", t.language)
+                                } else {
+                                    t.language.clone()
+                                },
+                                file_path: path_opt,
+                                tab_id: Some(t.id.0),
+                                line_1based: 1,
+                            },
+                        ))
+                    })
+                    .collect()
+            });
+            entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+            fuzzy_picker.update(|s| {
+                s.entries = entries.into_iter().map(|(_, e)| e).collect();
+                s.selected_idx = 0;
+                s.clamp_selection();
+            });
+            update_fuzzy_picker_preview(0);
+        }
+        FuzzyPickerTab::Symbols => {
+            let src = buffer_text.get_untracked();
+            let lang = active_lang.get_untracked();
+            let active_path = wb.with_untracked(|w| {
+                w.active_tab().and_then(|t| match &t.kind {
+                    TabKind::File { path: Some(p) } => Some(PathBuf::from(p)),
+                    _ => None,
+                })
+            });
+            let symbols = extract_outline(&src, lang.as_str());
+            let mut scored: Vec<(i32, FuzzyPickerEntry)> = symbols
+                .into_iter()
+                .filter_map(|sym| {
+                    let score = if query.trim().is_empty() {
+                        100
+                    } else {
+                        fuzzy_score_match(&query, &sym.name).map(|(sc, _)| sc)?
+                    };
+                    let line_1 = sym.start_line.saturating_add(1);
+                    let badge = format!("{:?}", sym.kind);
+                    Some((
+                        score,
+                        FuzzyPickerEntry {
+                            id: format!("sym:{}:{line_1}", sym.name),
+                            title: sym.name,
+                            subtitle: format!("Line {line_1}"),
+                            badge,
+                            file_path: active_path.clone(),
+                            tab_id: active_tab_id.get_untracked().map(|id| id.0),
+                            line_1based: line_1,
+                        },
+                    ))
+                })
+                .collect();
+            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+            fuzzy_picker.update(|s| {
+                s.entries = scored.into_iter().map(|(_, e)| e).collect();
+                s.selected_idx = 0;
+                s.clamp_selection();
+            });
+            update_fuzzy_picker_preview(0);
+        }
+        FuzzyPickerTab::Git => {
+            let ws_root = services.with(|s| s.workspace_root.clone());
+            let badges = git_file_badges.get_untracked();
+            let mut scored: Vec<(i32, FuzzyPickerEntry)> = badges
+                .into_iter()
+                .filter_map(|(abs_path, badge)| {
+                    let rel = abs_path
+                        .strip_prefix(&ws_root)
+                        .unwrap_or(&abs_path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let file_name = abs_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&rel)
+                        .to_owned();
+                    let score = if query.trim().is_empty() {
+                        100
+                    } else {
+                        fuzzy_score_match(&query, &rel).map(|(sc, _)| sc)?
+                    };
+                    Some((
+                        score,
+                        FuzzyPickerEntry {
+                            id: format!("git:{rel}"),
+                            title: file_name,
+                            subtitle: rel,
+                            badge: badge.code().to_owned(),
+                            file_path: Some(abs_path),
+                            tab_id: None,
+                            line_1based: 1,
+                        },
+                    ))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.subtitle.cmp(&b.1.subtitle)));
+            fuzzy_picker.update(|s| {
+                s.entries = scored.into_iter().map(|(_, e)| e).collect();
+                s.selected_idx = 0;
+            });
+            update_fuzzy_picker_preview(0);
+        }
+    };
+
+    let open_fuzzy_picker = move |tab: FuzzyPickerTab| {
+        quick_open.set(false);
+        settings_open.set(false);
+        grug_far.update(|g| g.open = false);
+        fuzzy_picker_query.set(String::new());
+        fuzzy_picker.update(|s| {
+            s.open = true;
+            s.animate_open = mini_animate_enabled.get_untracked();
+            s.tab = tab;
+            s.query.clear();
+            s.selected_idx = 0;
+        });
+        if tab == FuzzyPickerTab::Files {
+            let ws_root = services.with(|s| s.workspace_root.clone());
+            spawn(async move {
+                let indexed = blocking(move || index_workspace_files(&ws_root, 6_000)).await;
+                if let Ok(files) = indexed {
+                    workspace_file_index.set(files);
+                    let cur_q = fuzzy_picker.with_untracked(|s| s.query.clone());
+                    if fuzzy_picker.with_untracked(|s| s.open && s.tab == FuzzyPickerTab::Files) {
+                        populate_fuzzy_picker(FuzzyPickerTab::Files, cur_q);
+                    }
+                }
+            });
+        }
+        populate_fuzzy_picker(tab, String::new());
+    };
+
+    let build_grug_query = move || -> WorkspaceReplaceQuery {
+        let (case_sensitive, use_regex) =
+            grug_far.with_untracked(|g| (g.case_sensitive, g.use_regex));
+        WorkspaceReplaceQuery {
+            pattern: grug_find_pattern.get_untracked(),
+            replacement: grug_replace_with.get_untracked(),
+            case_sensitive,
+            use_regex,
+            include_glob: grug_include_globs.get_untracked(),
+            exclude_glob: grug_exclude_globs.get_untracked(),
+        }
+    };
+
+    let run_grug_far_preview = move || {
+        let query = build_grug_query();
+        if query.pattern.is_empty() {
+            grug_far.update(|g| {
+                g.files.clear();
+                g.status_message = "Enter a search pattern to preview matches.".to_owned();
+            });
+            return;
+        }
+        let ws_root = services.with(|s| s.workspace_root.clone());
+        grug_far.update(|g| g.status_message = "Scanning workspace files...".to_owned());
+        spawn(async move {
+            let res = blocking(move || preview_workspace_replace(&ws_root, &query, 400)).await;
+            match res {
+                Ok(Ok(previews)) => {
+                    let file_count = previews.len();
+                    let match_count: usize = previews.iter().map(|p| p.total_matches).sum();
+                    let entries: Vec<GrugFileEntry> = previews
+                        .into_iter()
+                        .map(|p| GrugFileEntry {
+                            rel_path: p.rel_path,
+                            abs_path: p.abs_path,
+                            match_count: p.total_matches,
+                            selected: p.selected,
+                            diffs: p
+                                .lines
+                                .into_iter()
+                                .map(|l| GrugLineDiff {
+                                    line_number: l.line_number,
+                                    before: l.before,
+                                    after: l.after,
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                    grug_far.update(|g| {
+                        g.files = entries;
+                        g.status_message = format!(
+                            "Preview ready: {match_count} matches across {file_count} files."
+                        );
+                    });
+                }
+                Ok(Err(err)) => {
+                    grug_far.update(|g| {
+                        g.files.clear();
+                        g.status_message = format!("Invalid pattern: {err}");
+                    });
+                }
+                Err(err) => {
+                    grug_far.update(|g| {
+                        g.status_message = format!("Search task failed: {err}");
+                    });
+                }
+            }
+        });
+    };
+
+    let run_grug_far_apply = move || {
+        let query = build_grug_query();
+        let selected_previews: Vec<FileReplacePreview> = grug_far.with_untracked(|g| {
+            g.files
+                .iter()
+                .filter(|f| f.selected)
+                .map(|f| FileReplacePreview {
+                    rel_path: f.rel_path.clone(),
+                    abs_path: f.abs_path.clone(),
+                    total_matches: f.match_count,
+                    lines: Vec::new(),
+                    selected: true,
+                })
+                .collect()
+        });
+        if selected_previews.is_empty() {
+            grug_far.update(|g| g.status_message = "No files checked for replacement.".to_owned());
+            return;
+        }
+        let updated_paths: Vec<PathBuf> = selected_previews
+            .iter()
+            .map(|p| p.abs_path.clone())
+            .collect();
+        spawn(async move {
+            let res = blocking(move || apply_workspace_replace(&selected_previews, &query)).await;
+            if let Ok(summary) = res {
+                // Reload any currently open tab whose file was modified on disk.
+                for path in &updated_paths {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        let decoded = decode_bytes(&bytes).text;
+                        let path_str = path.to_string_lossy().into_owned();
+                        let mut active_reloaded = false;
+                        wb.update(|w| {
+                            let active_id = w.active_tab().map(|t| t.id);
+                            for tab in &mut w.tabs {
+                                if matches!(&tab.kind, TabKind::File { path: Some(p) } if *p == path_str)
+                                {
+                                    tab.content = decoded.clone();
+                                    tab.dirty = false;
+                                    if Some(tab.id) == active_id {
+                                        active_reloaded = true;
+                                    }
+                                }
+                            }
+                        });
+                        if active_reloaded {
+                            if let Some(api) = editor_ref.api::<EditorApi>() {
+                                api.set_value(decoded.clone());
+                            }
+                            buffer_text.set(decoded.clone());
+                            rope_state.set(Rope::from_text(&decoded));
+                        }
+                    }
+                }
+                let msg = if summary.errors.is_empty() {
+                    format!(
+                        "Replaced {} matches across {} files.",
+                        summary.total_replacements, summary.files_updated
+                    )
+                } else {
+                    format!(
+                        "Replaced {} matches across {} files ({} errors).",
+                        summary.total_replacements,
+                        summary.files_updated,
+                        summary.errors.len()
+                    )
+                };
+                grug_far.update(|g| g.status_message = msg.clone());
+                toast_status.set(SharedString::from(msg));
+                run_grug_far_preview();
+                refresh_git_workspace_and_buffer();
+            }
+        });
+    };
+
+    let refresh_trouble_items = move || {
+        let active_title = wb.with_untracked(|w| {
+            w.active_tab()
+                .map_or_else(|| "buffer".to_owned(), |t| t.title.clone())
+        });
+        let active_path = wb.with_untracked(|w| {
+            w.active_tab().and_then(|t| match &t.kind {
+                TabKind::File { path: Some(p) } => Some(PathBuf::from(p)),
+                _ => None,
+            })
+        });
+        let mut base_items = Vec::<TroubleItem>::new();
+
+        // 1. Typst compiler errors & diagnostics
+        typst_live.with_untracked(|st| {
+            if let Some(ref err) = st.error_text
+                && !err.trim().is_empty()
+            {
+                base_items.push(TroubleItem {
+                    id: "typst-err-main".to_owned(),
+                    severity: TroubleSeverity::Error,
+                    file_label: active_title.clone(),
+                    file_path: active_path.clone(),
+                    line_1based: 1,
+                    col_1based: 1,
+                    message: err.lines().next().unwrap_or(err).trim().to_owned(),
+                });
+            }
+            for (idx, line) in st.diagnostic_lines.iter().take(60).enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let severity = if trimmed.to_ascii_lowercase().contains("warn") {
+                    TroubleSeverity::Warning
+                } else {
+                    TroubleSeverity::Error
+                };
+                base_items.push(TroubleItem {
+                    id: format!("typst-diag-{idx}"),
+                    severity,
+                    file_label: active_title.clone(),
+                    file_path: active_path.clone(),
+                    line_1based: 1,
+                    col_1based: 1,
+                    message: trimmed.to_owned(),
+                });
+            }
+        });
+
+        // 2. Live offline spell issues
+        for (idx, issue) in live_spell_issues
+            .get_untracked()
+            .into_iter()
+            .take(80)
+            .enumerate()
+        {
+            base_items.push(TroubleItem {
+                id: format!("spell-{idx}-{}-{}", issue.line, issue.start_col),
+                severity: TroubleSeverity::Warning,
+                file_label: active_title.clone(),
+                file_path: active_path.clone(),
+                line_1based: issue.line.saturating_add(1),
+                col_1based: issue.start_col.saturating_add(1),
+                message: format!("Possible typo: \"{}\"", issue.word),
+            });
+        }
+
+        // 3. Active buffer TODO / FIXME / HACK / WARN / PERF / NOTE annotations
+        let src = buffer_text.get_untracked();
+        if src.len() < BIG_FILE_BYTES_THRESHOLD {
+            for (idx, todo) in scan_buffer_todos(&src).into_iter().take(120).enumerate() {
+                let sev = match todo.kind {
+                    TodoKind::Fixme => TroubleSeverity::Fixme,
+                    TodoKind::Warn => TroubleSeverity::Warning,
+                    TodoKind::Hack => TroubleSeverity::Hack,
+                    TodoKind::Note | TodoKind::Perf => TroubleSeverity::Note,
+                    TodoKind::Todo => TroubleSeverity::Todo,
+                };
+                base_items.push(TroubleItem {
+                    id: format!("buf-todo-{idx}-{}-{}", todo.line, todo.col),
+                    severity: sev,
+                    file_label: active_title.clone(),
+                    file_path: active_path.clone(),
+                    line_1based: todo.line.saturating_add(1),
+                    col_1based: todo.col.saturating_add(1),
+                    message: format!("{}: {}", todo.kind.tag(), todo.text),
+                });
+            }
+        }
+
+        // 4. Active symbol references from Tinymist LSP
+        references_popover.with_untracked(|rp| {
+            for (idx, r) in rp.items.iter().take(80).enumerate() {
+                base_items.push(TroubleItem {
+                    id: format!("ref-{idx}-{}-{}", r.line, r.col),
+                    severity: TroubleSeverity::Reference,
+                    file_label: r.file_label.clone(),
+                    file_path: r.filepath.clone(),
+                    line_1based: r.line,
+                    col_1based: r.col.saturating_add(1),
+                    message: r.preview_line.clone(),
+                });
+            }
+        });
+
+        trouble_items.set(base_items.clone());
+
+        // 5. Merge workspace-wide TODO comments asynchronously without blocking the UI
+        let ws_root = services.with(|s| s.workspace_root.clone());
+        let active_path_skip = active_path;
+        spawn(async move {
+            let ws_todos = blocking(move || scan_workspace_todos(&ws_root, 180)).await;
+            if let Ok(todos) = ws_todos {
+                let mut merged = base_items;
+                for (idx, todo) in todos.into_iter().enumerate() {
+                    if active_path_skip.is_some() && todo.file_path == active_path_skip {
+                        continue;
+                    }
+                    let sev = match todo.kind {
+                        TodoKind::Fixme => TroubleSeverity::Fixme,
+                        TodoKind::Warn => TroubleSeverity::Warning,
+                        TodoKind::Hack => TroubleSeverity::Hack,
+                        TodoKind::Note | TodoKind::Perf => TroubleSeverity::Note,
+                        TodoKind::Todo => TroubleSeverity::Todo,
+                    };
+                    let label = todo.rel_path.unwrap_or_else(|| "workspace".to_owned());
+                    merged.push(TroubleItem {
+                        id: format!("ws-todo-{idx}-{}-{label}", todo.line),
+                        severity: sev,
+                        file_label: label,
+                        file_path: todo.file_path,
+                        line_1based: todo.line.saturating_add(1),
+                        col_1based: todo.col.saturating_add(1),
+                        message: format!("{}: {}", todo.kind.tag(), todo.text),
+                    });
+                }
+                trouble_items.set(merged);
+            }
+        });
+    };
+
+    let surround_selection_with = move |delimiter: char, label: &'static str| {
+        if let Some(api) = editor_ref.api::<EditorApi>() {
+            let src = api.value();
+            if let Some(sel) = api.selections().last() {
+                let (a, b) = if sel.anchor <= sel.head {
+                    (sel.anchor, sel.head)
+                } else {
+                    (sel.head, sel.anchor)
+                };
+                let mut start_b = utf16_pos_to_byte_offset(&src, a.line, a.column);
+                let mut end_b = utf16_pos_to_byte_offset(&src, b.line, b.column);
+                if start_b == end_b {
+                    // Expand to word under caret when no explicit selection exists.
+                    while start_b > 0 {
+                        let Some(prev_ch) = src[..start_b].chars().next_back() else {
+                            break;
+                        };
+                        if prev_ch.is_alphanumeric() || prev_ch == '_' {
+                            start_b -= prev_ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    while end_b < src.len() {
+                        let Some(next_ch) = src[end_b..].chars().next() else {
+                            break;
+                        };
+                        if next_ch.is_alphanumeric() || next_ch == '_' {
+                            end_b += next_ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if let Some((updated, _)) = add_surround(&src, start_b..end_b, delimiter) {
+                    apply_buffer_edit(updated, label);
+                }
+            }
+        }
+    };
+
     let run_inline_format = move |kind: InlineFormatKind, status: &'static str| {
         if let Some(api) = editor_ref.api::<EditorApi>() {
             let src = api.value();
@@ -1892,21 +3418,37 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             .and_then(std::path::Path::parent)
             .map_or_else(|| workspace_root.clone(), PathBuf::from);
         spawn(async move {
-            let png_bytes = match nsh_core::prelude::clipboard_image().await {
-                Some(img) => {
-                    decode_clipboard_image_data_uri(&img.url).or_else(read_clipboard_image_png)
-                }
-                None => blocking(read_clipboard_image_png).await.ok().flatten(),
+            let decoded = match nsh_core::prelude::clipboard_image().await {
+                Some(img) => match decode_clipboard_image_data_uri_typed(&img.url) {
+                    Some(typed) => Some(typed),
+                    None => blocking(read_clipboard_image_png)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|bytes| DecodedClipboardImage {
+                            bytes,
+                            extension: "png",
+                        }),
+                },
+                None => blocking(read_clipboard_image_png)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|bytes| DecodedClipboardImage {
+                        bytes,
+                        extension: "png",
+                    }),
             };
-            let Some(bytes) = png_bytes else {
+            let Some(image) = decoded else {
                 toast_status.set(SharedString::from("No image found on clipboard"));
                 return;
             };
-            match save_clipboard_png_to_assets(
+            match save_clipboard_image_to_assets(
                 &workspace_root,
                 doc_path.as_deref().and_then(std::path::Path::parent),
                 &on_paste_dir,
-                &bytes,
+                &image.bytes,
+                image.extension,
             ) {
                 Ok((saved_path, _rel)) => {
                     let snippet = format_typst_dropped_asset(&saved_path, &doc_dir, false);
@@ -2001,6 +3543,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             quick_open.update(|v| *v = !*v);
         }
         CommandId::ToggleSidePanel => {
+            trigger_panel_resize_animation(resolve_motion_mode());
             active_panel.update(|p| {
                 if let Some(current) = *p {
                     last_active_panel.set(current);
@@ -2054,6 +3597,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             home_open.update(|h| *h = !*h);
         }
         CommandId::ToggleTerminalDrawer => {
+            trigger_panel_resize_animation(resolve_motion_mode());
             terminal_open.update(|t| *t = !*t);
         }
         CommandId::CycleInputProfile => {
@@ -2391,8 +3935,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         CommandId::ToggleTypstPreviewDarkMode => {
             let next = !typst_preview_dark.get_untracked();
             typst_preview_dark.set(next);
+            let next_bg = if next {
+                let cur = typst_preview_bg_theme.get_untracked();
+                if cur.is_dark() {
+                    cur
+                } else {
+                    PreviewBackgroundTheme::Dark
+                }
+            } else {
+                PreviewBackgroundTheme::Original
+            };
+            typst_preview_bg_theme.set(next_bg);
             services_dispatch.with_mut(|mut s| {
                 s.save_typst_preview_dark_mode(next);
+                s.save_typst_preview_bg_theme(next_bg.id());
                 s.set_all_typst_watches_dark_mode(next);
             });
             if next {
@@ -2498,14 +4054,34 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             )));
         }
         CommandId::TypstPreviewZoomIn => {
+            // Global keyboard zoom (`Ctrl++` / `Ctrl+=`): zooms interface toolbar/rail icons,
+            // editor typing text, and preview together at once.
+            preview_fit_width.set(false);
             let mut target_pct = 100.0_f32;
             let mut target_pt = 13.0_f32;
             smooth_zoom.update(|z| {
+                if !z.animating {
+                    let cur_pt = editor_font_size.get_untracked();
+                    z.current_font_pt = cur_pt;
+                    z.target_font_pt = cur_pt;
+                    let cur_pct = typst_zoom_f32.get_untracked();
+                    z.current_preview_pct = cur_pct;
+                    z.target_preview_pct = cur_pct;
+                }
                 z.nudge_preview_zoom(15.0);
                 z.nudge_editor_zoom(1.5);
                 target_pct = z.target_preview_pct;
                 target_pt = z.target_font_pt;
             });
+            let next_icon_px = typst_icon_size_px
+                .get_untracked()
+                .saturating_add(2)
+                .clamp(settings::TYPST_ICON_SIZE_MIN, settings::TYPST_ICON_SIZE_MAX);
+            if typst_icon_size_px.get_untracked() != next_icon_px {
+                let saved =
+                    services_dispatch.with_mut(|mut s| s.save_typst_icon_size(next_icon_px));
+                typst_icon_size_px.set(saved);
+            }
             pump_smooth_zoom();
             toast_status.set(SharedString::from(format!(
                 "Zoom: {:.0}% ({:.1}pt)",
@@ -2513,14 +4089,34 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             )));
         }
         CommandId::TypstPreviewZoomOut => {
+            // Global keyboard zoom out (`Ctrl+-`): shrinks interface icons, editor text, and
+            // preview together at once.
+            preview_fit_width.set(false);
             let mut target_pct = 100.0_f32;
             let mut target_pt = 13.0_f32;
             smooth_zoom.update(|z| {
+                if !z.animating {
+                    let cur_pt = editor_font_size.get_untracked();
+                    z.current_font_pt = cur_pt;
+                    z.target_font_pt = cur_pt;
+                    let cur_pct = typst_zoom_f32.get_untracked();
+                    z.current_preview_pct = cur_pct;
+                    z.target_preview_pct = cur_pct;
+                }
                 z.nudge_preview_zoom(-15.0);
                 z.nudge_editor_zoom(-1.5);
                 target_pct = z.target_preview_pct;
                 target_pt = z.target_font_pt;
             });
+            let next_icon_px = typst_icon_size_px
+                .get_untracked()
+                .saturating_sub(2)
+                .clamp(settings::TYPST_ICON_SIZE_MIN, settings::TYPST_ICON_SIZE_MAX);
+            if typst_icon_size_px.get_untracked() != next_icon_px {
+                let saved =
+                    services_dispatch.with_mut(|mut s| s.save_typst_icon_size(next_icon_px));
+                typst_icon_size_px.set(saved);
+            }
             pump_smooth_zoom();
             toast_status.set(SharedString::from(format!(
                 "Zoom: {:.0}% ({:.1}pt)",
@@ -2528,10 +4124,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             )));
         }
         CommandId::TypstPreviewZoomReset => {
+            // Global keyboard zoom reset (`Ctrl+0`): resets interface icons, editor text, and
+            // preview back to default scale.
+            preview_fit_width.set(false);
             smooth_zoom.update(|z| {
+                z.current_font_pt = editor_font_size.get_untracked();
+                z.current_preview_pct = typst_zoom_f32.get_untracked();
                 z.reset_preview_zoom();
                 z.reset_editor_zoom();
             });
+            if typst_icon_size_px.get_untracked() != settings::TYPST_ICON_SIZE_DEFAULT {
+                let saved = services_dispatch
+                    .with_mut(|mut s| s.save_typst_icon_size(settings::TYPST_ICON_SIZE_DEFAULT));
+                typst_icon_size_px.set(saved);
+            }
             pump_smooth_zoom();
             toast_status.set(SharedString::from("Zoom reset: 100% (13.0pt)"));
         }
@@ -2945,6 +4551,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 active_lang.set(SharedString::from(new_lang));
                                 preview_area.update(|p| p.update_title(tid, &new_title));
                             }
+                            persist_session_state(false);
                             toast_status.set(SharedString::from(format!("Saved as {new_title}")));
                         }
                         Err(err) => {
@@ -3047,7 +4654,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             });
             let path_for_clip = path_label.clone();
             spawn(async move {
-                let _ = set_clipboard(path_for_clip).await;
+                let _ = set_clipboard_text(path_for_clip).await;
             });
             toast_status.set(SharedString::from(format!("Copied path: {path_label}")));
         }
@@ -3056,6 +4663,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             let name = services_dispatch.with_mut(|mut s| s.open_workspace_folder(fallback));
             expanded_dirs.set(HashSet::new());
             workspace_root_rev.update(|r| *r += 1);
+            persist_session_state(true);
             toast_status.set(SharedString::from(format!("Reset folder to {name}")));
         }
         CommandId::ChangeLanguageMode => {
@@ -3280,6 +4888,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             run_paste_clipboard_image();
         }
         CommandId::TypstPreviewFitWidth => {
+            preview_fit_width.set(true);
             let (vw, _) = preview_viewport_size.get_untracked();
             let slide = typst_slide_mode.get_untracked();
             if let Some(pct) = typst_live.with_untracked(|st| {
@@ -3287,12 +4896,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .first()
                     .map(|p| compute_fit_width_zoom(p, vw, slide))
             }) {
-                smooth_zoom.update(|z| z.set_preview_zoom_target(pct));
-                pump_smooth_zoom();
+                typst_zoom_f32.set(pct);
+                typst_zoom.set(pct.round().clamp(50.0, 300.0) as u32);
+                smooth_zoom.update(|z| {
+                    z.current_preview_pct = pct;
+                    z.target_preview_pct = pct;
+                });
                 toast_status.set(SharedString::from(format!("Preview Fit Width ({pct:.0}%)")));
             }
         }
         CommandId::TypstPreviewFitPage => {
+            preview_fit_width.set(false);
             let (vw, vh) = preview_viewport_size.get_untracked();
             let slide = typst_slide_mode.get_untracked();
             if let Some(pct) = typst_live.with_untracked(|st| {
@@ -3300,7 +4914,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .first()
                     .map(|p| compute_fit_page_zoom(p, vw, vh, slide))
             }) {
-                smooth_zoom.update(|z| z.set_preview_zoom_target(pct));
+                smooth_zoom.update(|z| {
+                    z.current_preview_pct = typst_zoom_f32.get_untracked();
+                    z.set_preview_zoom_target(pct);
+                });
                 pump_smooth_zoom();
                 toast_status.set(SharedString::from(format!("Preview Fit Page ({pct:.0}%)")));
             }
@@ -3596,6 +5213,113 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 "Smooth Scrolling: OFF"
             }));
         }
+        CommandId::ToggleRememberLastSession => {
+            let next = !remember_last_session.get_untracked();
+            remember_last_session.set(next);
+            save_typst_experience();
+            toast_status.set(SharedString::from(if next {
+                "Remember Last Workspace & Document: ON"
+            } else {
+                "Remember Last Workspace & Document: OFF"
+            }));
+        }
+        CommandId::OpenFuzzyPickerFiles => open_fuzzy_picker(FuzzyPickerTab::Files),
+        CommandId::OpenFuzzyPickerGrep => open_fuzzy_picker(FuzzyPickerTab::Grep),
+        CommandId::OpenFuzzyPickerBuffers => open_fuzzy_picker(FuzzyPickerTab::Buffers),
+        CommandId::OpenFuzzyPickerSymbols => open_fuzzy_picker(FuzzyPickerTab::Symbols),
+        CommandId::OpenFuzzyPickerGit => open_fuzzy_picker(FuzzyPickerTab::Git),
+        CommandId::OpenWorkspaceReplace => {
+            quick_open.set(false);
+            settings_open.set(false);
+            fuzzy_picker.update(|f| f.open = false);
+            grug_far.update(|g| {
+                g.open = true;
+                g.animate_open = mini_animate_enabled.get_untracked();
+                if g.status_message.is_empty() {
+                    g.status_message =
+                        "Enter a pattern and press Enter to preview matches.".to_owned();
+                }
+            });
+            if !grug_find_pattern.get_untracked().is_empty() {
+                run_grug_far_preview();
+            }
+        }
+        CommandId::ToggleTroubleDrawer => {
+            trigger_panel_resize_animation(resolve_motion_mode());
+            let next = !trouble_open.get_untracked();
+            trouble_open.set(next);
+            if next {
+                refresh_trouble_items();
+            }
+        }
+        CommandId::StartFlashJump => {
+            flash_query.set(String::new());
+            flash_state.update(FlashJumpState::open);
+            toast_status.set(SharedString::from(
+                "Flash Jump: type target text, then click a label or press Enter",
+            ));
+        }
+        CommandId::ToggleFocusDimMode => {
+            let next = !focus_dim_enabled.get_untracked();
+            focus_dim_enabled.set(next);
+            toast_status.set(SharedString::from(if next {
+                "Zen Focus Dimming: ON (Alt+Shift+Z)"
+            } else {
+                "Zen Focus Dimming: OFF"
+            }));
+        }
+        CommandId::ToggleAutoPairs => {
+            let next = !auto_pairs_enabled.get_untracked();
+            auto_pairs_enabled.set(next);
+            toast_status.set(SharedString::from(if next {
+                "Universal Auto-Pairs: ON"
+            } else {
+                "Universal Auto-Pairs: OFF"
+            }));
+        }
+        CommandId::SurroundSelectionParens => {
+            surround_selection_with('(', "Surrounded selection with (...)");
+        }
+        CommandId::SurroundSelectionQuotes => {
+            surround_selection_with('"', "Surrounded selection with \"...\"");
+        }
+        CommandId::SurroundSelectionBrackets => {
+            surround_selection_with('[', "Surrounded selection with [...]");
+        }
+        CommandId::ToggleGitBlameInline => {
+            let next = !git_blame_enabled.get_untracked();
+            git_blame_enabled.set(next);
+            if next {
+                refresh_git_workspace_and_buffer();
+            }
+            toast_status.set(SharedString::from(if next {
+                "Active-Line Git Blame: ON"
+            } else {
+                "Active-Line Git Blame: OFF"
+            }));
+        }
+        CommandId::ToggleMiniAnimate => {
+            let next = !mini_animate_enabled.get_untracked();
+            mini_animate_enabled.set(next);
+            if !next {
+                cursor_rig.reset();
+            }
+            save_typst_experience();
+            toast_status.set(SharedString::from(if next {
+                "Mini Animate: ON (Cursor Trail, Panels & Modals)"
+            } else {
+                "Mini Animate: OFF"
+            }));
+        }
+        CommandId::CycleCursorAnimationStyle => {
+            let next = mini_animate_cursor_style.get_untracked().next();
+            mini_animate_cursor_style.set(next);
+            save_typst_experience();
+            toast_status.set(SharedString::from(format!(
+                "Mini Animate Cursor Style: {}",
+                next.label()
+            )));
+        }
     };
 
     // Global VS Code + Tinymist default keyboard shortcuts (`KeyScope::App`, `When::Always`,
@@ -3626,6 +5350,19 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         },
         move || {
             editor_completion_open.set(false);
+            if fuzzy_picker.with_untracked(|f| f.open) {
+                fuzzy_picker.update(|f| f.open = false);
+                return true;
+            }
+            if grug_far.with_untracked(|g| g.open) {
+                grug_far.update(|g| g.open = false);
+                return true;
+            }
+            if flash_state.with_untracked(|f| f.active) {
+                flash_state.update(FlashJumpState::close);
+                flash_query.set(String::new());
+                return true;
+            }
             if presentation_state.with_untracked(|p| p.open) {
                 presentation_state.update(PresentationState::stop);
                 return true;
@@ -3678,7 +5415,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let sel = preview_selection.with_untracked(|s| s.text.clone());
         if !sel.is_empty() {
             let chars = sel.chars().count();
-            drop(set_clipboard(sel));
+            drop(set_clipboard_text(sel));
             toast_status.set(SharedString::from(format!(
                 "Copied {chars} chars from Typst preview"
             )));
@@ -3788,6 +5525,41 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         );
     });
 
+    // NSH v0.9.0 `#4767` blurs focus whenever a mounted modal/popover subtree is removed from the
+    // window (`blur_detached_focus`). Automatically restore keyboard focus to the active editor
+    // whenever any modal/popover closes (whether via `×`, backdrop click, or `Enter` submit) so
+    // the user can keep typing immediately without clicking back into the editor.
+    let prev_overlay_open = std::cell::Cell::new(false);
+    effect(move || {
+        let any_overlay_open = quick_open.get()
+            || go_to_line_open.get()
+            || settings_open.get()
+            || summary_open.get()
+            || ws_popover_open.get()
+            || break_mode.get()
+            || fuzzy_picker.with(|f| f.open)
+            || grug_far.with(|g| g.open)
+            || context_menu.with(|m| m.open)
+            || typst_assist.with(|a| a.open)
+            || export_modal.with(|m| m.open)
+            || matrix_modal.with(|m| m.open)
+            || code_actions_state.with(|c| c.open)
+            || comment_composer.with(|c| c.open)
+            || rename_symbol_modal.with(|r| r.open)
+            || references_popover.with(|r| r.open)
+            || color_picker_state.with(|c| c.open)
+            || presentation_state.with(|p| p.open);
+        let was_open = prev_overlay_open.replace(any_overlay_open);
+        if was_open
+            && !any_overlay_open
+            && !home_open.get_untracked()
+            && !hex_mode.get_untracked()
+            && let Some(api) = editor_ref.api::<EditorApi>()
+        {
+            api.focus();
+        }
+    });
+
     // Reactive Typst smart-key scope: ONLY active while the code editor itself has keyboard focus,
     // no modal/popover/completion popup is open, and a `.typ` buffer is active (or a SnippetSession
     // is active). Because `on_key_with` bindings inside `effect(...)` auto-dispose on re-run, input
@@ -3804,6 +5576,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             || go_to_line_open.get()
             || settings_open.get()
             || break_mode.get()
+            || fuzzy_picker.with(|f| f.open)
+            || grug_far.with(|g| g.open)
+            || trouble_open.get()
             || editor_completion_open.get()
             || context_menu.with(|m| m.open)
             || typst_assist.with(|a| a.open)
@@ -4019,7 +5794,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         return;
                     }
                     if !selected_now.is_empty() {
-                        let clip_text = nsh_core::prelude::clipboard_string().await;
+                        let clip_text = nsh_core::prelude::clipboard_text().await;
                         if !clip_text.is_empty()
                             && let Some(wrapped) =
                                 format_url_paste_over_selection(&selected_now, &clip_text, false)
@@ -4215,7 +5990,50 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 && services.with(|s| s.user_settings.markdown_auto_preview))
         {
             open_preview_for_active_tab();
+            if has_explicit_cli_target {
+                persist_session_state(false);
+            }
         }
+    } else if !resumed_preview_tab_ids.is_empty() {
+        // Restore every open preview tab remembered from before close.
+        for (tid, title, kind) in &resumed_preview_tab_ids {
+            preview_area.update(|p| {
+                p.open_or_focus(*tid, title.clone(), *kind);
+                if restored_html_mode && *kind == PreviewKind::Typst {
+                    p.typst_states.entry(*tid).or_default().html_preview_mode = true;
+                }
+            });
+        }
+        if restored_html_mode {
+            typst_live.update(|st| st.html_preview_mode = true);
+        }
+        if restored_active_preview {
+            open_preview_for_active_tab();
+        } else if let Some((first_tid, _, _)) = resumed_preview_tab_ids.last() {
+            select_preview_tab(*first_tid);
+        }
+    }
+
+    // Restore the saved caret line & column on the first painted frame when resuming a document.
+    if resumed_document.is_some() && (resumed_cursor.0 > 0 || resumed_cursor.1 > 0) {
+        let (target_line, target_col) = resumed_cursor;
+        spawn(async move {
+            next_frame().await;
+            let (clamped_line, clamped_col) = buffer_text.with_untracked(|txt| {
+                let lines: Vec<&str> = txt.lines().collect();
+                let line_count = lines.len().max(1);
+                let line = (target_line as usize).min(line_count.saturating_sub(1));
+                let line_len = lines.get(line).map_or(0, |s| s.chars().count());
+                let col = (target_col as usize).min(line_len);
+                (line as u32, col as u32)
+            });
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                api.set_selections(vec![EditorSelection::caret(EditorPosition::new(
+                    clamped_line,
+                    clamped_col,
+                ))]);
+            }
+        });
     }
 
     // Live Windows / macOS taskbar notification badge (NSH 0.8.0+) showing active Typst error count.
@@ -4243,7 +6061,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
 
     // Track tab navigation history (`Alt+Left` / `Alt+Right`), lazily register Pygments lexers,
     // and auto-focus any matching preview tab in the right-side Tabbed Preview Area (0ms cached!).
-    let prev_active_tab = signal(initial_active_id);
+    let prev_active_tab = signal(active_tab_id.get_untracked());
     effect(move || {
         let current_tab = active_tab_id.get();
         let prev = prev_active_tab.get_untracked();
@@ -4261,12 +6079,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             }
             prev_active_tab.set(current_tab);
             selected_text_sig.set(String::new());
+            current_cursor_line.set(1);
+            current_cursor_col.set(0);
             context_menu.update(|m| m.open = false);
             snippet_session.set(None);
             hover_card.update(|h| h.open = false);
             code_actions_state.update(|c| c.open = false);
             active_asset_preview.set(None);
             refresh_review_and_snapshots();
+            persist_session_state(false);
             if let Some(tid) = current_tab
                 && preview_area.with_untracked(|p| p.has_tab(tid))
             {
@@ -4275,6 +6096,38 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
         let lang = active_lang.get();
         ensure_pygments_highlighter(lang.as_str());
+    });
+
+    // Keep saved session state ("remember last state") continuously synchronized across sidebar,
+    // zoom, dark mode, preview tabs, font size, terminal/hex/start-page toggles, and file renames.
+    let session_effect_ready = signal(false);
+    effect(move || {
+        let _rev = workspace_root_rev.get();
+        let _panel = active_panel.get();
+        let _zoom = typst_zoom.get();
+        let _pdark = typst_preview_dark.get();
+        let bg_theme_now = typst_preview_bg_theme.get();
+        services.with_mut(|mut s| {
+            if s.user_settings.typst_preview_bg_theme != bg_theme_now.id() {
+                s.save_typst_preview_bg_theme(bg_theme_now.id());
+            }
+        });
+        let _font = editor_font_size.get();
+        let _md = md_mode.get();
+        let _term = terminal_open.get();
+        let _hex = hex_mode.get();
+        let _home = home_open.get();
+        let _preview_tabs_count = preview_area.with(|p| (p.tabs.len(), p.active_source_id));
+        let _html_mode = typst_live.with(|s| s.html_preview_mode);
+        let _tab_count = wb.with(|w| w.tabs.len());
+        if session_effect_ready.get_untracked() {
+            persist_session_state(false);
+        } else {
+            session_effect_ready.set(true);
+            // Seed the close-flush snapshot immediately with initial state without forcing an early write.
+            let target_path = session_file_sig.get_untracked();
+            update_close_flush_snapshot(target_path.as_ref(), &last_session_state.get_untracked());
+        }
     });
 
     let handle_context_menu_action = move |action: ContextMenuAction| {
@@ -4349,15 +6202,26 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 }
             } else if opened_files == 1 && !last_single_status {
                 toast_status.set(SharedString::from("Opened dropped file"));
-            }
-        })
-        .on_wheel(move |e: &WheelEvent| {
-            if e.modifiers.ctrl || e.modifiers.cmd {
-                let (_, dy) = e.delta.xy();
-                if dy < 0.0 {
-                    dispatch(CommandId::TypstPreviewZoomIn);
-                } else if dy > 0.0 {
-                    dispatch(CommandId::TypstPreviewZoomOut);
+            } else if opened_files == 0 && opened_folder.is_none() && !e.links.is_empty() {
+                // NSH v0.9.0 delivers web links dragged from a browser in `FileDropEvent.links`.
+                let lang = active_lang.get_untracked();
+                let formatted = e
+                    .links
+                    .iter()
+                    .map(|url| {
+                        let clean = url.trim();
+                        if lang.as_str() == "typst" {
+                            format!("#link(\"{}\")", clean.replace('"', "\\\""))
+                        } else if lang.as_str() == "markdown" {
+                            format!("[{clean}]({clean})")
+                        } else {
+                            clean.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !formatted.is_empty() {
+                    insert_snippet_at_caret(formatted, "Inserted dropped link");
                 }
             }
         })
@@ -4385,9 +6249,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             view().window_drag(false).child(
                                 button()
                                     .accessibility_label("Start Page")
+                                    .tooltip(bar_tooltip("Toggle Start Page"))
                                     .on_press(move || dispatch(CommandId::ToggleStartPage))
-                                    .w(px(28.0))
-                                    .h(px(28.0))
+                                    .w(move || {
+                                        px((f32::from(typst_icon_size_px.get()) + 10.0)
+                                            .clamp(28.0, 36.0))
+                                    })
+                                    .h(move || {
+                                        px((f32::from(typst_icon_size_px.get()) + 10.0)
+                                            .clamp(28.0, 36.0))
+                                    })
                                     .rounded(px(6.0))
                                     .items_center()
                                     .justify_center()
@@ -4399,7 +6270,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                         }
                                     })
                                     .hover(|s| s.bg(move || theme().accent))
-                                    .child(icon_view(Icon::Home, 15.0)),
+                                    .child(icon_view_sized(Icon::Home, move || {
+                                        f32::from(typst_icon_size_px.get()).clamp(16.0, 26.0)
+                                    })),
                             ),
                         )
                         // Workspace Switcher Pill (NSH 0.8.0 accessible popup semantics)
@@ -4407,6 +6280,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             view().window_drag(false).child(
                                 button()
                                     .accessibility_label("Switch Workspace")
+                                    .tooltip(bar_tooltip("Switch Workspace"))
                                     .has_popup(true)
                                     .expanded(move || Some(ws_popover_open.get()))
                                     .on_press(move || ws_popover_open.update(|o| *o = !*o))
@@ -4559,26 +6433,22 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                             .child(when(
                                                 move || !tab_sig.get().pinned,
                                                 move || {
-                                                    button()
-                                                        .accessibility_label(format!(
+                                                    view().mr(px(4.0)).child(close_x_button(
+                                                        format!(
                                                             "Close {}",
                                                             tab_sig.get_untracked().title
-                                                        ))
-                                                        .on_press(move || {
+                                                        ),
+                                                        18.0,
+                                                        10.0,
+                                                        4.0,
+                                                        move || {
                                                             close_preview_tab(tab_id);
                                                             cx_close.wb.update(|w| {
                                                                 w.close_tab(tab_id);
                                                             });
                                                             sync_active_tab_into_signals(&cx_close);
-                                                        })
-                                                        .w(px(18.0))
-                                                        .h(px(18.0))
-                                                        .mr(px(4.0))
-                                                        .rounded(px(4.0))
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .hover(|s| s.bg(move || theme().accent))
-                                                        .child(icon_view(Icon::Close, 10.0))
+                                                        },
+                                                    ))
                                                 },
                                             ))
                                     },
@@ -4589,57 +6459,75 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             view().window_drag(false).flex_shrink(0.0).child(
                                 button()
                                     .accessibility_label("New Buffer Note")
+                                    .tooltip(bar_tooltip("New Buffer Note (Ctrl+N)"))
                                     .on_press(move || dispatch(CommandId::NewBufferNote))
-                                    .w(px(26.0))
-                                    .h(px(26.0))
+                                    .w(move || {
+                                        px((f32::from(typst_icon_size_px.get()) + 8.0)
+                                            .clamp(28.0, 36.0))
+                                    })
+                                    .h(move || {
+                                        px((f32::from(typst_icon_size_px.get()) + 8.0)
+                                            .clamp(28.0, 36.0))
+                                    })
                                     .rounded(px(6.0))
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(move || theme().accent))
-                                    .child(icon_view(Icon::Plus, 14.0)),
+                                    .child(icon_view_sized(Icon::Plus, move || {
+                                        f32::from(typst_icon_size_px.get()).clamp(16.0, 26.0)
+                                    })),
                             ),
                         )
                         // Trash Restore pill (when items exist in Trash)
                         .child(when(
                             move || wb.with(|w| !w.closed_trash.is_empty()),
                             move || {
-                                view().window_drag(false).flex_shrink(0.0).child(action_button(
-                                    move || format!("Trash ({})", wb.with(|w| w.closed_trash.len())),
-                                    ButtonVariant::Ghost,
-                                    move || dispatch(CommandId::RestoreLastClosed),
-                                ))
+                                view().window_drag(false).flex_shrink(0.0).child(
+                                    action_button_with_tooltip(
+                                        move || {
+                                            format!("Trash ({})", wb.with(|w| w.closed_trash.len()))
+                                        },
+                                        "Restore Last Closed Tab (Ctrl+Shift+T)",
+                                        ButtonVariant::Ghost,
+                                        move || dispatch(CommandId::RestoreLastClosed),
+                                    ),
+                                )
                             },
                         ))
                         // Tile Layout toggle
                         .child(view().window_drag(false).flex_shrink(0.0).child(
-                            action_button(
+                            action_button_with_tooltip(
                                 move || {
                                     wb.with(|w| {
                                         w.current_workspace()
                                             .map_or("Single", |ws| ws.tile_layout.label())
                                     })
                                 },
+                                "Cycle Editor Tile Layout (Single / Vertical / Grid)",
                                 ButtonVariant::Ghost,
                                 move || dispatch(CommandId::CycleTileLayout),
                             ),
                         ))
                         .child(view().window_drag(false).flex_shrink(0.0).child(
-                            action_button(
+                            action_button_with_tooltip(
                                 "Quick Commands (F2)",
+                                "Open Quick Commands Palette (F2 / Ctrl+Shift+P)",
                                 ButtonVariant::Ghost,
                                 move || dispatch(CommandId::ToggleQuickCommands),
                             ),
                         ))
                         .child(view().window_drag(false).flex_shrink(0.0).child(
-                            action_button(
+                            action_button_with_tooltip(
                                 move || if dark_mode.get() { "Light" } else { "Dark" },
+                                "Toggle App Light / Dark Appearance",
                                 ButtonVariant::Ghost,
                                 move || dispatch(CommandId::ToggleAppearance),
                             ),
                         ))
                         .child(view().window_drag(false).flex_shrink(0.0).child(
-                            action_button(
+                            action_button_with_tooltip(
                                 "Theme",
+                                "Cycle Built-In App Theme Family (Neutral, Dracula, Tokyo Night, Catppuccin, Material)",
                                 ButtonVariant::Secondary,
                                 move || dispatch(CommandId::CycleThemeFamily),
                             ),
@@ -4732,59 +6620,75 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             view()
                 .flex_1()
                 .flex_row()
-                // Left 38px Vivaldi Icon Rail (all 10 panels)
+                // Left Vivaldi Icon Rail (all 10 panels; icon size scales with user setting)
                 .child(
                     view()
-                        .w(px(metrics.rail_width))
+                        .w(move || {
+                            px((f32::from(typst_icon_size_px.get()) + 20.0).clamp(44.0, 58.0))
+                        })
                         .py(px(6.0))
                         .gap_1()
                         .items_center()
                         .bg(move || theme().sidebar)
                         .border_r_1()
                         .border_color(move || theme().border)
-                        .child(rail_button(active_panel, SidePanel::Explorer, Icon::Folder))
-                        .child(rail_button(active_panel, SidePanel::Workspaces, Icon::Layers))
-                        .child(rail_button(active_panel, SidePanel::BufferNotes, Icon::FileText))
-                        .child(rail_button(active_panel, SidePanel::Search, Icon::Search))
-                        .child(rail_button(active_panel, SidePanel::SourceControl, Icon::GitBranch))
-                        .child(rail_button(active_panel, SidePanel::TypstStudio, Icon::BookOpen))
-                        .child(rail_button(active_panel, SidePanel::Outline, Icon::Bookmark))
-                        .child(rail_button(active_panel, SidePanel::Diagnostics, Icon::AlertTriangle))
-                        .child(rail_button(active_panel, SidePanel::Sessions, Icon::Archive))
-                        .child(rail_button(active_panel, SidePanel::Terminal, Icon::Terminal))
+                        .child(rail_button(active_panel, SidePanel::Explorer, Icon::Folder, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::Workspaces, Icon::Layers, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::BufferNotes, Icon::FileText, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::Search, Icon::Search, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::SourceControl, Icon::GitBranch, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::TypstStudio, Icon::BookOpen, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::Outline, Icon::Bookmark, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::Diagnostics, Icon::AlertTriangle, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::Sessions, Icon::Archive, typst_icon_size_px))
+                        .child(rail_button(active_panel, SidePanel::Terminal, Icon::Terminal, typst_icon_size_px))
                         .child(view().flex_1())
-                        .child(rail_icon_button(
+                        .child(rail_icon_button_sized(
                             Icon::Settings,
-                            "Settings (Typst & Tinymist Paths)",
+                            move || f32::from(typst_icon_size_px.get()).clamp(14.0, 32.0),
+                            "Settings (Appearance, Toolbar Icon Size, Typst & Tinymist)",
                             move || settings_open.get(),
                             move || dispatch(CommandId::ToggleSettingsModal),
                         )),
                 )
-                // Active Side Panel Drawer
+                // Active Side Panel Drawer + Draggable Left/Right Splitter
                 .child(when(
                     move || active_panel.get().is_some(),
                     {
                         let cx_drawer = panel_cx;
                         move || {
-                            side_panel_drawer(
-                                cx_drawer,
-                                metrics.drawer_default_width,
-                                dispatch,
-                                apply_buffer_edit,
-                                insert_snippet_at_caret,
-                                replace_spell_issue,
-                                add_word_to_dict,
-                                handle_typst_export,
-                                refresh_typst_fonts,
-                                open_note_item,
-                                move |line_1, col_1| {
-                                    jump_to_line_col(
-                                        line_1.saturating_sub(1),
-                                        col_1.saturating_sub(1),
-                                    );
-                                },
-                                handle_studio_action,
-                            )
+                            view()
+                                .flex_row()
+                                .flex_shrink(0.0)
+                                .child(side_panel_drawer(
+                                    cx_drawer,
+                                    sidebar_width_px,
+                                    dispatch,
+                                    apply_buffer_edit,
+                                    insert_snippet_at_caret,
+                                    replace_spell_issue,
+                                    add_word_to_dict,
+                                    handle_typst_export,
+                                    refresh_typst_fonts,
+                                    open_note_item,
+                                    move |line_1, col_1| {
+                                        jump_to_line_col(
+                                            line_1.saturating_sub(1),
+                                            col_1.saturating_sub(1),
+                                        );
+                                    },
+                                    handle_studio_action,
+                                ))
+                                .child(vertical_resize_handle(
+                                    "sidebar-resize-handle",
+                                    "Drag left or right to resize side panel",
+                                    move || sidebar_drag_start.set(sidebar_width_px.get_untracked()),
+                                    move |dx| {
+                                        let next = (sidebar_drag_start.get_untracked() + dx)
+                                            .clamp(180.0, 560.0);
+                                        sidebar_width_px.set(next);
+                                    },
+                                ))
                         }
                     },
                 ))
@@ -4823,7 +6727,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     .child(
                                         view()
                                             .test_id("unified-breadcrumbs-row")
-                                            .h(px(30.0))
+                                            .h(move || {
+                                                px((f32::from(typst_icon_size_px.get()) + 16.0)
+                                                    .clamp(36.0, 50.0))
+                                            })
                                             .px(px(10.0))
                                             .flex_row()
                                             .items_center()
@@ -4842,7 +6749,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                             .map_or_else(|| "Untitled".to_owned(), |t| t.title.clone())
                                                     });
                                                     let outline = extract_outline(
-                                                        &buffer_text.get(),
+                                                        &analysis_text.get(),
                                                         active_lang.get().as_str(),
                                                     );
                                                     let crumbs = compute_breadcrumbs(&outline, 0);
@@ -4944,43 +6851,113 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                 },
                                             )),
                                     )
-                                    // Tiled Editor + Native NSH Markdown Preview + System Typst Live Preview
-                                    .child(
+                                    // Tiled Editor + Draggable Splitter + Native NSH Markdown Preview + Typst Live Preview
+                                    .child({
+                                        let editor_pane_visible = move || {
+                                            let md_preview_only = preview_area.with(|p| {
+                                                p.active_tab().is_some_and(|t| {
+                                                    t.kind == PreviewKind::Markdown
+                                                })
+                                            }) && md_mode.get()
+                                                == MarkdownViewMode::PreviewOnly
+                                                && !hex_mode.get();
+                                            let typst_preview_only = preview_area.with(|p| {
+                                                p.active_tab().is_some_and(|t| {
+                                                    t.kind == PreviewKind::Typst
+                                                })
+                                            }) && preview_layout_split.get()
+                                                == PreviewLayoutSplit::PreviewOnly
+                                                && !hex_mode.get();
+                                            !md_preview_only && !typst_preview_only
+                                        };
+                                        let preview_pane_visible = move || {
+                                            !hex_mode.get()
+                                                && preview_area.with(|p| {
+                                                    let Some(active) = p.active_tab() else {
+                                                        return false;
+                                                    };
+                                                    let hide_md = active.kind
+                                                        == PreviewKind::Markdown
+                                                        && md_mode.get()
+                                                            == MarkdownViewMode::SourceOnly;
+                                                    let hide_typst = active.kind
+                                                        == PreviewKind::Typst
+                                                        && preview_layout_split.get()
+                                                            == PreviewLayoutSplit::EditorOnly;
+                                                    !hide_md && !hide_typst
+                                                })
+                                        };
                                         view()
                                             .flex_1()
+                                            .min_w(px(0.0))
                                             .flex_row()
+                                            .on_layout(move |b: &Bounds<Points>| {
+                                                let bw = b.size.width.0;
+                                                if bw > 100.0
+                                                    && (bw - split_row_width.get_untracked()).abs()
+                                                        > 1.0
+                                                {
+                                                    split_row_width.set(bw);
+                                                }
+                                            })
                                             // Primary Buffer Editor (hidden when active preview is PreviewOnly)
                                             .child(when(
-                                                move || {
-                                                    let md_preview_only = preview_area.with(|p| {
-                                                        p.active_tab().is_some_and(|t| {
-                                                            t.kind == PreviewKind::Markdown
-                                                        })
-                                                    }) && md_mode.get()
-                                                        == MarkdownViewMode::PreviewOnly
-                                                        && !hex_mode.get();
-                                                    let typst_preview_only = preview_area.with(|p| {
-                                                        p.active_tab().is_some_and(|t| {
-                                                            t.kind == PreviewKind::Typst
-                                                        })
-                                                    }) && preview_layout_split.get()
-                                                        == PreviewLayoutSplit::PreviewOnly
-                                                        && !hex_mode.get();
-                                                    !md_preview_only && !typst_preview_only
-                                                },
+                                                editor_pane_visible,
                                                 move || {
                                                     view()
                                                         .flex_1()
+                                                        .min_w(px(0.0))
                                                         .flex_col()
                                                         .on_wheel(move |e: &WheelEvent| {
-                                                            if !(e.modifiers.ctrl || e.modifiers.cmd)
-                                                                && !e.modifiers.alt
-                                                                && smooth_scrolling.get_untracked()
-                                                            {
+                                                            // Handle ONLY `Ctrl/Cmd + Mouse Wheel` here for independent
+                                                            // editor-only text zoom. Normal wheel and touchpad scrolling
+                                                            // is handled 100% natively by NSH Windows' GPU-paced smooth
+                                                            // wheel glide (`wheel_step`) with zero rewind latency!
+                                                            if e.modifiers.ctrl || e.modifiers.cmd {
                                                                 let (_, dy) = e.delta.xy();
-                                                                smooth_scroll.update(|st| {
-                                                                    st.on_wheel_impulse(dy);
-                                                                });
+                                                                let delta_pt = if dy < 0.0 {
+                                                                    1.0_f32
+                                                                } else if dy > 0.0 {
+                                                                    -1.0_f32
+                                                                } else {
+                                                                    0.0_f32
+                                                                };
+                                                                if delta_pt.abs() > 0.0 {
+                                                                    let mut target_pt =
+                                                                        editor_font_size
+                                                                            .get_untracked();
+                                                                    let cur_preview_pct =
+                                                                        typst_zoom_f32
+                                                                            .get_untracked();
+                                                                    smooth_zoom.update(|z| {
+                                                                        if !z.animating {
+                                                                            let cur_pt =
+                                                                                editor_font_size
+                                                                                    .get_untracked(
+                                                                                    );
+                                                                            z.current_font_pt =
+                                                                                cur_pt;
+                                                                            z.target_font_pt =
+                                                                                cur_pt;
+                                                                        }
+                                                                        z.current_preview_pct =
+                                                                            cur_preview_pct;
+                                                                        z.target_preview_pct =
+                                                                            cur_preview_pct;
+                                                                        z.nudge_editor_zoom(
+                                                                            delta_pt,
+                                                                        );
+                                                                        target_pt =
+                                                                            z.target_font_pt;
+                                                                    });
+                                                                    pump_smooth_zoom();
+                                                                    toast_status.set(
+                                                                        SharedString::from(format!(
+                                                                            "Editor text zoom: {:.1}pt",
+                                                                            target_pt
+                                                                        )),
+                                                                    );
+                                                                }
                                                             }
                                                         })
                                                         .child(when(
@@ -5038,6 +7015,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                             },
                                                             move || {
                                                                 view()
+                                                                    .relative()
                                                                     .flex_1()
                                                                     .flex_col()
                                                                     // Key `editor()` strictly by `active_tab_id` so keystrokes
@@ -5062,8 +7040,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                             let ed_for_sync =
                                                                                 editor_ref;
                                                                             let ed_for_sel =
-                                                                                editor_ref;
-                                                                            let ed_for_scroll =
                                                                                 editor_ref;
                                                                             let ed_for_def =
                                                                                 editor_ref;
@@ -5146,10 +7122,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 .indent_guides(true)
                                                                                 .active_line(true)
                                                                                 .completion(move || {
-                                                                                    active_lang
-                                                                                        .get()
-                                                                                        .as_str()
-                                                                                        == "typst"
+                                                                                    !big_file_status
+                                                                                        .with(|b| b.is_big_file)
                                                                                 })
                                                                                 .completion_trigger_characters(
                                                                                     vec![
@@ -5167,16 +7141,34 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     let comments = active_review_comments.get();
                                                                                     let hints = lsp_inlay_hints.get();
                                                                                     let sem_tokens = lsp_semantic_tokens.get();
-                                                                                    buffer_text.with(|src| {
-                                                                                        build_typst_editor_decorations(
-                                                                                            src,
-                                                                                            lang.as_str(),
-                                                                                            conceal_on,
-                                                                                            &mode_str,
-                                                                                            &caret_lines,
-                                                                                            &comments,
-                                                                                            &hints,
-                                                                                            &sem_tokens,
+                                                                                    let hunks = active_git_hunks.get();
+                                                                                    let flash = flash_state.get();
+                                                                                    let focus_dim = focus_dim_enabled.get();
+                                                                                    let big_file = big_file_status.with(|b| b.is_big_file);
+                                                                                    let cursor_line0 = current_cursor_line
+                                                                                        .get()
+                                                                                        .saturating_sub(1);
+                                                                                    analysis_text.with(|src| {
+                                                                                        build_editor_decorations(
+                                                                                            &EditorDecorationContext {
+                                                                                                source: src,
+                                                                                                active_lang: lang.as_str(),
+                                                                                                conceal_enabled: conceal_on,
+                                                                                                conceal_mode_str: &mode_str,
+                                                                                                caret_lines: &caret_lines,
+                                                                                                review_comments: &comments,
+                                                                                                inlay_hints: &hints,
+                                                                                                semantic_tokens: &sem_tokens,
+                                                                                                git_hunks: &hunks,
+                                                                                                flash_matches: if flash.active {
+                                                                                                    &flash.matches
+                                                                                                } else {
+                                                                                                    &[]
+                                                                                                },
+                                                                                                focus_dim_enabled: focus_dim,
+                                                                                                big_file,
+                                                                                                cursor_line0,
+                                                                                            },
                                                                                         )
                                                                                     })
                                                                                 })
@@ -5224,24 +7216,31 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                             return;
                                                                                         };
                                                                                         let max_y = (content_size.height.0 - size.height.0).max(0.0);
-                                                                                        editor_scroll_x.set(offset.x.0);
-                                                                                        editor_scroll_max_y.set(max_y);
-                                                                                        editor_viewport_h.set(size.height.0.max(120.0));
-                                                                                        if smooth_scrolling.get_untracked() {
-                                                                                            let prev_y = smooth_scroll.with_untracked(|s| s.visual_y);
-                                                                                            let mut rewind = None;
+                                                                                        if (editor_scroll_x.get_untracked() - offset.x.0).abs() > 0.5 {
+                                                                                            editor_scroll_x.set(offset.x.0);
+                                                                                        }
+                                                                                        if (editor_scroll_max_y.get_untracked() - max_y).abs() > 0.5 {
+                                                                                            editor_scroll_max_y.set(max_y);
+                                                                                        }
+                                                                                        let next_vh = size.height.0.max(120.0);
+                                                                                        if (editor_viewport_h.get_untracked() - next_vh).abs() > 0.5 {
+                                                                                            editor_viewport_h.set(next_vh);
+                                                                                        }
+                                                                                        cursor_rig.reset();
+                                                                                        // Let NSH Windows' native GPU-paced smooth wheel glide (`wheel_step`)
+                                                                                        // drive wheel/touchpad scrolling with ZERO rewind-and-ease latency and
+                                                                                        // ZERO per-frame signal writes. Only cancel an active programmatic
+                                                                                        // glide (Go to Line / Outline / SyncTeX) if the user scrolls manually.
+                                                                                        if smooth_scroll.with_untracked(|s| {
+                                                                                            s.animating || s.suppress_next_scroll_events > 0
+                                                                                        }) {
                                                                                             smooth_scroll.update(|st| {
-                                                                                                rewind = st.absorb_platform_step(prev_y, offset.y.0, max_y);
-                                                                                            });
-                                                                                            if let Some(hold_y) = rewind {
-                                                                                                if let Some(api) = ed_for_scroll.api::<EditorApi>() {
-                                                                                                    api.set_scroll_offset(nsh_core::geometry::point(offset.x, px(hold_y)));
+                                                                                                if !st.consume_suppressed_scroll_event() {
+                                                                                                    st.cancel_on_external_scroll(
+                                                                                                        offset.y.0,
+                                                                                                        max_y,
+                                                                                                    );
                                                                                                 }
-                                                                                                pump_smooth_scroll();
-                                                                                            }
-                                                                                        } else {
-                                                                                            smooth_scroll.update(|st| {
-                                                                                                st.cancel_on_external_scroll(offset.y.0, max_y);
                                                                                             });
                                                                                         }
                                                                                     },
@@ -5253,9 +7252,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         return;
                                                                                     }
                                                                                     let pos = ev.position;
+                                                                                    let src = buffer_text.get_untracked();
+                                                                                    let byte_off = utf16_pos_to_byte_offset(
+                                                                                        &src,
+                                                                                        pos.line,
+                                                                                        pos.column,
+                                                                                    );
+                                                                                    // Only trigger documentation hover on Typst commands (`#xxx`),
+                                                                                    // references (`@ref`), labels (`<lbl>`), code blocks, or math —
+                                                                                    // never pop up docs when hovering normal prose text!
+                                                                                    if !is_typst_hover_command_target(&src, byte_off) {
+                                                                                        hover_card.update(|h| h.open = false);
+                                                                                        return;
+                                                                                    }
                                                                                     let x = ev.page_bounds.origin.x.0;
                                                                                     let y = ev.page_bounds.origin.y.0 + ev.page_bounds.size.height.0 + 4.0;
-                                                                                    let src = buffer_text.get_untracked();
                                                                                     let lsp_opt = svc_hover.with(|s| s.tinymist_lsp_handle());
                                                                                     let inproc_opt = active_tab_id
                                                                                         .get_untracked()
@@ -5274,7 +7285,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                             {
                                                                                                 return Some(ide_tip);
                                                                                             }
-                                                                                            let byte_off = utf16_pos_to_byte_offset(&src, pos.line, pos.column);
                                                                                             let word = extract_word_around_byte(&src, byte_off);
                                                                                             lookup_typst_doc(&word).map(|doc| {
                                                                                                 let body = format!(
@@ -5389,8 +7399,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 })
                                                                                 .on_selection_change(
                                                                                     move |sels: &Vec<EditorSelection>| {
+                                                                                        cursor_rig.sync_from_editor(
+                                                                                            ed_for_sel,
+                                                                                            resolve_motion_mode(),
+                                                                                        );
                                                                                         if let Some(api) = ed_for_sel.api::<EditorApi>() {
-                                                                                            selected_text_sig.set(api.selected_text());
+                                                                                            let sel_txt = api.selected_text();
+                                                                                            if selected_text_sig.with_untracked(|cur| cur != &sel_txt) {
+                                                                                                selected_text_sig.set(sel_txt);
+                                                                                            }
                                                                                         }
                                                                                         let mut lines: Vec<u32> = sels
                                                                                             .iter()
@@ -5401,17 +7418,44 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         if active_caret_lines.with_untracked(|cur| *cur != lines) {
                                                                                             active_caret_lines.set(lines);
                                                                                         }
+                                                                                         let mut moved_line = false;
                                                                                         if let Some(last) = sels.last() {
                                                                                             let line_1 = last.head.line.saturating_add(1);
-                                                                                            if current_cursor_line.get_untracked() != line_1 {
+                                                                                            let col_0 = last.head.column;
+                                                                                            let line_changed = current_cursor_line.get_untracked() != line_1;
+                                                                                            let col_changed = current_cursor_col.get_untracked() != col_0;
+                                                                                            moved_line = line_changed;
+                                                                                            if line_changed {
                                                                                                 current_cursor_line.set(line_1);
+                                                                                            }
+                                                                                            if col_changed {
+                                                                                                current_cursor_col.set(col_0);
+                                                                                            }
+                                                                                            if (line_changed || col_changed)
+                                                                                                && remember_last_session.get_untracked()
+                                                                                                && session_file_sig.with_untracked(Option::is_some)
+                                                                                            {
+                                                                                                let next_seq = session_cursor_save_seq
+                                                                                                    .get_untracked()
+                                                                                                    .wrapping_add(1);
+                                                                                                session_cursor_save_seq.set(next_seq);
+                                                                                                spawn(async move {
+                                                                                                    timer(Duration::from_millis(450)).await;
+                                                                                                    if session_cursor_save_seq.get_untracked() == next_seq {
+                                                                                                        persist_session_state(false);
+                                                                                                    }
+                                                                                                });
                                                                                             }
                                                                                         }
                                                                                         if suppress_editor_sync.get_untracked() {
                                                                                             suppress_editor_sync.set(false);
                                                                                             return;
                                                                                         }
-                                                                                        if let Some(first) = sels.first()
+                                                                                        // Only sync preview scroll when the cursor changes lines AND the target
+                                                                                        // position is outside the currently visible viewport band — prevents
+                                                                                        // the preview from bouncing on every character typed!
+                                                                                        if moved_line
+                                                                                            && let Some(first) = sels.first()
                                                                                             && let Some(tid) = active_tab_id.get_untracked()
                                                                                             && preview_area.with_untracked(|p| {
                                                                                                 p.active_source_id == Some(tid)
@@ -5430,11 +7474,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                         typst_slide_mode.get_untracked(),
                                                                                                     )
                                                                                                 });
-                                                                                                preview_scroll_ref.scroll_to(
-                                                                                                    nsh_core::geometry::point(px(0.0), px(y)),
-                                                                                                    true,
-                                                                                                );
-                                                                                                preview_current_page.set(target.page_index);
+                                                                                                let cur_y = preview_scroll_y.get_untracked();
+                                                                                                let (_, vh) = preview_viewport_size.get_untracked();
+                                                                                                let target_raw_y = y + 80.0;
+                                                                                                let outside_view = target_raw_y < cur_y + 24.0
+                                                                                                    || target_raw_y > cur_y + vh.max(240.0) - 96.0;
+                                                                                                if outside_view && (y - cur_y).abs() > 36.0 {
+                                                                                                    preview_scroll_ref.scroll_to(
+                                                                                                        nsh_core::geometry::point(px(0.0), px(y)),
+                                                                                                        true,
+                                                                                                    );
+                                                                                                    preview_scroll_y.set(y);
+                                                                                                }
+                                                                                                if preview_current_page.get_untracked() != target.page_index {
+                                                                                                    preview_current_page.set(target.page_index);
+                                                                                                }
                                                                                             } else if let Some(sync) = services.with(|s| s.tinymist_sync_for_tab(tid.0)) {
                                                                                                 sync.sync_cursor_to_preview(
                                                                                                     first.head.line as usize,
@@ -5470,15 +7524,43 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 )
                                                                                 .on_completion_request(
                                                                                     move |req: &EditorCompletionRequest| {
-                                                                                        if active_lang.get_untracked().as_str() != "typst" {
+                                                                                        if big_file_status.with_untracked(|b| b.is_big_file) {
                                                                                             return;
                                                                                         }
                                                                                         let src = buffer_text.get_untracked();
+                                                                                        if active_lang.get_untracked().as_str() != "typst" {
+                                                                                            let words = extract_buffer_word_completions(
+                                                                                                &src,
+                                                                                                &req.query,
+                                                                                                24,
+                                                                                            );
+                                                                                            if !words.is_empty() {
+                                                                                                let items: Vec<EditorCompletionItem> = words
+                                                                                                    .into_iter()
+                                                                                                    .map(|w| {
+                                                                                                        let mut ci = EditorCompletionItem::new(w);
+                                                                                                        ci.kind = Some(EditorCompletionKind::Text);
+                                                                                                        ci.detail = Some(SharedString::from("buffer"));
+                                                                                                        ci
+                                                                                                    })
+                                                                                                    .collect();
+                                                                                                editor_completion_open.set(true);
+                                                                                                if let Some(api) = ed_for_comp.api::<EditorApi>() {
+                                                                                                    api.present_completions(req.id, items, Some(false));
+                                                                                                }
+                                                                                            }
+                                                                                            return;
+                                                                                        }
                                                                                         let trigger_ch = req.character.as_deref();
                                                                                         let cursor_byte = utf16_pos_to_byte_offset(
                                                                                             &src,
                                                                                             req.position.line,
                                                                                             req.position.column,
+                                                                                        );
+                                                                                        let is_cmd_ctx = is_typst_command_position(
+                                                                                            &src,
+                                                                                            cursor_byte,
+                                                                                            trigger_ch,
                                                                                         );
                                                                                         let user_snips = svc_comp
                                                                                             .with(|s| s.user_typst_snippets.clone());
@@ -5490,12 +7572,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 cursor_byte,
                                                                                                 &user_snips,
                                                                                             );
-                                                                                        if !instant_items.is_empty() {
-                                                                                            editor_completion_open.set(true);
-                                                                                        }
+                                                                                        editor_completion_open.set(!instant_items.is_empty());
                                                                                         let req_id = req.id;
                                                                                         let pos = req.position;
-                                                                                        let has_lsp = svc_comp.with(|s| s.tinymist_lsp_handle());
+                                                                                        // Only query Tinymist LSP command completions when typing a
+                                                                                        // Typst `#command`, `@ref`, `<label>`, code, or math expression —
+                                                                                        // plain prose uses lightweight buffer text autocomplete only!
+                                                                                        let has_lsp = if is_cmd_ctx {
+                                                                                            svc_comp.with(|s| s.tinymist_lsp_handle())
+                                                                                        } else {
+                                                                                            None
+                                                                                        };
                                                                                         if let Some(api) = ed_for_comp.api::<EditorApi>() {
                                                                                             api.present_completions(
                                                                                                 req_id,
@@ -5551,9 +7638,26 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 "Edited",
                                                                                             );
                                                                                         }
+                                                                                        let ed_anim = ed_for_sel;
+                                                                                        let mode = resolve_motion_mode();
+                                                                                        spawn(async move {
+                                                                                            next_frame().await;
+                                                                                            cursor_rig.sync_from_editor(ed_anim, mode);
+                                                                                        });
                                                                                     },
                                                                                 )
                                                                         },
+                                                                    ))
+                                                                    .child(cursor_rig.overlay_view(
+                                                                        move || {
+                                                                            let c = theme().primary;
+                                                                            if dark_mode.get() {
+                                                                                c.dark
+                                                                            } else {
+                                                                                c.light
+                                                                            }
+                                                                        },
+                                                                        mini_animate_cursor_style,
                                                                     ))
                                                                     .child(when(
                                                                         move || {
@@ -5627,34 +7731,61 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         ))
                                                 },
                                             ))
+                                            // Draggable Left/Right Splitter between Editor and Preview
+                                            .child(when(
+                                                move || {
+                                                    editor_pane_visible() && preview_pane_visible()
+                                                },
+                                                move || {
+                                                    vertical_resize_handle(
+                                                        "preview-resize-handle",
+                                                        "Drag left or right to resize editor and preview",
+                                                        move || {
+                                                            split_drag_start.set(
+                                                                preview_split_ratio.get_untracked(),
+                                                            );
+                                                        },
+                                                        move |dx| {
+                                                            let total = split_row_width
+                                                                .get_untracked()
+                                                                .max(320.0);
+                                                            let start =
+                                                                split_drag_start.get_untracked();
+                                                            let next = (start + dx / total)
+                                                                .clamp(0.20, 0.80);
+                                                            preview_split_ratio.set(next);
+                                                        },
+                                                    )
+                                                },
+                                            ))
                                             // Unified Right-Side Tabbed Preview Area (`Ctrl+K V` / `Ctrl+Shift+V`)
                                             // Supports simultaneous Typst & Markdown preview tabs with 0ms switching.
                                             .child(when(
-                                                move || {
-                                                    !hex_mode.get()
-                                                        && preview_area.with(|p| {
-                                                            let Some(active) = p.active_tab()
-                                                            else {
-                                                                return false;
-                                                            };
-                                                            let hide_md = active.kind
-                                                                == PreviewKind::Markdown
-                                                                && md_mode.get()
-                                                                    == MarkdownViewMode::SourceOnly;
-                                                            let hide_typst = active.kind
-                                                                == PreviewKind::Typst
-                                                                && preview_layout_split.get()
-                                                                    == PreviewLayoutSplit::EditorOnly;
-                                                            !hide_md && !hide_typst
-                                                        })
-                                                },
+                                                preview_pane_visible,
                                                 move || {
                                                     view()
-                                                        .flex_1()
                                                         .min_w(px(0.0))
                                                         .flex_col()
-                                                        .border_l_1()
-                                                        .border_color(move || theme().border)
+                                                        .style_when(editor_pane_visible, move |s| {
+                                                            s.flex_shrink(0.0).w(move || {
+                                                                let total = split_row_width
+                                                                    .get()
+                                                                    .max(480.0);
+                                                                let w = (total
+                                                                    * (1.0
+                                                                        - preview_split_ratio
+                                                                            .get()))
+                                                                .clamp(
+                                                                    220.0,
+                                                                    (total - 220.0).max(220.0),
+                                                                );
+                                                                px(w)
+                                                            })
+                                                        })
+                                                        .style_when(
+                                                            move || !editor_pane_visible(),
+                                                            |s| s.flex_1(),
+                                                        )
                                                         // Active Markdown Preview Body
                                                         .child(when(
                                                             move || {
@@ -5672,6 +7803,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                     preview_md_source,
                                                                     preview_md_prose,
                                                                     md_mode,
+                                                                    typst_zoom,
+                                                                    typst_zoom_f32,
                                                                     move |idx, checked| {
                                                                         let target_id = preview_area
                                                                             .with_untracked(|p| {
@@ -5753,8 +7886,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                             },
                                                         ))
                                                 },
-                                            )),
-                                    )
+                                            ))
+                                    })
                                     // Collapsible Integrated Terminal Bottom Drawer (`Ctrl+\``)
                                     .child(when(
                                         move || terminal_open.get(),
@@ -5799,9 +7932,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                 }),
                                                         )
                                                         .child(view().flex_1())
-                                                        .child(action_button(
+                                                        .child(close_action_button(
                                                             "Close",
-                                                            ButtonVariant::Ghost,
+                                                            "Close Integrated Terminal",
                                                             move || terminal_open.set(false),
                                                         )),
                                                 )
@@ -5819,11 +7952,45 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                 )
                                         },
                                     ))
+                                    // Unified Problems, TODOs & References Drawer (`trouble.nvim` + `todo-comments.nvim`)
+                                    .child(when(
+                                        move || trouble_open.get(),
+                                        move || {
+                                            trouble_drawer_view(
+                                                trouble_items,
+                                                trouble_filter,
+                                                move |item: TroubleItem| {
+                                                    if let Some(fp) = item.file_path {
+                                                        let active_path = wb.with_untracked(|w| {
+                                                            w.active_tab().and_then(|t| match &t.kind {
+                                                                TabKind::File { path: Some(p) } => {
+                                                                    Some(PathBuf::from(p))
+                                                                }
+                                                                _ => None,
+                                                            })
+                                                        });
+                                                        if active_path.as_deref()
+                                                            != Some(fp.as_path())
+                                                            && fp.is_file()
+                                                        {
+                                                            let _ = open_local_path(fp);
+                                                        }
+                                                    }
+                                                    jump_to_line_col(
+                                                        item.line_1based,
+                                                        item.col_1based.saturating_sub(1),
+                                                    );
+                                                },
+                                                refresh_trouble_items,
+                                                move || trouble_open.set(false),
+                                            )
+                                        },
+                                    ))
                             },
                         )),
                 ),
         )
-        // 3. Bottom Status Bar (26px Regular density)
+        // 3. Bottom Status Bar (Lualine-inspired 26px Regular density)
         .child(
             view()
                 .h(px(metrics.status_bar_height))
@@ -5834,6 +8001,104 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .bg(move || theme().sidebar)
                 .border_t_1()
                 .border_color(move || theme().border)
+                // Mode-colored Lualine pill (`VS CODE` / `VIM` / `HYBRID`)
+                .child(
+                    button()
+                        .test_id("lualine-mode-pill")
+                        .accessibility_label("Switch Input Mode (VS Code / Vim-LazyVim / Hybrid)")
+                        .on_press(move || dispatch(CommandId::CycleInputProfile))
+                        .px(px(7.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(move || {
+                            let t = theme();
+                            match input_profile.get() {
+                                InputProfile::StandardVsCode => t.primary,
+                                InputProfile::VimLazyVim => t.color("success").unwrap_or(t.primary),
+                                InputProfile::Hybrid => t.color("warning").unwrap_or(t.primary),
+                            }
+                        })
+                        .hover(|s| s.opacity(0.9))
+                        .child(
+                            text(move || match input_profile.get() {
+                                InputProfile::StandardVsCode => "VS Code",
+                                InputProfile::VimLazyVim => "Vim / LazyVim",
+                                InputProfile::Hybrid => "Hybrid",
+                            })
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(move || theme().primary_foreground),
+                        ),
+                )
+                // Clickable Git Branch + Diff Summary Pill (opens Git Fuzzy Picker)
+                .child(when(
+                    move || git_summary.with(|g| g.branch.is_some()),
+                    move || {
+                        status_pill(
+                            move || {
+                                git_summary.with(|g| {
+                                    let branch = g.branch.as_deref().unwrap_or("HEAD");
+                                    let changes = g.added + g.modified + g.deleted + g.untracked;
+                                    if changes == 0 {
+                                        format!("git:{branch}")
+                                    } else {
+                                        format!(
+                                            "git:{branch} +{} ~{} -{}",
+                                            g.added + g.untracked,
+                                            g.modified,
+                                            g.deleted
+                                        )
+                                    }
+                                })
+                            },
+                            "Open Git Changed Files Fuzzy Picker",
+                            move || dispatch(CommandId::OpenFuzzyPickerGit),
+                        )
+                    },
+                ))
+                // Clickable Problems & TODOs Pill (toggles Trouble bottom drawer)
+                .child(status_pill(
+                    move || {
+                        let todos = buffer_todo_count.get();
+                        let diag_count = trouble_items.with(|list| {
+                            list.iter()
+                                .filter(|i| {
+                                    matches!(
+                                        i.severity,
+                                        TroubleSeverity::Error | TroubleSeverity::Warning
+                                    )
+                                })
+                                .count()
+                        });
+                        if diag_count > 0 && todos > 0 {
+                            format!("Err: {diag_count} · TODOs: {todos}")
+                        } else if diag_count > 0 {
+                            format!("Err: {diag_count}")
+                        } else if todos > 0 {
+                            format!("TODOs: {todos}")
+                        } else {
+                            "Diag: 0".to_owned()
+                        }
+                    },
+                    "Toggle Problems, TODOs & References Drawer (Ctrl+Alt+T)",
+                    move || dispatch(CommandId::ToggleTroubleDrawer),
+                ))
+                // Big-File Auto-Guard Pill (`snacks.bigfile`)
+                .child(when(
+                    move || big_file_status.with(|b| b.is_big_file),
+                    move || pill_badge("BIG FILE"),
+                ))
+                // Zen Focus Dimming Pill (`snacks.dim`)
+                .child(when(
+                    move || focus_dim_enabled.get(),
+                    move || {
+                        status_pill(
+                            "Zen",
+                            "Disable Zen Focus Paragraph Dimming (Alt+Shift+Z)",
+                            move || dispatch(CommandId::ToggleFocusDimMode),
+                        )
+                    },
+                ))
                 .child(status_pill("Break", "Toggle Break Mode (Ctrl+.)", move || {
                     dispatch(CommandId::ToggleBreakMode);
                 }))
@@ -5856,15 +8121,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     }
                 }))
                 .child(status_pill(
-                    move || match input_profile.get() {
-                        InputProfile::StandardVsCode => "VS Code",
-                        InputProfile::VimLazyVim => "Vim / LazyVim",
-                        InputProfile::Hybrid => "Hybrid",
-                    },
-                    "Switch Input Mode (VS Code / Vim-LazyVim / Hybrid)",
-                    move || dispatch(CommandId::CycleInputProfile),
-                ))
-                .child(status_pill(
                     "Term",
                     "Toggle Integrated Terminal (Ctrl+`)",
                     move || dispatch(CommandId::ToggleTerminalDrawer),
@@ -5872,12 +8128,40 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .child(
                     view()
                         .flex_1()
-                        .min_w(px(100.0))
+                        .min_w(px(24.0))
                         .overflow_hidden()
                         .child(
-                            text(move || toast_status.get())
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
+                            text(move || {
+                                let status = toast_status.get();
+                                if git_blame_enabled.get()
+                                    && (status.is_empty()
+                                        || status.as_str() == "Ready"
+                                        || status.as_str() == "Edited")
+                                {
+                                    let line1 = current_cursor_line.get();
+                                    let blame_str = active_git_blame.with(|map| {
+                                        map.get(&line1).map(|b| {
+                                            if b.summary.is_empty() {
+                                                format!(
+                                                    "{} · {} ({})",
+                                                    b.author, b.relative_time, b.commit_short
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{}, {} — {}",
+                                                    b.author, b.relative_time, b.summary
+                                                )
+                                            }
+                                        })
+                                    });
+                                    if let Some(b) = blame_str {
+                                        return SharedString::from(b);
+                                    }
+                                }
+                                status
+                            })
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
                         ),
                 )
                 // Moved from Row (4) -> Bottom Status Bar (5): Typst Live Preview status, Paths & Untile
@@ -5963,6 +8247,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     move || dispatch(CommandId::ToggleWordCountSummary),
                 ))
                 .child(status_pill(
+                    move || {
+                        let ln = current_cursor_line.get();
+                        let col = current_cursor_col.get().saturating_add(1);
+                        let total = doc_metrics.get().lines.max(1);
+                        let pct = ((usize::try_from(ln).unwrap_or(1) * 100) / total).min(100);
+                        format!("Ln {ln}:{col} · {pct}%")
+                    },
+                    "Go to Line / Column (Ctrl+G)",
+                    move || dispatch(CommandId::OpenGoToLine),
+                ))
+                .child(status_pill(
                     move || active_lang.get(),
                     "Change Language Mode (Ctrl+K M)",
                     move || dispatch(CommandId::ChangeLanguageMode),
@@ -5992,39 +8287,47 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || theme().muted_foreground),
                     )
-                    .child(each(
-                        move || wb.with(|w| w.workspaces.clone()),
-                        |ws| ws.id,
-                        move |ws_sig, _idx| {
-                            let id = ws_sig.get_untracked().id;
-                            let cx_s = cx_pop;
-                            button()
-                                .on_press(move || {
-                                    cx_s.wb.update(|w| w.switch_workspace(id));
-                                    sync_active_tab_into_signals(&cx_s);
-                                    ws_popover_open.set(false);
-                                })
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .hover(|s| s.bg(move || theme().accent))
-                                .child(pill_badge(move || ws_sig.get().badge))
-                                .child(
-                                    text(move || ws_sig.get().name)
-                                        .text_xs()
-                                        .text_color(move || theme().popover_foreground),
-                                )
-                                .child(view().flex_1())
-                                .child(
-                                    text(move || wb.with(|w| w.workspace_tab_count(id).to_string()))
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                        },
-                    ))
+                    .child(
+                        scroll()
+                            .smooth_wheel(true)
+                            .w_full()
+                            .max_h(px(260.0))
+                            .child(view().flex_col().gap_1().pr(px(8.0)).child(each(
+                                move || wb.with(|w| w.workspaces.clone()),
+                                |ws| ws.id,
+                                move |ws_sig, _idx| {
+                                    let id = ws_sig.get_untracked().id;
+                                    let cx_s = cx_pop;
+                                    button()
+                                        .on_press(move || {
+                                            cx_s.wb.update(|w| w.switch_workspace(id));
+                                            sync_active_tab_into_signals(&cx_s);
+                                            ws_popover_open.set(false);
+                                        })
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .child(pill_badge(move || ws_sig.get().badge))
+                                        .child(
+                                            text(move || ws_sig.get().name)
+                                                .text_xs()
+                                                .text_color(move || theme().popover_foreground),
+                                        )
+                                        .child(view().flex_1())
+                                        .child(
+                                            text(move || {
+                                                wb.with(|w| w.workspace_tab_count(id).to_string())
+                                            })
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground),
+                                        )
+                                },
+                            ))),
+                    )
                     .child(action_button("+ New Workspace", ButtonVariant::Secondary, move || {
                         dispatch(CommandId::NewWorkspace);
                     }))
@@ -6138,6 +8441,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         .child(when(
             move || quick_open.get(),
             move || {
+                let quick_motion = modal_enter_motion(resolve_motion_mode());
                 view()
                     .absolute()
                     .top(px(72.0))
@@ -6146,6 +8450,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .items_center()
                     .child(
                         view()
+                            .bind_motion(&quick_motion)
                             .w(px(560.0))
                             .rounded(px(12.0))
                             .bg(move || theme().popover)
@@ -6185,6 +8490,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                 dispatch(first.id);
                                             }
                                         },
+                                    ))
+                                    .child(close_x_button(
+                                        "Close Quick Commands (Esc)",
+                                        22.0,
+                                        12.0,
+                                        5.0,
+                                        move || quick_open.set(false),
                                     )),
                             )
                             .child(when(
@@ -6212,45 +8524,57 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                         )
                                 },
                             ))
-                            .child(view().p_2().gap_1().child(each(
-                                move || {
-                                    filter_commands(&quick_query.get())
-                                        .into_iter()
-                                        .take(9)
-                                        .collect::<Vec<_>>()
-                                },
-                                |cmd| cmd.title,
-                                move |cmd, _idx| {
-                                    let cmd_id = cmd.get_untracked().id;
-                                    button()
-                                        .on_press(move || {
-                                            quick_open.set(false);
-                                            dispatch(cmd_id);
-                                        })
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .child(
-                                            text(move || cmd.get().category)
-                                                .text_xs()
-                                                .text_color(move || theme().muted_foreground),
-                                        )
-                                        .child(
-                                            text(move || cmd.get().title)
-                                                .text_sm()
-                                                .text_color(move || theme().popover_foreground),
-                                        )
-                                        .child(view().flex_1())
-                                        .child(when(
-                                            move || !cmd.get().shortcut.is_empty(),
-                                            move || keycap(move || cmd.get().shortcut),
-                                        ))
-                                },
-                            ))),
+                            .child(
+                                scroll()
+                                    .smooth_wheel(true)
+                                    .w_full()
+                                    .max_h(px(340.0))
+                                    .child(view().flex_col().p_2().pr(px(12.0)).gap_1().child(
+                                        each(
+                                            move || {
+                                                filter_commands(&quick_query.get())
+                                                    .into_iter()
+                                                    .take(40)
+                                                    .collect::<Vec<_>>()
+                                            },
+                                            |cmd| cmd.title,
+                                            move |cmd, _idx| {
+                                                let cmd_id = cmd.get_untracked().id;
+                                                button()
+                                                    .on_press(move || {
+                                                        quick_open.set(false);
+                                                        dispatch(cmd_id);
+                                                    })
+                                                    .px(px(10.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .child(
+                                                        text(move || cmd.get().category)
+                                                            .text_xs()
+                                                            .text_color(move || {
+                                                                theme().muted_foreground
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        text(move || cmd.get().title)
+                                                            .text_sm()
+                                                            .text_color(move || {
+                                                                theme().popover_foreground
+                                                            }),
+                                                    )
+                                                    .child(view().flex_1())
+                                                    .child(when(
+                                                        move || !cmd.get().shortcut.is_empty(),
+                                                        move || keycap(move || cmd.get().shortcut),
+                                                    ))
+                                            },
+                                        ),
+                                    )),
+                            ),
                     )
             },
         ))
@@ -6348,6 +8672,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     move || dispatch(CommandId::DecreaseTypstIconSize),
                     move || dispatch(CommandId::ResetTypstIconSize),
                     move || dispatch(CommandId::IncreaseTypstIconSize),
+                    move |size_px: u16| {
+                        let saved = services.with_mut(|mut s| s.save_typst_icon_size(size_px));
+                        typst_icon_size_px.set(saved);
+                        toast_status.set(SharedString::from(format!(
+                            "Toolbar & sidebar icon size: {saved}px"
+                        )));
+                    },
                     save_toolchain_paths,
                     auto_detect_toolchain_paths,
                     move || settings_open.set(false),
@@ -6631,6 +8962,206 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 )
             },
         ))
+        // 7a5b. Flash Jump Floating Overlay Bar (`flash.nvim`, `Alt+J`)
+        .child(when(
+            move || flash_state.with(|f| f.active),
+            move || {
+                let flash_motion = modal_enter_motion(resolve_motion_mode());
+                effect(move || {
+                    let q = flash_query.get();
+                    let cur0 = current_cursor_line.get_untracked().saturating_sub(1);
+                    let vis_start = cur0.saturating_sub(40);
+                    let vis_end = cur0.saturating_add(60);
+                    let src = buffer_text.get_untracked();
+                    flash_state.update(|st| {
+                        st.query = q;
+                        st.update_matches(&src, vis_start, vis_end);
+                    });
+                });
+                view()
+                    .bind_motion(&flash_motion)
+                    .test_id("flash-jump-bar")
+                    .absolute()
+                    .top(px(metrics.title_bar_height + 44.0))
+                    .right(px(24.0))
+                    .w(px(340.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(move || theme().popover)
+                    .border_1()
+                    .border_color(move || theme().primary)
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon_view(Icon::Zap, 13.0))
+                            .child(
+                                text("Flash Jump")
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                            .child(pill_badge(move || {
+                                flash_state.with(|f| format!("{} hits", f.matches.len()))
+                            }))
+                            .child(view().flex_1())
+                            .child(close_action_button(
+                                "Esc",
+                                "Close Flash Jump (Esc)",
+                                move || {
+                                    flash_state.update(FlashJumpState::close);
+                                    flash_query.set(String::new());
+                                },
+                            )),
+                    )
+                    .child(
+                        view()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().input)
+                            .bg(move || theme().background)
+                            .child(search_input_with_focus(
+                                "Type jump target (Enter = first hit)...",
+                                flash_query,
+                                true,
+                                move |_: &str| {
+                                    let first =
+                                        flash_state.with_untracked(|f| f.matches.first().copied());
+                                    if let Some(m) = first {
+                                        flash_state.update(FlashJumpState::close);
+                                        flash_query.set(String::new());
+                                        jump_to_line_col(m.line.saturating_add(1), m.col_utf16);
+                                        toast_status.set(SharedString::from(format!(
+                                            "Flash jumped to line {}",
+                                            m.line.saturating_add(1)
+                                        )));
+                                    }
+                                },
+                            )),
+                    )
+                    .child(when(
+                        move || flash_state.with(|f| !f.matches.is_empty()),
+                        move || {
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(each(
+                                    move || {
+                                        flash_state.with(|f| {
+                                            f.matches.iter().take(12).copied().collect::<Vec<_>>()
+                                        })
+                                    },
+                                    |m| format!("{}:{}:{}", m.label, m.line, m.col_utf16),
+                                    move |m_sig, _| {
+                                        let m = m_sig.get_untracked();
+                                        let lbl = format!(
+                                            "[{}] L{}",
+                                            m.label.to_ascii_uppercase(),
+                                            m.line.saturating_add(1)
+                                        );
+                                        button()
+                                            .accessibility_label(format!(
+                                                "Jump to Flash match {} on line {}",
+                                                m.label,
+                                                m.line.saturating_add(1)
+                                            ))
+                                            .on_press(move || {
+                                                flash_state.update(FlashJumpState::close);
+                                                flash_query.set(String::new());
+                                                jump_to_line_col(
+                                                    m.line.saturating_add(1),
+                                                    m.col_utf16,
+                                                );
+                                                toast_status.set(SharedString::from(format!(
+                                                    "Flash jumped to line {}",
+                                                    m.line.saturating_add(1)
+                                                )));
+                                            })
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(move || theme().primary)
+                                            .hover(|s| s.opacity(0.88))
+                                            .child(
+                                                text(lbl)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(move || theme().primary_foreground),
+                                            )
+                                    },
+                                ))
+                        },
+                    ))
+            },
+        ))
+        // 7a5c. Split-Preview Fuzzy Picker Modal (`telescope.nvim` / `fzf-lua` / `snacks.picker`, `Alt+P`)
+        .child(when(
+            move || fuzzy_picker.with(|f| f.open),
+            move || {
+                let cx_picker = panel_cx;
+                fuzzy_picker_modal_view(
+                    fuzzy_picker,
+                    fuzzy_picker_query,
+                    move |tab: FuzzyPickerTab| {
+                        let q = fuzzy_picker.with_untracked(|s| s.query.clone());
+                        populate_fuzzy_picker(tab, q);
+                    },
+                    move |q: String| {
+                        let tab = fuzzy_picker.with_untracked(|s| s.tab);
+                        populate_fuzzy_picker(tab, q);
+                    },
+                    update_fuzzy_picker_preview,
+                    move |entry: FuzzyPickerEntry| {
+                        fuzzy_picker.update(|s| s.open = false);
+                        home_open.set(false);
+                        hex_mode.set(false);
+                        if let Some(tid) = entry.tab_id {
+                            activate_tab_in_context(&cx_picker, TabId(tid));
+                        } else if let Some(fp) = entry.file_path {
+                            let _ = open_local_path(fp);
+                        }
+                        if entry.line_1based > 0 {
+                            jump_to_line_col(
+                                u32::try_from(entry.line_1based).unwrap_or(1),
+                                0,
+                            );
+                        }
+                    },
+                    move || fuzzy_picker.update(|s| s.open = false),
+                )
+            },
+        ))
+        // 7a5d. Workspace Search & Replace Modal (`grug-far.nvim`, `Ctrl+Shift+R`)
+        .child(when(
+            move || grug_far.with(|g| g.open),
+            move || {
+                grug_far_modal_view(
+                    grug_far,
+                    grug_find_pattern,
+                    grug_replace_with,
+                    grug_include_globs,
+                    grug_exclude_globs,
+                    run_grug_far_preview,
+                    run_grug_far_apply,
+                    move |path: PathBuf, line_1based: usize| {
+                        grug_far.update(|g| g.open = false);
+                        home_open.set(false);
+                        hex_mode.set(false);
+                        if path.is_file() {
+                            let _ = open_local_path(path);
+                        }
+                        if line_1based > 0 {
+                            jump_to_line_col(u32::try_from(line_1based).unwrap_or(1), 0);
+                        }
+                    },
+                    move || grug_far.update(|g| g.open = false),
+                )
+            },
+        ))
         // 7a6. Detached Pop-Out Typst Preview Window (Multi-Monitor Support)
         .child(
             desktop_window()
@@ -6765,9 +9296,11 @@ fn rail_button(
     active: Signal<Option<SidePanel>>,
     panel: SidePanel,
     icon: Icon,
+    icon_size_px: Signal<u16>,
 ) -> impl IntoElement {
-    rail_icon_button(
+    rail_icon_button_sized(
         icon,
+        move || f32::from(icon_size_px.get()).clamp(14.0, 32.0),
         panel.label(),
         move || active.get() == Some(panel),
         move || {
@@ -6829,6 +9362,51 @@ fn map_lsp_completion_kind(kind: &str) -> EditorCompletionKind {
     }
 }
 
+/// Returns `true` when `cursor_byte` is inside an explicit Typst command (`#xxx`), reference
+/// (`@ref`), label (`<lbl>`), field access (`.`), Typst code expression (`#set ...`, `#{ ... }`),
+/// or math block (`$...$`), as opposed to normal prose text in Markup mode.
+fn is_typst_command_position(source: &str, cursor_byte: usize, trigger: Option<&str>) -> bool {
+    if matches!(trigger, Some("#" | "@" | "<" | ".")) {
+        return true;
+    }
+    let cursor_ctx = detect_typst_context(source, cursor_byte);
+    if matches!(
+        cursor_ctx,
+        TypstCursorContext::Code | TypstCursorContext::MathInline | TypstCursorContext::MathDisplay
+    ) {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    let mut start = cursor_byte.min(bytes.len());
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    start > 0 && matches!(bytes[start - 1], b'#' | b'@' | b'<')
+}
+
+/// Returns `true` when hovering `byte_offset` in a Typst buffer targets a Typst command (`#xxx`),
+/// reference (`@ref`), label (`<lbl>`), or identifier inside Typst code/math mode—never normal
+/// prose words in Markup mode.
+fn is_typst_hover_command_target(source: &str, byte_offset: usize) -> bool {
+    let (start, end) = typst_word_bounds_around_byte(source, byte_offset);
+    if start == end {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    if start > 0 && matches!(bytes[start - 1], b'#' | b'@' | b'<') {
+        return true;
+    }
+    matches!(
+        detect_typst_context(source, byte_offset),
+        TypstCursorContext::Code | TypstCursorContext::MathInline | TypstCursorContext::MathDisplay
+    )
+}
+
 fn build_typst_editor_completions(
     query: &str,
     trigger: Option<&str>,
@@ -6836,6 +9414,22 @@ fn build_typst_editor_completions(
     cursor_byte: usize,
     user_snippets: &[OwnedTypstSnippet],
 ) -> Vec<EditorCompletionItem> {
+    // When typing normal prose in Typst Markup (no `#xxx`, `@ref`, `<lbl>`, code, or `$math$`),
+    // offer lightweight plain-text buffer word autocomplete only—never Typst command documentation!
+    if !is_typst_command_position(source, cursor_byte, trigger) {
+        if query.chars().count() < 2 {
+            return Vec::new();
+        }
+        return extract_buffer_word_completions(source, query, 16)
+            .into_iter()
+            .map(|w| {
+                let mut ci = EditorCompletionItem::new(w);
+                ci.kind = Some(EditorCompletionKind::Text);
+                ci
+            })
+            .collect();
+    }
+
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -6867,11 +9461,20 @@ fn build_typst_editor_completions(
         }
     }
 
-    // 2. Context-aware TypstSnippets & workspace `.code-snippets` via NSH 0.8.0 native
+    // 2. Context-aware TypstSnippets & workspace `.code-snippets` via NSH native
     //    `EditorCompletionKind::Snippet` expansion with Tab/Shift+Tab placeholder walking.
     let trimmed = query.trim_start_matches('#');
     let cursor_ctx = detect_typst_context(source, cursor_byte);
-    for snippet in match_typst_snippets(trimmed, cursor_ctx, user_snippets, 12) {
+    let mut matched_snippets = match_typst_snippets(trimmed, cursor_ctx, user_snippets, 12);
+    if cursor_ctx == TypstCursorContext::Code && matched_snippets.len() < 12 {
+        matched_snippets.extend(match_typst_snippets(
+            trimmed,
+            TypstCursorContext::Markup,
+            user_snippets,
+            12 - matched_snippets.len(),
+        ));
+    }
+    for snippet in matched_snippets {
         let Some(primary_trigger) = snippet.triggers.first() else {
             continue;
         };
@@ -7023,7 +9626,7 @@ fn byte_offset_to_utf16_pos(text: &str, target_byte: usize) -> EditorPosition {
     EditorPosition::new(line, col_u16)
 }
 
-fn extract_word_around_byte(text: &str, byte_offset: usize) -> String {
+fn typst_word_bounds_around_byte(text: &str, byte_offset: usize) -> (usize, usize) {
     let bytes = text.as_bytes();
     let clamped = byte_offset.min(bytes.len());
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.';
@@ -7035,23 +9638,42 @@ fn extract_word_around_byte(text: &str, byte_offset: usize) -> String {
     while end < bytes.len() && is_ident(bytes[end]) {
         end += 1;
     }
+    (start, end)
+}
+
+fn extract_word_around_byte(text: &str, byte_offset: usize) -> String {
+    let (start, end) = typst_word_bounds_around_byte(text, byte_offset);
     text.get(start..end).unwrap_or("").to_owned()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_typst_editor_decorations(
-    source: &str,
-    active_lang: &str,
+struct EditorDecorationContext<'a> {
+    source: &'a str,
+    active_lang: &'a str,
     conceal_enabled: bool,
-    conceal_mode_str: &str,
-    caret_lines: &[u32],
-    review_comments: &[ReviewComment],
-    inlay_hints: &[LspInlayHint],
-    semantic_tokens: &[LspSemanticToken],
-) -> Vec<EditorDecoration> {
+    conceal_mode_str: &'a str,
+    caret_lines: &'a [u32],
+    review_comments: &'a [ReviewComment],
+    inlay_hints: &'a [LspInlayHint],
+    semantic_tokens: &'a [LspSemanticToken],
+    git_hunks: &'a [GutterHunk],
+    flash_matches: &'a [ecclesia_modal::FlashMatch],
+    focus_dim_enabled: bool,
+    big_file: bool,
+    cursor_line0: u32,
+}
+
+fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDecoration> {
+    let source = ctx.source;
+    let active_lang = ctx.active_lang;
+    let conceal_enabled = ctx.conceal_enabled;
+    let conceal_mode_str = ctx.conceal_mode_str;
+    let caret_lines = ctx.caret_lines;
+    let review_comments = ctx.review_comments;
+    let inlay_hints = ctx.inlay_hints;
+    let semantic_tokens = ctx.semantic_tokens;
     let mut out = Vec::new();
 
-    if active_lang == "typst" && source.len() <= 250_000 {
+    if !ctx.big_file && active_lang == "typst" && source.len() <= 250_000 {
         if conceal_enabled {
             let mode = match conceal_mode_str.trim().to_ascii_lowercase().as_str() {
                 "off" => MathConcealMode::Off,
@@ -7167,6 +9789,122 @@ fn build_typst_editor_decorations(
         let mut gutter = EditorGutterMark::default();
         gutter.class = Some(SharedString::from("bg-amber-400"));
         dec.gutter = Some(gutter);
+        out.push(dec);
+    }
+
+    // Live Git gutter diff bars (`gitsigns.nvim`)
+    for hunk in ctx.git_hunks.iter().take(400) {
+        let mut dec = EditorDecoration::default();
+        let mut gutter = EditorGutterMark::default();
+        match hunk.kind {
+            HunkKind::Added => {
+                let end_line = hunk.after_end.saturating_sub(1).max(hunk.after_start);
+                dec.range = EditorRange::new(
+                    EditorPosition::new(hunk.after_start, 0),
+                    EditorPosition::new(end_line, 0),
+                );
+                gutter.placement = EditorGutterPlacement::Lines;
+                gutter.class = Some(SharedString::from("bg-emerald-500"));
+            }
+            HunkKind::Modified => {
+                let end_line = hunk.after_end.saturating_sub(1).max(hunk.after_start);
+                dec.range = EditorRange::new(
+                    EditorPosition::new(hunk.after_start, 0),
+                    EditorPosition::new(end_line, 0),
+                );
+                gutter.placement = EditorGutterPlacement::Lines;
+                gutter.class = Some(SharedString::from("bg-sky-500"));
+            }
+            HunkKind::Deleted => {
+                dec.range = EditorRange::new(
+                    EditorPosition::new(hunk.after_start, 0),
+                    EditorPosition::new(hunk.after_start, 0),
+                );
+                gutter.placement = EditorGutterPlacement::Before;
+                gutter.class = Some(SharedString::from("bg-rose-500"));
+            }
+        }
+        dec.gutter = Some(gutter);
+        out.push(dec);
+    }
+
+    if !ctx.big_file {
+        // Inline `TODO`/`FIXME`/`HACK`/`WARN`/`PERF`/`NOTE` highlights (`todo-comments.nvim`)
+        for todo in scan_buffer_todos(source).into_iter().take(200) {
+            let tag_len = u32::try_from(todo.tag_byte_end.saturating_sub(todo.byte_start))
+                .unwrap_or(4)
+                .max(1);
+            let mut dec = EditorDecoration::default();
+            dec.range = EditorRange::new(
+                EditorPosition::new(todo.line, todo.col),
+                EditorPosition::new(todo.line, todo.col.saturating_add(tag_len)),
+            );
+            let cls = match todo.kind {
+                TodoKind::Fixme => "bg-rose-500/25 text-rose-400 font-bold rounded-sm",
+                TodoKind::Warn => "bg-amber-500/25 text-amber-400 font-bold rounded-sm",
+                TodoKind::Hack => "bg-orange-500/25 text-orange-400 font-bold rounded-sm",
+                TodoKind::Todo => "bg-sky-500/25 text-sky-400 font-bold rounded-sm",
+                TodoKind::Perf => "bg-purple-500/25 text-purple-400 font-bold rounded-sm",
+                TodoKind::Note => "bg-emerald-500/25 text-emerald-400 font-bold rounded-sm",
+            };
+            dec.class = Some(SharedString::from(cls));
+            out.push(dec);
+        }
+
+        // Active indentation scope highlight (`snacks.scope`)
+        if let Some(scope) = compute_active_indent_scope(source, ctx.cursor_line0)
+            && scope.end_line > scope.start_line
+            && scope.end_line.saturating_sub(scope.start_line) <= 200
+        {
+            let mut dec = EditorDecoration::default();
+            dec.range = EditorRange::new(
+                EditorPosition::new(scope.start_line, 0),
+                EditorPosition::new(scope.end_line, 0),
+            );
+            dec.line_class = Some(SharedString::from("bg-current/5"));
+            out.push(dec);
+        }
+
+        // Zen / Focus paragraph dimming (`snacks.dim`)
+        if ctx.focus_dim_enabled {
+            let (p_start, p_end) = compute_focus_paragraph_range(source, ctx.cursor_line0);
+            let lines_vec: Vec<&str> = source.lines().collect();
+            let total_lines = u32::try_from(lines_vec.len()).unwrap_or(0);
+            let win_start = ctx.cursor_line0.saturating_sub(100);
+            let win_end = ctx.cursor_line0.saturating_add(100).min(total_lines);
+            for line_idx in win_start..win_end {
+                if line_idx >= p_start && line_idx <= p_end {
+                    continue;
+                }
+                let Some(line_str) = lines_vec.get(line_idx as usize) else {
+                    continue;
+                };
+                let line_u16 = u32::try_from(line_str.encode_utf16().count()).unwrap_or(0);
+                if line_u16 == 0 {
+                    continue;
+                }
+                let mut dec = EditorDecoration::default();
+                dec.range = EditorRange::new(
+                    EditorPosition::new(line_idx, 0),
+                    EditorPosition::new(line_idx, line_u16),
+                );
+                dec.class = Some(SharedString::from("opacity-35"));
+                out.push(dec);
+            }
+        }
+    }
+
+    // Inline `flash.nvim` jump labels
+    for m in ctx.flash_matches.iter().take(64) {
+        let mut dec = EditorDecoration::default();
+        dec.range = EditorRange::new(
+            EditorPosition::new(m.line, m.col_utf16),
+            EditorPosition::new(m.line, m.col_utf16.saturating_add(1)),
+        );
+        dec.label = Some(SharedString::from(m.label.to_ascii_uppercase().to_string()));
+        dec.label_class = Some(SharedString::from(
+            "bg-amber-400 text-black font-bold rounded px-1",
+        ));
         out.push(dec);
     }
 
@@ -7423,11 +10161,11 @@ mod tests {
 
     #[test]
     fn exposes_nsh_080_native_typst_snippet_completions_with_tabstop_placeholders() {
-        let markup_items = build_typst_editor_completions("eq", None, "eq", 2, &[]);
+        let markup_items = build_typst_editor_completions("eq", Some("#"), "#eq", 3, &[]);
         let eq = markup_items
             .iter()
             .find(|item| item.kind == Some(EditorCompletionKind::Snippet))
-            .expect("expected at least one native NSH 0.8.0 snippet completion for `eq`");
+            .expect("expected at least one native NSH 0.8.0 snippet completion for `#eq`");
         let body = eq.insert_text.as_deref().unwrap_or("");
         assert!(
             body.contains("$1") || body.contains("${1"),
@@ -7464,8 +10202,21 @@ mod tests {
             modifiers: 0,
         }];
         // Caret on line 1 so line 0 inlay hint renders cleanly while line 1 reveals raw text.
-        let decs =
-            build_typst_editor_decorations(src, "typst", false, "off", &[1], &[], &hints, &sem);
+        let decs = build_editor_decorations(&EditorDecorationContext {
+            source: src,
+            active_lang: "typst",
+            conceal_enabled: false,
+            conceal_mode_str: "off",
+            caret_lines: &[1],
+            review_comments: &[],
+            inlay_hints: &hints,
+            semantic_tokens: &sem,
+            git_hunks: &[],
+            flash_matches: &[],
+            focus_dim_enabled: false,
+            big_file: false,
+            cursor_line0: 1,
+        });
         assert!(
             decs.iter()
                 .any(|d| d.token == Some(EditorToken::Title) && d.range.start.line == 1),
@@ -7482,6 +10233,158 @@ mod tests {
             decs.iter()
                 .any(|d| d.class.as_deref().is_some_and(|c| c.contains("#2563eb"))),
             "expected clickable color swatch decoration"
+        );
+    }
+
+    #[test]
+    fn lazyvim_editor_decorations_emit_git_hunks_todos_dim_flash_and_respect_big_file_guard() {
+        let src = "fn alpha() {\n    // TODO: refactor pipeline\n    let x = 1;\n}\n\nfn beta() {\n    // FIXME: edge case\n}\n";
+        let hunks = vec![
+            GutterHunk {
+                kind: HunkKind::Added,
+                before_start: 0,
+                before_end: 0,
+                after_start: 1,
+                after_end: 3,
+            },
+            GutterHunk {
+                kind: HunkKind::Deleted,
+                before_start: 4,
+                before_end: 5,
+                after_start: 5,
+                after_end: 5,
+            },
+        ];
+        let flash = vec![ecclesia_modal::FlashMatch {
+            label: 'a',
+            line: 5,
+            col_utf16: 3,
+            byte_start: 0,
+            byte_end: 4,
+        }];
+        let decs = build_editor_decorations(&EditorDecorationContext {
+            source: src,
+            active_lang: "rust",
+            conceal_enabled: false,
+            conceal_mode_str: "off",
+            caret_lines: &[1],
+            review_comments: &[],
+            inlay_hints: &[],
+            semantic_tokens: &[],
+            git_hunks: &hunks,
+            flash_matches: &flash,
+            focus_dim_enabled: true,
+            big_file: false,
+            cursor_line0: 1,
+        });
+        assert!(
+            decs.iter().any(|d| {
+                d.gutter
+                    .as_ref()
+                    .and_then(|g| g.class.as_deref())
+                    .is_some_and(|c| c.contains("emerald"))
+            }),
+            "expected green Git Added gutter mark"
+        );
+        assert!(
+            decs.iter().any(|d| {
+                d.gutter
+                    .as_ref()
+                    .is_some_and(|g| g.placement == EditorGutterPlacement::Before)
+            }),
+            "expected red Git Deleted boundary gutter mark"
+        );
+        assert!(
+            decs.iter()
+                .any(|d| d.class.as_deref().is_some_and(|c| c.contains("sky-400"))),
+            "expected inline TODO highlight decoration"
+        );
+        assert!(
+            decs.iter()
+                .any(|d| d.class.as_deref() == Some("opacity-35") && d.range.start.line >= 5),
+            "expected Zen focus dimming outside active paragraph"
+        );
+        assert!(
+            decs.iter()
+                .any(|d| d.label.as_deref() == Some("A") && d.range.start.line == 5),
+            "expected Flash jump uppercase label decoration"
+        );
+
+        // Big-file auto-guard disables heavy TODO/scope/dim passes while preserving Git gutter & Flash.
+        let big_decs = build_editor_decorations(&EditorDecorationContext {
+            source: src,
+            active_lang: "rust",
+            conceal_enabled: false,
+            conceal_mode_str: "off",
+            caret_lines: &[1],
+            review_comments: &[],
+            inlay_hints: &[],
+            semantic_tokens: &[],
+            git_hunks: &hunks,
+            flash_matches: &[],
+            focus_dim_enabled: true,
+            big_file: true,
+            cursor_line0: 1,
+        });
+        assert!(
+            !big_decs
+                .iter()
+                .any(|d| d.class.as_deref() == Some("opacity-35")),
+            "big-file guard should skip focus dimming"
+        );
+        assert!(
+            !big_decs
+                .iter()
+                .any(|d| d.class.as_deref().is_some_and(|c| c.contains("sky-400"))),
+            "big-file guard should skip TODO highlight scanning"
+        );
+    }
+
+    #[test]
+    fn typst_hover_and_completions_scope_docs_to_hash_commands_and_use_plain_text_for_prose() {
+        let doc = "= Introduction\n\nThe table on this page describes theology and tabulation.\n#table(columns: 2)[A][B]\n#set page(paper: \"a4\")\n$alpha + beta$\n";
+
+        // 1. Hovering normal prose words ("table", "page") must NOT trigger Typst doc hover.
+        let prose_table = doc.find("The table").expect("prose table") + 5;
+        let prose_page = doc.find("this page").expect("prose page") + 6;
+        assert!(
+            !is_typst_hover_command_target(doc, prose_table),
+            "plain prose 'table' must not trigger Typst documentation hover"
+        );
+        assert!(
+            !is_typst_hover_command_target(doc, prose_page),
+            "plain prose 'page' must not trigger Typst documentation hover"
+        );
+
+        // 2. Hovering `#table`, `#set`, code args (`paper`), or math (`alpha`) MUST trigger doc hover.
+        let hash_table = doc.find("#table").expect("#table") + 2;
+        let code_paper = doc.find("paper:").expect("code arg") + 2;
+        let math_alpha = doc.find("alpha").expect("math symbol") + 2;
+        assert!(is_typst_hover_command_target(doc, hash_table));
+        assert!(is_typst_hover_command_target(doc, code_paper));
+        assert!(is_typst_hover_command_target(doc, math_alpha));
+
+        // 3. Typing normal prose ("tab") gives normal plain-text autocomplete only (no doc hover).
+        let prose_cursor = doc.find("tabulation").expect("prose cursor") + 3;
+        let prose_items = build_typst_editor_completions("tab", None, doc, prose_cursor, &[]);
+        assert!(
+            prose_items
+                .iter()
+                .all(|i| i.kind == Some(EditorCompletionKind::Text) && i.documentation.is_none()),
+            "normal prose typing should only offer lightweight plain-text autocomplete without docs: {prose_items:?}"
+        );
+        // Single-char typing in prose should stay quiet (no popup spam).
+        let single_char_items = build_typst_editor_completions("t", None, doc, prose_cursor, &[]);
+        assert!(single_char_items.is_empty());
+
+        // 4. Typing `#tab` gives Typst command completions WITH documentation!
+        let cmd_src = "Intro\n#tab";
+        let cmd_items = build_typst_editor_completions("tab", None, cmd_src, cmd_src.len(), &[]);
+        assert!(
+            cmd_items
+                .iter()
+                .any(|i| i.label.contains("table") && i.documentation.is_some()),
+            "typing #tab must surface Typst command completions with documentation: {cmd_items:?}"
         );
     }
 }

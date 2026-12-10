@@ -1,8 +1,9 @@
 //! Interactive drawers for all 10 built-in Vivaldi-inspired Side Panels wired to real backend crates.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use ecclesia_git::GitFileBadge;
 use ecclesia_modal::InputProfile;
 use ecclesia_search::{
     HashAlgo, SearchMode, SearchOptions, SpellIssue, compute_hash, find_matches,
@@ -13,7 +14,8 @@ use ecclesia_syntax::{
 use ecclesia_text::Rope;
 use ecclesia_typst::TinymistLockDatabase;
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button, pill_badge, search_input, sidebar_button,
+    ButtonVariant, action_button, bar_tooltip, close_hover_red, close_x_button, pill_badge,
+    search_input, sidebar_button,
 };
 use ecclesia_ui::icons::{Icon, icon_view};
 use nsh_base::{button, input, theme};
@@ -55,6 +57,7 @@ pub(crate) struct PanelContext {
     pub spell_check_enabled: Signal<bool>,
     pub spell_rev: Signal<u64>,
     pub active_asset_preview: Signal<Option<AssetPreviewInfo>>,
+    pub git_file_badges: Signal<HashMap<PathBuf, GitFileBadge>>,
     pub typst_studio: TypstStudioContext,
 }
 
@@ -62,7 +65,7 @@ pub(crate) struct PanelContext {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn side_panel_drawer(
     cx: PanelContext,
-    width_px: f32,
+    width_px: Signal<f32>,
     dispatch: impl Fn(CommandId) + Copy + 'static,
     on_apply_buffer: impl Fn(String, &'static str) + Copy + 'static,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
@@ -78,7 +81,7 @@ pub(crate) fn side_panel_drawer(
     let is_floating = move || cx.wb.with(|w| w.panel_behavior == PanelBehavior::Floating);
 
     view()
-        .w(px(width_px))
+        .w(move || px(width_px.get()))
         .flex_col()
         .bg(move || theme().sidebar)
         .border_r_1()
@@ -353,6 +356,7 @@ fn explorer_panel(
                             }
                         })
                         .accessibility_label("New File in Workspace")
+                        .tooltip(bar_tooltip("Create a new file in the workspace"))
                         .selected(move || new_file_open.get())
                         .px(px(6.0))
                         .py(px(3.0))
@@ -408,19 +412,16 @@ fn explorer_panel(
                         ButtonVariant::Primary,
                         submit_new_file,
                     ))
-                    .child(
-                        button()
-                            .on_press(move || {
-                                new_file_open.set(false);
-                                new_file_name.set(String::new());
-                            })
-                            .accessibility_label("Cancel New File")
-                            .px(px(5.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(move || theme().accent))
-                            .child(icon_view(Icon::Close, 11.0)),
-                    )
+                    .child(close_x_button(
+                        "Cancel New File",
+                        20.0,
+                        11.0,
+                        4.0,
+                        move || {
+                            new_file_open.set(false);
+                            new_file_name.set(String::new());
+                        },
+                    ))
             },
         ))
         .child(sidebar_button(
@@ -448,6 +449,9 @@ fn explorer_panel(
                 let indent_px = 8.0 + (row.depth as f32) * 12.0;
                 let path_for_click = row.path.clone();
                 let path_for_main_badge = row.path.clone();
+                let path_for_git_badge = row.path.clone();
+                let path_for_git_badge_code = row.path.clone();
+                let path_for_git_badge_color = row.path.clone();
                 let path_for_pin_selected = row.path.clone();
                 let path_for_pin_click = row.path.clone();
                 let path_for_rename_check = row.path.clone();
@@ -539,7 +543,57 @@ fn explorer_panel(
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(move || theme().primary_foreground),
                             )
-                    }));
+                    }))
+                    .child(when(
+                        move || {
+                            !is_dir
+                                && cx_open
+                                    .git_file_badges
+                                    .with(|m| m.contains_key(&path_for_git_badge))
+                        },
+                        move || {
+                            let path_code = path_for_git_badge_code.clone();
+                            let path_color = path_for_git_badge_color.clone();
+                            view()
+                                .px(px(4.0))
+                                .py(px(0.5))
+                                .rounded(px(3.0))
+                                .bg(move || theme().muted)
+                                .flex_shrink(0.0)
+                                .child(
+                                    text(move || {
+                                        cx_open
+                                            .git_file_badges
+                                            .with(|m| {
+                                                m.get(&path_code)
+                                                    .copied()
+                                                    .map_or("", GitFileBadge::code)
+                                            })
+                                            .to_owned()
+                                    })
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(move || {
+                                        let badge = cx_open
+                                            .git_file_badges
+                                            .with(|m| m.get(&path_color).copied());
+                                        let t = theme();
+                                        match badge {
+                                            Some(GitFileBadge::Added | GitFileBadge::Untracked) => {
+                                                t.color("success").unwrap_or(t.primary)
+                                            }
+                                            Some(GitFileBadge::Deleted | GitFileBadge::Conflicted) => {
+                                                t.destructive
+                                            }
+                                            Some(GitFileBadge::Modified | GitFileBadge::Renamed) => {
+                                                t.color("warning").unwrap_or(t.primary)
+                                            }
+                                            None => t.muted_foreground,
+                                        }
+                                    }),
+                                )
+                        },
+                    ));
 
                 view()
                     .w_full()
@@ -590,7 +644,8 @@ fn explorer_panel(
                                             .set(SharedString::from("Unpinned Main Typst file")),
                                     }
                                 })
-                                .accessibility_label(pin_a11y)
+                                .accessibility_label(pin_a11y.clone())
+                                .tooltip(bar_tooltip(pin_a11y))
                                 .selected(move || {
                                     let _pin_sig = cx_pin.typst_studio.pinned_main.get();
                                     cx_pin.services.with(|s| {
@@ -621,6 +676,7 @@ fn explorer_panel(
                     .child(
                         button()
                             .accessibility_label(format!("Rename {name_for_ren_a11y}"))
+                            .tooltip(bar_tooltip(format!("Rename {name_for_ren_a11y}")))
                             .on_press(move || {
                                 delete_confirm_target.set(None);
                                 let already = rename_target
@@ -644,6 +700,7 @@ fn explorer_panel(
                     .child(
                         button()
                             .accessibility_label(format!("Delete {name_for_del_a11y}"))
+                            .tooltip(bar_tooltip(format!("Delete {name_for_del_a11y}")))
                             .on_press(move || {
                                 rename_target.set(None);
                                 let already = delete_confirm_target
@@ -660,7 +717,7 @@ fn explorer_panel(
                             .items_center()
                             .justify_center()
                             .rounded(px(4.0))
-                            .hover(|s| s.bg(move || theme().destructive))
+                            .hover(|s| s.bg(close_hover_red))
                             .child(icon_view(Icon::Trash, 10.5)),
                     )
                     )

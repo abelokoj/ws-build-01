@@ -24,7 +24,9 @@ use ecclesia_typst::{
     format_typst_color_literal, generate_typst_matrix_snippet, read_png_dimensions,
     read_svg_dimensions_pt,
 };
-use ecclesia_ui::controls::{ButtonVariant, action_button, keycap, pill_badge};
+use ecclesia_ui::controls::{
+    ButtonVariant, action_button, close_action_button, close_x_button, keycap, pill_badge,
+};
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::{DEFAULT_CODE_FONT_STACK, DEFAULT_MATH_FONT_STACK};
 use nsh_base::{button, input, theme};
@@ -302,7 +304,7 @@ pub(crate) fn export_modal_view(
                         )
                         .child(pill_badge(move || state.with(|s| s.action.label())))
                         .child(view().flex_1())
-                        .child(action_button("Close", ButtonVariant::Ghost, on_close)),
+                        .child(close_action_button("Close", "Close (Esc)", on_close)),
                 )
                 // Format selector
                 .child(
@@ -471,7 +473,7 @@ pub(crate) fn export_modal_view(
                                 .min_w(px(0.0))
                                 .flex_1(),
                         )
-                        .child(action_button("Cancel", ButtonVariant::Ghost, on_close))
+                        .child(close_action_button("Cancel", "Cancel (Esc)", on_close))
                         .child(action_button(
                             "Export Now",
                             ButtonVariant::Primary,
@@ -654,7 +656,7 @@ pub(crate) fn matrix_modal_view(
                             state.with(|s| format!("{} × {}", s.rows, s.cols))
                         }))
                         .child(view().flex_1())
-                        .child(action_button("Close", ButtonVariant::Ghost, on_close)),
+                        .child(close_action_button("Close", "Close (Esc)", on_close)),
                 )
                 // Quick Presets Row
                 .child(
@@ -742,6 +744,7 @@ pub(crate) fn matrix_modal_view(
                         .child(modal_section_label("LIVE TYPST PREVIEW"))
                         .child(
                             scroll()
+                                .smooth_wheel(true)
                                 .w_full()
                                 .max_h(px(180.0))
                                 .rounded(px(8.0))
@@ -766,7 +769,7 @@ pub(crate) fn matrix_modal_view(
                         .justify_end()
                         .gap_2()
                         .pt_1()
-                        .child(action_button("Cancel", ButtonVariant::Ghost, on_close))
+                        .child(close_action_button("Cancel", "Cancel (Esc)", on_close))
                         .child(action_button("Insert", ButtonVariant::Primary, move || {
                             let typst_code = state.with_untracked(|s| s.preview_typst());
                             on_insert(typst_code);
@@ -850,24 +853,17 @@ pub(crate) fn hover_periscope_card(
                     .text_color(move || theme().popover_foreground)
                     .flex_1(),
                 )
-                .child(
-                    button()
-                        .on_press(on_close)
-                        .accessibility_label("Dismiss Hover Card")
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(move || theme().accent))
-                        .child(
-                            text("×")
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                ),
+                .child(close_x_button(
+                    "Dismiss Hover Card",
+                    20.0,
+                    11.0,
+                    4.0,
+                    on_close,
+                )),
         )
         // Body
         .child(
-            scroll().w_full().max_h(px(320.0)).child(
+            scroll().smooth_wheel(true).w_full().max_h(px(320.0)).child(
                 view()
                     .flex_col()
                     .p_3()
@@ -1103,7 +1099,7 @@ pub(crate) fn code_actions_popover(
                 )
                 // Action List
                 .child(
-                    scroll().w_full().max_h(px(250.0)).child(
+                    scroll().smooth_wheel(true).w_full().max_h(px(250.0)).child(
                         view()
                             .flex_col()
                             .p_2()
@@ -1301,7 +1297,7 @@ pub(crate) fn review_comment_composer_modal(
                             })
                         }))
                         .child(view().flex_1())
-                        .child(action_button("Close", ButtonVariant::Ghost, on_close)),
+                        .child(close_action_button("Close", "Close (Esc)", on_close)),
                 )
                 // Quoted excerpt when present
                 .child(when(
@@ -1383,7 +1379,7 @@ pub(crate) fn review_comment_composer_modal(
                         .items_center()
                         .justify_end()
                         .gap_2()
-                        .child(action_button("Cancel", ButtonVariant::Ghost, on_close))
+                        .child(close_action_button("Cancel", "Cancel (Esc)", on_close))
                         .child(action_button(
                             move || {
                                 if state.with(|s| s.reply_to_comment_id.is_some()) {
@@ -1610,7 +1606,7 @@ pub(crate) fn asset_preview_pane(
                         on_insert_typst_snippet(snippet, status);
                     },
                 ))
-                .child(action_button("Close", ButtonVariant::Ghost, on_close)),
+                .child(close_action_button("Close", "Close (Esc)", on_close)),
         )
         // Image Asset Preview Body
         .child(when(
@@ -1717,7 +1713,7 @@ pub(crate) fn asset_preview_pane(
                     );
                 }
 
-                scroll().flex_1().w_full().child(
+                scroll().smooth_wheel(true).flex_1().w_full().child(
                     view()
                         .flex_col()
                         .p_4()
@@ -2154,7 +2150,7 @@ pub(crate) fn rename_symbol_modal_view(
                         .items_center()
                         .justify_end()
                         .gap_2()
-                        .child(action_button("Cancel", ButtonVariant::Ghost, on_close))
+                        .child(close_action_button("Cancel", "Cancel (Esc)", on_close))
                         .child(action_button("Rename", ButtonVariant::Primary, submit_now)),
                 ),
         )
@@ -2275,7 +2271,7 @@ pub(crate) fn references_popover_view(
                         )
                         .child(view().flex_1())
                         .child(keycap("Shift+F12"))
-                        .child(action_button("Close", ButtonVariant::Ghost, on_close)),
+                        .child(close_action_button("Close", "Close (Esc)", on_close)),
                 )
                 .child(when(
                     move || state.with(|s| s.items.is_empty()),
@@ -2398,16 +2394,13 @@ pub(crate) fn signature_help_tooltip_view(
                     .text_color(move || theme().foreground)
                     .flex_1(),
                 )
-                .child(
-                    button()
-                        .accessibility_label("Dismiss Signature Help")
-                        .on_press(on_close)
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(move || theme().accent))
-                        .child(icon_view(Icon::Close, 11.0)),
-                ),
+                .child(close_x_button(
+                    "Dismiss Signature Help",
+                    20.0,
+                    11.0,
+                    4.0,
+                    on_close,
+                )),
         )
         .child(when(
             move || {
@@ -2737,7 +2730,7 @@ pub(crate) fn color_picker_popover_view(
                         .items_center()
                         .justify_end()
                         .gap_2()
-                        .child(action_button("Cancel", ButtonVariant::Ghost, on_close))
+                        .child(close_action_button("Cancel", "Cancel (Esc)", on_close))
                         .child(action_button("Apply", ButtonVariant::Primary, commit)),
                 ),
         )

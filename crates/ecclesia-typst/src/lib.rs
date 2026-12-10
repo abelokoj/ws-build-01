@@ -43,11 +43,11 @@ pub mod watch;
 
 pub use backend::{
     BackendError, CompileOutput, CompiledPageMeta, DetectedTool, DiagnosticSeverity,
-    DocumentMetrics, RenderedTypstPage, SubprocessTypstBackend, TinymistBackgroundProcess,
-    ToolSource, TypstCompilerBackend, TypstDiagnostic, TypstPreviewResult,
-    compile_typst_preview_pages, compute_typst_document_metrics, detect_tinymist_binary,
-    detect_typst_binary, list_available_typst_fonts, normalize_user_binary_path,
-    parse_cli_diagnostics,
+    DocumentMetrics, RenderedTypstPage, RgbaPageBuffer, SubprocessTypstBackend,
+    TinymistBackgroundProcess, ToolSource, TypstCompilerBackend, TypstDiagnostic,
+    TypstPreviewResult, compile_typst_preview_pages, compute_typst_document_metrics,
+    detect_tinymist_binary, detect_typst_binary, list_available_typst_fonts,
+    normalize_user_binary_path, parse_cli_diagnostics,
 };
 pub use completions::{
     TypstDocEntry, TypstTemplateSpec, complete_typst_prefix, extract_identifier_at_end,
@@ -60,8 +60,10 @@ pub use config::{
     SymbolCompletionMode, SyntaxOnlyMode, ThemePolarity, TinymistConfig,
 };
 pub use dark_mode::{
-    invert_png_for_dark_mode, invert_png_preserving_images, invert_svg_for_dark_mode,
-    read_png_dimensions, read_svg_dimensions_pt,
+    PreviewBackgroundPalette, PreviewBackgroundTheme, invert_png_for_dark_mode,
+    invert_png_preserving_images, invert_svg_for_dark_mode, read_png_dimensions,
+    read_svg_dimensions_pt, recolor_png_for_theme, recolor_rgba_for_theme,
+    themed_rgba_content_hash, unpremultiply_tiny_skia_rgba,
 };
 pub use editing::{
     EditPlan, EditPosition, EditRange, InlineFormatKind, ListEditConfig, OrderedMarker, TextEdit,
