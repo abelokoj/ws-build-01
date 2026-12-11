@@ -1041,8 +1041,8 @@ mod tests {
         // 4. Open Editor Context Menu (`Shift+F10`) -> verify combined VS Code + Zed + Notepad++
         //    selection actions and click `Convert to Title Case` on the selected line ONLY!
         h.press_key("shift+f10").expect("open context menu");
-        h.wait_for("Selection · 9w / 44ch")
-            .expect("context menu shows active selection word count");
+        h.wait_for("Markdown · Selection · 9w / 44ch")
+            .expect("context menu shows active Markdown selection word count");
         h.wait_for("Copy Trimmed").expect("Zed Copy Trimmed action");
         h.wait_for("Find Selection in File")
             .expect("Zed/Notepad++ Find Selection in File");
@@ -1079,6 +1079,23 @@ mod tests {
         h.press_key("ctrl+v")
             .expect("Ctrl+V pastes text copied via Ctrl+C");
         h.press_key("ctrl+z").expect("undo pasted line");
+
+        // 4c. Insert Date, Time & ISO Week Number Picker (`Alt+Shift+D`) + preset insertion.
+        h.press_key("alt+shift+d")
+            .expect("Alt+Shift+D opens Insert Date & Time modal");
+        h.wait_for("Insert Date, Time & Week Number")
+            .expect("Date & Time modal title");
+        h.wait_for("Date + ISO Week")
+            .expect("Date + ISO Week built-in preset");
+        h.press("Insert Preset: Date + ISO Week")
+            .expect("insert Date + ISO Week preset into editor");
+        let expected_date_week = ecclesia_shell::datetime_insert::format_now(
+            "YYYY-MM-DD ([W]WW)",
+            ecclesia_shell::datetime_insert::TimeZoneMode::Local,
+        )
+        .rendered;
+        h.wait_for(&format!("Inserted: {expected_date_week}"))
+            .expect("date & week insertion toast");
 
         // 5. Open Search & Text Tools sidebar (`Ctrl+Shift+F`), fix `teh` -> `the` in-place,
         //    and add `documnet` to the custom dictionary!
@@ -1744,5 +1761,183 @@ mod tests {
         h.wait_for("Cursor: Glow Pulse")
             .expect("Glow Pulse cursor style");
         h.press_key("escape").expect("Escape closes settings");
+    }
+
+    #[test]
+    fn markdown_and_typst_document_formatting_shortcuts_work_end_to_end() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("md_typst_shortcuts_e2e");
+        let md_path = tmp.0.join("notes.md");
+        std::fs::write(
+            &md_path,
+            "Hello markdown world\n- [ ] Write docs\nSecond item\n",
+        )
+        .expect("write markdown file");
+        let typ_path = tmp.0.join("paper.typ");
+        std::fs::write(&typ_path, "Hello typst world\nSecond paragraph\n")
+            .expect("write typst file");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![md_path, typ_path],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        // 1. Focus Markdown document (`notes.md`) and exercise every intuitive Markdown shortcut.
+        h.wait_for("notes.md")
+            .expect("initial notes.md tab mounted");
+        h.press("notes.md").expect("activate notes.md tab");
+        h.wait_for("Hello markdown world")
+            .expect("notes.md content rendered");
+        h.press("Hello markdown world")
+            .expect("focus Markdown editor line 1");
+
+        h.press_key("ctrl+b").expect("Ctrl+B bold in Markdown");
+        h.wait_for("Toggled bold (**...**)")
+            .expect("Markdown bold toast");
+
+        h.press_key("ctrl+i").expect("Ctrl+I italic in Markdown");
+        h.wait_for("Toggled italic (*...*)")
+            .expect("Markdown italic toast");
+
+        h.press_key("ctrl+u").expect("Ctrl+U underline in Markdown");
+        h.wait_for("Toggled underline")
+            .expect("Markdown underline toast");
+
+        h.press_key("ctrl+shift+h")
+            .expect("Ctrl+Shift+H highlight in Markdown");
+        h.wait_for("Toggled highlight")
+            .expect("Markdown highlight toast");
+
+        h.press_key("ctrl+e")
+            .expect("Ctrl+E inline code in Markdown");
+        h.wait_for("Toggled inline code")
+            .expect("Markdown inline code toast");
+
+        h.press_key("ctrl+m")
+            .expect("Ctrl+M inline math in Markdown");
+        h.wait_for("Toggled inline math ($...$)")
+            .expect("Markdown inline math toast");
+
+        h.press_key("alt+s")
+            .expect("Alt+S VS Code Markdown All in One strikethrough");
+        h.wait_for("Toggled strikethrough")
+            .expect("Markdown strikethrough toast");
+
+        h.press_key("alt+shift+k")
+            .expect("Alt+Shift+K link in Markdown");
+        h.wait_for("Inserted Markdown link")
+            .expect("Markdown link toast");
+
+        h.press_key("alt+c")
+            .expect("Alt+C VS Code Markdown All in One task checkbox");
+        h.wait_for("Toggled task checkbox")
+            .expect("Markdown task checkbox toast");
+
+        h.press_key("alt+shift+q")
+            .expect("Alt+Shift+Q blockquote in Markdown");
+        h.wait_for("Toggled blockquote")
+            .expect("Markdown blockquote toast");
+
+        h.press_key("alt+shift+o")
+            .expect("Alt+Shift+O code block in Markdown");
+        h.wait_for("Toggled fenced code block")
+            .expect("Markdown code block toast");
+
+        h.press_key("alt+shift+r")
+            .expect("Alt+Shift+R horizontal rule in Markdown");
+        h.wait_for("Inserted horizontal rule")
+            .expect("Markdown horizontal rule toast");
+
+        h.press_key("ctrl+alt+2")
+            .expect("Ctrl+Alt+2 heading 2 in Markdown");
+        h.wait_for("Toggled Heading 2")
+            .expect("Markdown heading 2 toast");
+
+        h.press_key("ctrl+shift+]")
+            .expect("Ctrl+Shift+] VS Code heading up in Markdown");
+        h.wait_for("Adjusted Markdown heading level")
+            .expect("Markdown heading up toast");
+
+        h.press_key("ctrl+shift+[")
+            .expect("Ctrl+Shift+[ VS Code heading down in Markdown");
+        h.wait_for("Adjusted Markdown heading level")
+            .expect("Markdown heading down toast");
+
+        h.press_key("alt+shift+l")
+            .expect("Alt+Shift+L cycle list in Markdown");
+        h.wait_for("Cycled Markdown list type")
+            .expect("Markdown cycle list toast");
+
+        // Context menu shows dedicated `MARKDOWN FORMAT & TOOLS` section.
+        h.press_key("shift+f10")
+            .expect("Shift+F10 opens Markdown context menu");
+        h.wait_for("MARKDOWN FORMAT & TOOLS")
+            .expect("Markdown context menu section");
+        h.press_key("escape")
+            .expect("Escape closes Markdown context menu");
+
+        // 2. Switch to Typst document (`paper.typ`) and verify unified `Ctrl+B/I/U/E/M/Shift+H` & `Alt+Shift+*`.
+        h.press("paper.typ").expect("activate paper.typ tab");
+        h.press("Hello typst world")
+            .expect("focus Typst editor line 1");
+
+        h.press_key("ctrl+b").expect("Ctrl+B bold in Typst");
+        h.wait_for("Toggled bold (*...*)")
+            .expect("Typst bold toast");
+
+        h.press_key("ctrl+i").expect("Ctrl+I italic in Typst");
+        h.wait_for("Toggled italic (_..._)")
+            .expect("Typst italic toast");
+
+        h.press_key("ctrl+u").expect("Ctrl+U underline in Typst");
+        h.wait_for("Toggled underline")
+            .expect("Typst underline toast");
+
+        h.press_key("ctrl+shift+h")
+            .expect("Ctrl+Shift+H highlight in Typst");
+        h.wait_for("Toggled highlight")
+            .expect("Typst highlight toast");
+
+        h.press_key("ctrl+e").expect("Ctrl+E inline code in Typst");
+        h.wait_for("Toggled inline code")
+            .expect("Typst inline code toast");
+
+        h.press_key("ctrl+m").expect("Ctrl+M inline math in Typst");
+        h.wait_for("Inserted Typst inline math")
+            .expect("Typst inline math toast");
+
+        h.press_key("alt+shift+k")
+            .expect("Alt+Shift+K link in Typst");
+        h.wait_for("Inserted Typst link (#link)")
+            .expect("Typst link toast");
+
+        h.press_key("ctrl+shift+u")
+            .expect("Ctrl+Shift+U VS Code Typst Companion strikethrough");
+        h.wait_for("Toggled strikethrough")
+            .expect("Typst strikethrough toast");
+
+        h.press_key("ctrl+shift+]")
+            .expect("Ctrl+Shift+] VS Code Typst Companion heading up");
+        h.wait_for("Adjusted Typst heading level")
+            .expect("Typst heading up toast");
+
+        h.press_key("ctrl+alt+3")
+            .expect("Ctrl+Alt+3 heading 3 in Typst");
+        h.wait_for("Toggled Heading 3")
+            .expect("Typst heading 3 toast");
+
+        h.press_key("shift+f10")
+            .expect("Shift+F10 opens Typst context menu");
+        h.wait_for("TYPST FORMAT & TOOLS")
+            .expect("Typst context menu section");
+        h.press_key("escape")
+            .expect("Escape closes Typst context menu");
     }
 }

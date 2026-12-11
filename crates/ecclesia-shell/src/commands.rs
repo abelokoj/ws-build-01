@@ -350,6 +350,34 @@ pub enum CommandId {
     ToggleMiniAnimate,
     /// Cycle `mini.animate` cursor animation style (`Comet` -> `Path Line` -> `Glow Pulse`).
     CycleCursorAnimationStyle,
+    /// Open the interactive Insert Date, Time & ISO Week Number picker/customizer (`Alt+Shift+D`).
+    OpenInsertDateTimeModal,
+    /// Immediately insert the current date & time using the user's saved default format (`Ctrl+Shift+Alt+D`).
+    QuickInsertDateTime,
+    /// Insert or wrap a Markdown `[text](url)` or Typst `#link("url")[text]` link (`Alt+Shift+K`).
+    DocInsertLink,
+    /// Toggle display math block (`$$...$$` in Markdown, `$ ... $` in Typst, `Alt+Shift+E`).
+    DocToggleDisplayMath,
+    /// Toggle triple-backtick fenced code block (`Alt+Shift+O`).
+    DocToggleCodeBlock,
+    /// Toggle blockquote (`> ` in Markdown, `#quote[...]` in Typst, `Alt+Shift+Q`).
+    DocToggleBlockquote,
+    /// Toggle task checkbox (`- [ ] ` <-> `- [x] `, `Alt+Shift+T`).
+    DocToggleTaskCheckbox,
+    /// Insert a horizontal rule (`---` in Markdown, `#line(length: 100%)` in Typst, `Alt+Shift+R`).
+    DocInsertHorizontalRule,
+    /// Set or toggle Heading Level 1 (`# ` / `= `, `Ctrl+Alt+1`).
+    DocHeading1,
+    /// Set or toggle Heading Level 2 (`## ` / `== `, `Ctrl+Alt+2`).
+    DocHeading2,
+    /// Set or toggle Heading Level 3 (`### ` / `=== `, `Ctrl+Alt+3`).
+    DocHeading3,
+    /// Set or toggle Heading Level 4 (`#### ` / `==== `, `Ctrl+Alt+4`).
+    DocHeading4,
+    /// Set or toggle Heading Level 5 (`##### ` / `===== `, `Ctrl+Alt+5`).
+    DocHeading5,
+    /// Set or toggle Heading Level 6 (`###### ` / `====== `, `Ctrl+Alt+6`).
+    DocHeading6,
 }
 
 /// Static descriptor for a Quick Command entry.
@@ -657,74 +685,74 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: CommandId::TypstToggleBold,
-        title: "Typst: Toggle Bold (*text*)",
-        category: "Typst",
-        shortcut: "Alt+Shift+B",
+        title: "Format: Toggle Bold (Markdown **...** / Typst *...*)",
+        category: "Format",
+        shortcut: "Ctrl+B / Alt+Shift+B",
     },
     CommandSpec {
         id: CommandId::TypstToggleItalic,
-        title: "Typst: Toggle Italic (_text_)",
-        category: "Typst",
-        shortcut: "Alt+Shift+I",
+        title: "Format: Toggle Italic (Markdown *...* / Typst _..._)",
+        category: "Format",
+        shortcut: "Ctrl+I / Alt+Shift+I",
     },
     CommandSpec {
         id: CommandId::TypstToggleUnderline,
-        title: "Typst: Toggle Underline (#underline[])",
-        category: "Typst",
-        shortcut: "Alt+Shift+U",
+        title: "Format: Toggle Underline (<u> / #underline[])",
+        category: "Format",
+        shortcut: "Ctrl+U / Alt+Shift+U",
     },
     CommandSpec {
         id: CommandId::TypstToggleHighlight,
-        title: "Typst: Toggle Highlight (#highlight[])",
-        category: "Typst",
-        shortcut: "Alt+Shift+H",
+        title: "Format: Toggle Highlight (==...== / #highlight[])",
+        category: "Format",
+        shortcut: "Ctrl+Shift+H / Alt+Shift+H",
     },
     CommandSpec {
         id: CommandId::TypstToggleStrike,
-        title: "Typst: Toggle Strikethrough (#strike[])",
-        category: "Typst",
-        shortcut: "Alt+Shift+S",
+        title: "Format: Toggle Strikethrough (~~...~~ / #strike[])",
+        category: "Format",
+        shortcut: "Alt+S / Ctrl+Shift+U",
     },
     CommandSpec {
         id: CommandId::TypstToggleSuper,
-        title: "Typst: Toggle Superscript (#super[])",
-        category: "Typst",
-        shortcut: "",
+        title: "Format: Toggle Superscript (<sup> / #super[])",
+        category: "Format",
+        shortcut: "Alt+Shift+=",
     },
     CommandSpec {
         id: CommandId::TypstToggleSub,
-        title: "Typst: Toggle Subscript (#sub[])",
-        category: "Typst",
-        shortcut: "",
+        title: "Format: Toggle Subscript (<sub> / #sub[])",
+        category: "Format",
+        shortcut: "Alt+Shift+-",
     },
     CommandSpec {
         id: CommandId::TypstToggleInlineCode,
-        title: "Typst: Toggle Inline Code (`code`)",
-        category: "Typst",
-        shortcut: "Alt+Shift+C",
+        title: "Format: Toggle Inline Code (`code`)",
+        category: "Format",
+        shortcut: "Ctrl+E / Alt+Shift+C",
     },
     CommandSpec {
         id: CommandId::TypstToggleInlineMath,
-        title: "Typst: Toggle Inline Math ($expr$)",
-        category: "Typst",
-        shortcut: "",
+        title: "Format: Toggle Inline Math ($expr$)",
+        category: "Format",
+        shortcut: "Ctrl+M / Alt+Shift+M",
     },
     CommandSpec {
         id: CommandId::TypstHeadingUp,
-        title: "Typst: Increase Heading Level",
-        category: "Typst",
-        shortcut: "Alt+Shift+]",
+        title: "Format: Increase Heading Level (Markdown # / Typst =)",
+        category: "Format",
+        shortcut: "Ctrl+Shift+] / Alt+Shift+]",
     },
     CommandSpec {
         id: CommandId::TypstHeadingDown,
-        title: "Typst: Decrease Heading Level",
-        category: "Typst",
-        shortcut: "Alt+Shift+[",
+        title: "Format: Decrease Heading Level (Markdown # / Typst =)",
+        category: "Format",
+        shortcut: "Ctrl+Shift+[ / Alt+Shift+[",
     },
     CommandSpec {
         id: CommandId::TypstCycleList,
-        title: "Typst: Cycle List Marker (Bullet / Numbered / Plus / None)",
-        category: "Typst",
+        title: "Format: Cycle List Marker (Bullet / Numbered / Task / None)",
+        category: "Format",
         shortcut: "Alt+Shift+L",
     },
     CommandSpec {
@@ -735,8 +763,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: CommandId::TypstInsertMath,
-        title: "Typst: Insert Math Block / Wrap Inline Math",
-        category: "Typst",
+        title: "Format: Insert / Wrap Inline Math ($...$)",
+        category: "Format",
         shortcut: "Alt+Shift+M",
     },
     CommandSpec {
@@ -1405,6 +1433,90 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "View",
         shortcut: "",
     },
+    CommandSpec {
+        id: CommandId::OpenInsertDateTimeModal,
+        title: "Insert Date, Time & Week Number (Presets & Customizer...)",
+        category: "Insert",
+        shortcut: "Alt+Shift+D",
+    },
+    CommandSpec {
+        id: CommandId::QuickInsertDateTime,
+        title: "Quick Insert Date & Time (Default Format)",
+        category: "Insert",
+        shortcut: "Ctrl+Shift+Alt+D",
+    },
+    CommandSpec {
+        id: CommandId::DocInsertLink,
+        title: "Format: Insert / Wrap Link ([text](url) / #link)",
+        category: "Format",
+        shortcut: "Alt+Shift+K",
+    },
+    CommandSpec {
+        id: CommandId::DocToggleDisplayMath,
+        title: "Format: Toggle Display Math Block ($$...$$ / $ ... $)",
+        category: "Format",
+        shortcut: "Alt+Shift+E",
+    },
+    CommandSpec {
+        id: CommandId::DocToggleCodeBlock,
+        title: "Format: Toggle Fenced Code Block (```...```)",
+        category: "Format",
+        shortcut: "Alt+Shift+O",
+    },
+    CommandSpec {
+        id: CommandId::DocToggleBlockquote,
+        title: "Format: Toggle Blockquote (> / #quote[])",
+        category: "Format",
+        shortcut: "Alt+Shift+Q",
+    },
+    CommandSpec {
+        id: CommandId::DocToggleTaskCheckbox,
+        title: "Format: Toggle Task Checkbox (- [ ] / - [x])",
+        category: "Format",
+        shortcut: "Alt+C / Alt+Shift+T",
+    },
+    CommandSpec {
+        id: CommandId::DocInsertHorizontalRule,
+        title: "Format: Insert Horizontal Rule (--- / #line)",
+        category: "Format",
+        shortcut: "Alt+Shift+R",
+    },
+    CommandSpec {
+        id: CommandId::DocHeading1,
+        title: "Format: Toggle Heading 1 (# / =)",
+        category: "Format",
+        shortcut: "Ctrl+Alt+1",
+    },
+    CommandSpec {
+        id: CommandId::DocHeading2,
+        title: "Format: Toggle Heading 2 (## / ==)",
+        category: "Format",
+        shortcut: "Ctrl+Alt+2",
+    },
+    CommandSpec {
+        id: CommandId::DocHeading3,
+        title: "Format: Toggle Heading 3 (### / ===)",
+        category: "Format",
+        shortcut: "Ctrl+Alt+3",
+    },
+    CommandSpec {
+        id: CommandId::DocHeading4,
+        title: "Format: Toggle Heading 4 (#### / ====)",
+        category: "Format",
+        shortcut: "Ctrl+Alt+4",
+    },
+    CommandSpec {
+        id: CommandId::DocHeading5,
+        title: "Format: Toggle Heading 5 (##### / =====)",
+        category: "Format",
+        shortcut: "Ctrl+Alt+5",
+    },
+    CommandSpec {
+        id: CommandId::DocHeading6,
+        title: "Format: Toggle Heading 6 (###### / ======)",
+        category: "Format",
+        shortcut: "Ctrl+Alt+6",
+    },
 ];
 
 /// Inline evaluation result for Quick Commands (`=` math, `emmet:` expansion, `sym:` Typst symbol).
@@ -1735,6 +1847,8 @@ mod tests {
             CommandId::ToggleGitBlameInline,
             CommandId::ToggleMiniAnimate,
             CommandId::CycleCursorAnimationStyle,
+            CommandId::OpenInsertDateTimeModal,
+            CommandId::QuickInsertDateTime,
         ];
         for id in expected {
             assert!(seen_ids.contains(&id), "missing {id:?} in COMMANDS");

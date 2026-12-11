@@ -41,10 +41,34 @@ static TYPST_EDITOR_LANGUAGE: EditorLanguage = EditorLanguage::new("Typst")
     .word_chars("-")
     .tab_size(2);
 
-/// Registers Ecclesia's native Typst language rules (`//`, `/* */`, `$ $`, 2-space indent) with
-/// the current NSH editor engine. Safe to call on every shell mount.
+/// First-class Markdown language configuration registered with `nsh_base::editor` so `Ctrl+/`
+/// toggles `<!-- -->` comments, brackets/emphasis/math delimiters auto-close and wrap selections,
+/// and 2-space list indentation is used by default.
+static MARKDOWN_EDITOR_LANGUAGE: EditorLanguage = EditorLanguage::new("Markdown")
+    .aliases(&["markdown", "md", "mdx", "gfm"])
+    .extensions(&["md", "markdown", "mdx"])
+    .block_comment("<!--", "-->")
+    .brackets(&[('(', ')'), ('[', ']'), ('{', '}'), ('$', '$')])
+    .auto_close(&[
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('"', '"'),
+        ('\'', '\''),
+        ('`', '`'),
+        ('*', '*'),
+        ('_', '_'),
+        ('$', '$'),
+        ('~', '~'),
+    ])
+    .word_chars("-")
+    .tab_size(2);
+
+/// Registers Ecclesia's native Typst and Markdown language rules with the current NSH editor
+/// engine. Safe to call on every shell mount.
 pub(crate) fn register_typst_editor_language() {
     register_language(&TYPST_EDITOR_LANGUAGE);
+    register_language(&MARKDOWN_EDITOR_LANGUAGE);
 }
 
 /// Shared reactive handles used by global VS Code keyboard shortcuts and overlays.
@@ -157,11 +181,27 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "alt+shift+u",
     "alt+shift+h",
     "alt+shift+s",
+    "alt+shift+5",
+    "alt+shift+=",
+    "alt+shift+-",
     "alt+shift+m",
+    "alt+shift+e",
     "alt+shift+c",
+    "alt+shift+k",
+    "ctrl+alt+k",
+    "alt+shift+o",
+    "alt+shift+q",
+    "alt+shift+t",
+    "alt+shift+r",
     "alt+shift+]",
     "alt+shift+[",
     "alt+shift+l",
+    "mod+alt+1",
+    "mod+alt+2",
+    "mod+alt+3",
+    "mod+alt+4",
+    "mod+alt+5",
+    "mod+alt+6",
     "ctrl+alt+s",
     "ctrl+alt+m",
     "ctrl+alt+c",
@@ -187,6 +227,8 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "alt+shift+z",
     "mod+alt+b",
     "mod+alt+a",
+    "alt+shift+d",
+    "mod+shift+alt+d",
     "mod+k",
     "escape",
 ];
@@ -204,6 +246,7 @@ const CHORD_SECOND_KEYS: &[&str] = &[
 /// [`on_key_with`].
 pub(crate) fn register_shell_shortcuts(
     handles: ShortcutHandles,
+    is_doc_editor_focused: impl Fn() -> bool + Copy + 'static,
     dispatch: impl Fn(CommandId) + Copy + 'static,
     on_select_tab_index: impl Fn(usize) + Copy + 'static,
     on_escape_extra: impl Fn() -> bool + Copy + 'static,
@@ -220,12 +263,30 @@ pub(crate) fn register_shell_shortcuts(
     bind("f2", CommandId::ToggleQuickCommands);
     bind("mod+shift+p", CommandId::ToggleQuickCommands);
     bind("mod+p", CommandId::ToggleQuickCommands);
-    bind("mod+b", CommandId::ToggleSidePanel);
+    // Document-aware `Ctrl+B`: Bold while typing inside Markdown/Typst, Sidebar toggle otherwise
+    // (`F4` and `Ctrl+K B` always toggle the Sidebar everywhere).
+    on_key_with("mod+b", ALWAYS_OVERRIDE, move |_| {
+        handles.chord_pending.set(false);
+        if is_doc_editor_focused() {
+            dispatch(CommandId::TypstToggleBold);
+        } else {
+            dispatch(CommandId::ToggleSidePanel);
+        }
+    });
     bind("f4", CommandId::ToggleSidePanel);
     bind("mod+,", CommandId::ToggleSettingsModal);
     bind("mod+`", CommandId::ToggleTerminalDrawer);
     bind("mod+j", CommandId::ToggleTerminalDrawer);
-    bind("mod+shift+h", CommandId::ToggleStartPage);
+    // Document-aware `Ctrl+Shift+H`: Highlight (`==...==` / `#highlight[...]`) while typing
+    // inside Markdown/Typst, Start Page toggle otherwise (`Alt+Shift+H` always toggles Highlight).
+    on_key_with("mod+shift+h", ALWAYS_OVERRIDE, move |_| {
+        handles.chord_pending.set(false);
+        if is_doc_editor_focused() {
+            dispatch(CommandId::TypstToggleHighlight);
+        } else {
+            dispatch(CommandId::ToggleStartPage);
+        }
+    });
     bind("mod+shift+c", CommandId::ToggleWordCountSummary);
 
     // --- 2. Standard VS Code File, Tab, Navigation & View Management ---
@@ -303,18 +364,35 @@ pub(crate) fn register_shell_shortcuts(
     bind("shift+f5", CommandId::TypstPresentMode);
     bind("mod+shift+m", CommandId::CycleMarkdownViewMode);
 
-    // Typst inline formatting, smart headings/lists, math concealing, matrices & LSP parity
-    // (`typst-companion` / `typst-math` / Tinymist — zero collisions across Win/macOS/Linux).
+    // Unified Markdown & Typst inline formatting, headings, lists, links, quotes, checkboxes &
+    // code/math blocks (zero collisions across Win/macOS/Linux; `Ctrl+B/I/U/E/M/Shift+H` also
+    // activate while typing inside Markdown or Typst documents).
     bind("alt+shift+b", CommandId::TypstToggleBold);
     bind("alt+shift+i", CommandId::TypstToggleItalic);
     bind("alt+shift+u", CommandId::TypstToggleUnderline);
     bind("alt+shift+h", CommandId::TypstToggleHighlight);
     bind("alt+shift+s", CommandId::TypstToggleStrike);
+    bind("alt+shift+5", CommandId::TypstToggleStrike);
+    bind("alt+shift+=", CommandId::TypstToggleSuper);
+    bind("alt+shift+-", CommandId::TypstToggleSub);
     bind("alt+shift+m", CommandId::TypstInsertMath);
+    bind("alt+shift+e", CommandId::DocToggleDisplayMath);
     bind("alt+shift+c", CommandId::TypstToggleInlineCode);
+    bind("alt+shift+k", CommandId::DocInsertLink);
+    bind("ctrl+alt+k", CommandId::DocInsertLink);
+    bind("alt+shift+o", CommandId::DocToggleCodeBlock);
+    bind("alt+shift+q", CommandId::DocToggleBlockquote);
+    bind("alt+shift+t", CommandId::DocToggleTaskCheckbox);
+    bind("alt+shift+r", CommandId::DocInsertHorizontalRule);
     bind("alt+shift+]", CommandId::TypstHeadingUp);
     bind("alt+shift+[", CommandId::TypstHeadingDown);
     bind("alt+shift+l", CommandId::TypstCycleList);
+    bind("mod+alt+1", CommandId::DocHeading1);
+    bind("mod+alt+2", CommandId::DocHeading2);
+    bind("mod+alt+3", CommandId::DocHeading3);
+    bind("mod+alt+4", CommandId::DocHeading4);
+    bind("mod+alt+5", CommandId::DocHeading5);
+    bind("mod+alt+6", CommandId::DocHeading6);
     bind("ctrl+alt+s", CommandId::TypstToggleMathConceal);
     bind("ctrl+alt+m", CommandId::TypstInsertMatrix);
     bind("ctrl+alt+c", CommandId::TypstPickColor);
@@ -347,6 +425,8 @@ pub(crate) fn register_shell_shortcuts(
     bind("alt+shift+z", CommandId::ToggleFocusDimMode);
     bind("mod+alt+b", CommandId::ToggleGitBlameInline);
     bind("mod+alt+a", CommandId::ToggleMiniAnimate);
+    bind("alt+shift+d", CommandId::OpenInsertDateTimeModal);
+    bind("mod+shift+alt+d", CommandId::QuickInsertDateTime);
 
     // --- 6. Standard VS Code Two-Key Chord Prefix (`Ctrl+K ...`) ---
     on_key_with("mod+k", ALWAYS_OVERRIDE, move |_| {

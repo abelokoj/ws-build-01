@@ -44,6 +44,9 @@ pub(crate) struct EditorContextMenuState {
     /// Whether the active editor buffer is a Typst (`.typ`) document, enabling the
     /// `TYPST FORMAT & TOOLS` section in the context menu.
     pub is_typst: bool,
+    /// Whether the active editor buffer is a Markdown (`.md`) document, enabling the
+    /// `MARKDOWN FORMAT & TOOLS` section in the context menu.
+    pub is_markdown: bool,
 }
 
 /// Action emitted when the user clicks an item in the editor right-click context menu.
@@ -129,6 +132,15 @@ pub(crate) fn editor_context_menu_view(
             )
         } else {
             "Typst · Document / Caret".to_owned()
+        }
+    } else if snap.is_markdown {
+        if has_sel {
+            format!(
+                "Markdown · Selection · {}w / {}ch",
+                snap.selection_words, snap.selection_chars
+            )
+        } else {
+            "Markdown · Document / Caret".to_owned()
         }
     } else if has_sel {
         format!(
@@ -423,27 +435,19 @@ pub(crate) fn editor_context_menu_view(
                                         .border_t_1()
                                         .border_color(move || theme().border)
                                         .child(menu_heading("TYPST FORMAT & TOOLS"))
-                                        .child(menu_item(
-                                            "Bold (*...*)",
-                                            "Alt+Shift+B",
-                                            move || {
-                                                on_action(ContextMenuAction::ShellCmd(
-                                                    CommandId::TypstToggleBold,
-                                                ));
-                                            },
-                                        ))
-                                        .child(menu_item(
-                                            "Italic (_..._)",
-                                            "Alt+Shift+I",
-                                            move || {
-                                                on_action(ContextMenuAction::ShellCmd(
-                                                    CommandId::TypstToggleItalic,
-                                                ));
-                                            },
-                                        ))
+                                        .child(menu_item("Bold (*...*)", "Ctrl+B", move || {
+                                            on_action(ContextMenuAction::ShellCmd(
+                                                CommandId::TypstToggleBold,
+                                            ));
+                                        }))
+                                        .child(menu_item("Italic (_..._)", "Ctrl+I", move || {
+                                            on_action(ContextMenuAction::ShellCmd(
+                                                CommandId::TypstToggleItalic,
+                                            ));
+                                        }))
                                         .child(menu_item(
                                             "Underline (#underline[...])",
-                                            "Alt+Shift+U",
+                                            "Ctrl+U",
                                             move || {
                                                 on_action(ContextMenuAction::ShellCmd(
                                                     CommandId::TypstToggleUnderline,
@@ -452,7 +456,7 @@ pub(crate) fn editor_context_menu_view(
                                         ))
                                         .child(menu_item(
                                             "Highlight (#highlight[...])",
-                                            "Alt+Shift+H",
+                                            "Ctrl+Shift+H",
                                             move || {
                                                 on_action(ContextMenuAction::ShellCmd(
                                                     CommandId::TypstToggleHighlight,
@@ -461,7 +465,7 @@ pub(crate) fn editor_context_menu_view(
                                         ))
                                         .child(menu_item(
                                             "Strikethrough (#strike[...])",
-                                            "Alt+Shift+S",
+                                            "Alt+S",
                                             move || {
                                                 on_action(ContextMenuAction::ShellCmd(
                                                     CommandId::TypstToggleStrike,
@@ -469,11 +473,65 @@ pub(crate) fn editor_context_menu_view(
                                             },
                                         ))
                                         .child(menu_item(
+                                            "Inline Code (`...`)",
+                                            "Ctrl+E",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleInlineCode,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
                                             "Inline Math ($...$)",
-                                            "Alt+Shift+M",
+                                            "Ctrl+M",
                                             move || {
                                                 on_action(ContextMenuAction::ShellCmd(
                                                     CommandId::TypstInsertMath,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Display Math Block ($ ... $)",
+                                            "Alt+Shift+E",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocToggleDisplayMath,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Insert / Wrap Link (#link)",
+                                            "Alt+Shift+K",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocInsertLink,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Blockquote (#quote[...])",
+                                            "Alt+Shift+Q",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocToggleBlockquote,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Task Checkbox (- [ ] / - [x])",
+                                            "Alt+C",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocToggleTaskCheckbox,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Fenced Code Block (```)",
+                                            "Alt+Shift+O",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocToggleCodeBlock,
                                                 ));
                                             },
                                         ))
@@ -509,6 +567,155 @@ pub(crate) fn editor_context_menu_view(
                                                 CommandId::TypstAddReviewComment,
                                             ));
                                         }))
+                                },
+                            ))
+                            .child(when(
+                                move || state.with(|s| s.is_markdown),
+                                move || {
+                                    view()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .pt(px(4.0))
+                                        .mt(px(4.0))
+                                        .border_t_1()
+                                        .border_color(move || theme().border)
+                                        .child(menu_heading("MARKDOWN FORMAT & TOOLS"))
+                                        .child(menu_item("Bold (**...**)", "Ctrl+B", move || {
+                                            on_action(ContextMenuAction::ShellCmd(
+                                                CommandId::TypstToggleBold,
+                                            ));
+                                        }))
+                                        .child(menu_item("Italic (*...*)", "Ctrl+I", move || {
+                                            on_action(ContextMenuAction::ShellCmd(
+                                                CommandId::TypstToggleItalic,
+                                            ));
+                                        }))
+                                        .child(menu_item(
+                                            "Underline (<u>...</u>)",
+                                            "Ctrl+U",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleUnderline,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Highlight (==...==)",
+                                            "Ctrl+Shift+H",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleHighlight,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Strikethrough (~~...~~)",
+                                            "Alt+S",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleStrike,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Inline Code (`...`)",
+                                            "Ctrl+E",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleInlineCode,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Inline Math ($...$)",
+                                            "Ctrl+M",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstInsertMath,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Display Math Block ($$...$$)",
+                                            "Alt+Shift+E",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocToggleDisplayMath,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Insert / Wrap Link ([text](url))",
+                                            "Alt+Shift+K",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocInsertLink,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Task Checkbox (- [ ] / - [x])",
+                                            "Alt+C",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocToggleTaskCheckbox,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Blockquote (> )",
+                                            "Alt+Shift+Q",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocToggleBlockquote,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Fenced Code Block (```)",
+                                            "Alt+Shift+O",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocToggleCodeBlock,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Cycle List (- / 1. / - [ ])",
+                                            "Alt+Shift+L",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstCycleList,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Increase Heading (#)",
+                                            "Ctrl+Shift+]",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstHeadingUp,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Horizontal Rule (---)",
+                                            "Alt+Shift+R",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::DocInsertHorizontalRule,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Paste Image from Clipboard",
+                                            "",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstPasteClipboardImage,
+                                                ));
+                                            },
+                                        ))
                                 },
                             ))
                             // 6. Surround, Comments, Indent & Folding (Zed + VS Code + Notepad++)
@@ -791,9 +998,27 @@ pub(crate) fn editor_context_menu_view(
                             .child(menu_item("SHA-256 Hash", "", move || {
                                 on_action(ContextMenuAction::ShellCmd(CommandId::Sha256HashText));
                             }))
-                            // 11. File, View, Spell Check & Navigation
+                            // 11. File, View, Insert & Navigation
                             .child(menu_divider())
-                            .child(menu_heading("FILE, VIEW & WRITING"))
+                            .child(menu_heading("INSERT, FILE & VIEW"))
+                            .child(menu_item(
+                                "Insert Date, Time & Week...",
+                                "Alt+Shift+D",
+                                move || {
+                                    on_action(ContextMenuAction::ShellCmd(
+                                        CommandId::OpenInsertDateTimeModal,
+                                    ));
+                                },
+                            ))
+                            .child(menu_item(
+                                "Quick Insert Date & Time",
+                                "Ctrl+Shift+Alt+D",
+                                move || {
+                                    on_action(ContextMenuAction::ShellCmd(
+                                        CommandId::QuickInsertDateTime,
+                                    ));
+                                },
+                            ))
                             .child(menu_item("Copy File Path", "Ctrl+K L", move || {
                                 on_action(ContextMenuAction::ShellCmd(CommandId::CopyFilePath));
                             }))

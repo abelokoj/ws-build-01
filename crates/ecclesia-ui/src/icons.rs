@@ -121,6 +121,8 @@ pub enum Icon {
     Presentation,
     /// Preview reading-theme / background palette switcher.
     Palette,
+    /// Insert date, time, and ISO week number clock icon.
+    Clock,
 }
 
 impl Icon {
@@ -239,6 +241,7 @@ impl Icon {
             Self::Palette => {
                 r#"<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>"#
             }
+            Self::Clock => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>"#,
         }
     }
 
@@ -287,11 +290,12 @@ impl Icon {
             Self::ListTree => 38,
             Self::Presentation => 39,
             Self::Palette => 40,
+            Self::Clock => 41,
         }
     }
 
     /// Total number of icons in [`Icon`].
-    pub const COUNT: usize = 41;
+    pub const COUNT: usize = 42;
 
     /// Computes and caches the optically normalized square `viewBox` (`(x, y, side, side)`) so
     /// this icon's rendered ink fills an exact [`OPTICAL_INK_FILL_RATIO`] (`82%`) span centered in
@@ -461,6 +465,7 @@ mod tests {
         Icon::ListTree,
         Icon::Presentation,
         Icon::Palette,
+        Icon::Clock,
     ];
 
     #[test]

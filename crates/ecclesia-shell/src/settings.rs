@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::datetime_insert::{DEFAULT_DATETIME_FORMAT, SavedDateTimePreset};
+
 /// Minimum user-selectable size (in px) for Typst sidebar & math symbol icons.
 pub const TYPST_ICON_SIZE_MIN: u16 = 12;
 /// Maximum user-selectable size (in px) for Typst sidebar & math symbol icons.
@@ -97,6 +99,12 @@ pub struct UserSettings {
     pub mini_animate_enabled: bool,
     /// Visual style of the GPU cursor animation (`"comet" | "line" | "glow"`).
     pub mini_animate_cursor_style: String,
+    /// Default format string used for Quick Insert Date & Time (`Ctrl+Shift+Alt+D`).
+    pub datetime_default_format: String,
+    /// When `true`, Insert Date & Time formats UTC instead of host local time.
+    pub datetime_use_utc: bool,
+    /// User-saved custom Date & Time format presets.
+    pub datetime_custom_presets: Vec<SavedDateTimePreset>,
 }
 
 impl Default for UserSettings {
@@ -137,6 +145,9 @@ impl Default for UserSettings {
             remember_last_session: true,
             mini_animate_enabled: true,
             mini_animate_cursor_style: "comet".to_owned(),
+            datetime_default_format: DEFAULT_DATETIME_FORMAT.to_owned(),
+            datetime_use_utc: false,
+            datetime_custom_presets: Vec::new(),
         }
     }
 }
@@ -545,6 +556,12 @@ mod tests {
             remember_last_session: false,
             mini_animate_enabled: false,
             mini_animate_cursor_style: "line".to_owned(),
+            datetime_default_format: "GGGG-[W]WW-E HH:mm".to_owned(),
+            datetime_use_utc: true,
+            datetime_custom_presets: vec![SavedDateTimePreset {
+                label: "Weekly Standup".to_owned(),
+                pattern: "[Week] WW · YYYY-MM-DD".to_owned(),
+            }],
         };
         settings.save(&dir).expect("save settings");
         let loaded = UserSettings::load(&dir);

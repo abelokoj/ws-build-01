@@ -7,10 +7,12 @@
 pub mod clipboard_img;
 pub mod commands;
 mod context_menu;
+pub mod datetime_insert;
 pub mod file_drop;
 mod fuzzy_picker_ui;
 mod grug_far_ui;
 pub mod markdown;
+pub mod markdown_editing;
 pub mod mini_animate;
 pub mod panels;
 pub mod preview_tabs;
@@ -39,6 +41,10 @@ use clipboard_img::{
 use commands::{CommandId, eval_quick_input, filter_commands, parse_go_to_line_query};
 use context_menu::{
     ContextMenuAction, EditorContextMenuState, editor_context_menu_view, trim_and_dedent_selection,
+};
+use datetime_insert::{
+    DEFAULT_DATETIME_FORMAT, DateTimeModalState, SavedDateTimePreset, TimeZoneMode,
+    datetime_modal_view, format_now,
 };
 use ecclesia_editor::{
     DocumentMetrics, ensure_pygments_highlighter, register_all_pygments_languages,
@@ -97,7 +103,17 @@ use fuzzy_picker_ui::{
     FuzzyPickerEntry, FuzzyPickerState, FuzzyPickerTab, fuzzy_picker_modal_view,
 };
 use grug_far_ui::{GrugFarState, GrugFileEntry, GrugLineDiff, grug_far_modal_view};
-use markdown::{MARKDOWN_SAMPLE, MarkdownViewMode, markdown_preview_pane, toggle_markdown_task};
+use markdown::{
+    MARKDOWN_SAMPLE, MarkdownViewMode, is_markdown_language, markdown_preview_pane,
+    toggle_markdown_task,
+};
+use markdown_editing::{
+    adjust_markdown_heading_level, cycle_markdown_list, format_markdown_url_paste_over_selection,
+    handle_markdown_smart_backspace, handle_markdown_smart_ctrl_enter, handle_markdown_smart_enter,
+    handle_markdown_smart_tab, insert_horizontal_rule, insert_or_wrap_link,
+    renumber_markdown_ordered_lists, set_heading_level, toggle_blockquote, toggle_code_block,
+    toggle_display_math, toggle_markdown_inline, toggle_task_checkbox,
+};
 use mini_animate::{
     CursorMotionStyle, CursorTrailRig, MotionMode, modal_enter_motion,
     trigger_panel_resize_animation,
@@ -411,6 +427,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let settings_open = signal(false);
     let settings_category = signal(SettingsCategory::All);
     let settings_search_query = signal(String::new());
+    let datetime_modal_open = signal(false);
+    let datetime_default_format =
+        signal(services.with(|s| s.user_settings.datetime_default_format.clone()));
+    let datetime_pattern_input =
+        signal(services.with(|s| s.user_settings.datetime_default_format.clone()));
+    let datetime_label_input = signal(String::new());
+    let datetime_tz_mode = signal(services.with(|s| {
+        if s.user_settings.datetime_use_utc {
+            TimeZoneMode::Utc
+        } else {
+            TimeZoneMode::Local
+        }
+    }));
+    let datetime_custom_presets =
+        signal(services.with(|s| s.user_settings.datetime_custom_presets.clone()));
     let typst_auto_compile = signal(services.with(|s| s.user_settings.typst_auto_compile));
     let markdown_auto_preview = signal(services.with(|s| s.user_settings.markdown_auto_preview));
     let md_mode = signal(if should_restore_full_state {
@@ -2477,7 +2508,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let sel_stats = compute_text_stats(&sel);
         let active_title =
             wb.with_untracked(|w| w.active_tab().map_or_else(String::new, |t| t.title.clone()));
-        let is_typst_now = is_typst_document(active_lang.get_untracked().as_str(), &active_title);
+        let active_lang_now = active_lang.get_untracked();
+        let is_typst_now = is_typst_document(active_lang_now.as_str(), &active_title);
+        let is_markdown_now = !is_typst_now && is_markdown_language(active_lang_now.as_str());
         let (misspelled_word, suggestions) = if spell_check_enabled.get_untracked() {
             if let Some(word_span) = SpellChecker::word_at_position(&buf, pos.line, pos.column) {
                 let is_ok = services.with(|s| s.spell_checker.is_correct(&word_span.word));
@@ -2504,6 +2537,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             selection_words: sel_stats.words,
             selection_chars: sel_stats.chars,
             is_typst: is_typst_now,
+            is_markdown: is_markdown_now,
         });
     };
 
@@ -3453,30 +3487,36 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
-    let run_inline_format = move |kind: InlineFormatKind, status: &'static str| {
-        if let Some(api) = editor_ref.api::<EditorApi>() {
-            let src = api.value();
-            let sels: Vec<EditRange> = api
-                .selections()
-                .into_iter()
-                .map(|s| {
-                    let (a, b) = if s.anchor <= s.head {
-                        (s.anchor, s.head)
-                    } else {
-                        (s.head, s.anchor)
-                    };
-                    EditRange::new(
-                        EditPosition::new(a.line, a.column),
-                        EditPosition::new(b.line, b.column),
-                    )
-                })
-                .collect();
-            let plan = toggle_inline_wrap(&src, &sels, kind);
-            if !plan.edits.is_empty() || !plan.selections.is_empty() {
-                apply_typst_edit_plan(plan, status);
+    let run_inline_format =
+        move |kind: InlineFormatKind, typst_status: &'static str, md_status: &'static str| {
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                let src = api.value();
+                let sels: Vec<EditRange> = api
+                    .selections()
+                    .into_iter()
+                    .map(|s| {
+                        let (a, b) = if s.anchor <= s.head {
+                            (s.anchor, s.head)
+                        } else {
+                            (s.head, s.anchor)
+                        };
+                        EditRange::new(
+                            EditPosition::new(a.line, a.column),
+                            EditPosition::new(b.line, b.column),
+                        )
+                    })
+                    .collect();
+                let is_md = is_markdown_language(active_lang.get_untracked().as_str());
+                let (plan, status) = if is_md {
+                    (toggle_markdown_inline(&src, &sels, kind), md_status)
+                } else {
+                    (toggle_inline_wrap(&src, &sels, kind), typst_status)
+                };
+                if !plan.edits.is_empty() || !plan.selections.is_empty() {
+                    apply_typst_edit_plan(plan, status);
+                }
             }
-        }
-    };
+        };
 
     let run_paste_clipboard_image = move || {
         let on_paste_dir = services.with(|s| s.user_settings.typst_on_paste_dir.clone());
@@ -3524,8 +3564,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 &image.bytes,
                 image.extension,
             ) {
-                Ok((saved_path, _rel)) => {
-                    let snippet = format_typst_dropped_asset(&saved_path, &doc_dir, false);
+                Ok((saved_path, rel)) => {
+                    let is_md = is_markdown_language(active_lang.get_untracked().as_str());
+                    let snippet = if is_md {
+                        let rel_posix = rel.replace('\\', "/");
+                        format!("![image]({rel_posix})")
+                    } else {
+                        format_typst_dropped_asset(&saved_path, &doc_dir, false)
+                    };
                     insert_snippet_at_caret(snippet, "Pasted image from clipboard");
                 }
                 Err(err) => {
@@ -4896,33 +4942,51 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             active_panel.set(None);
             toast_status.set(SharedString::from("Chain: Air-Gapped Deep Work active"));
         }
-        CommandId::TypstToggleBold => {
-            run_inline_format(InlineFormatKind::Bold, "Toggled bold (*...*)")
-        }
-        CommandId::TypstToggleItalic => {
-            run_inline_format(InlineFormatKind::Italic, "Toggled italic (_..._)")
-        }
-        CommandId::TypstToggleUnderline => {
-            run_inline_format(InlineFormatKind::Underline, "Toggled underline")
-        }
-        CommandId::TypstToggleHighlight => {
-            run_inline_format(InlineFormatKind::Highlight, "Toggled highlight")
-        }
-        CommandId::TypstToggleStrike => {
-            run_inline_format(InlineFormatKind::Strikethrough, "Toggled strikethrough")
-        }
-        CommandId::TypstToggleSuper => {
-            run_inline_format(InlineFormatKind::Superscript, "Toggled superscript")
-        }
-        CommandId::TypstToggleSub => {
-            run_inline_format(InlineFormatKind::Subscript, "Toggled subscript")
-        }
-        CommandId::TypstToggleInlineCode => {
-            run_inline_format(InlineFormatKind::InlineCode, "Toggled inline code")
-        }
-        CommandId::TypstToggleInlineMath => {
-            run_inline_format(InlineFormatKind::InlineMath, "Toggled inline math ($...$)")
-        }
+        CommandId::TypstToggleBold => run_inline_format(
+            InlineFormatKind::Bold,
+            "Toggled bold (*...*)",
+            "Toggled bold (**...**)",
+        ),
+        CommandId::TypstToggleItalic => run_inline_format(
+            InlineFormatKind::Italic,
+            "Toggled italic (_..._)",
+            "Toggled italic (*...*)",
+        ),
+        CommandId::TypstToggleUnderline => run_inline_format(
+            InlineFormatKind::Underline,
+            "Toggled underline",
+            "Toggled underline",
+        ),
+        CommandId::TypstToggleHighlight => run_inline_format(
+            InlineFormatKind::Highlight,
+            "Toggled highlight",
+            "Toggled highlight",
+        ),
+        CommandId::TypstToggleStrike => run_inline_format(
+            InlineFormatKind::Strikethrough,
+            "Toggled strikethrough",
+            "Toggled strikethrough",
+        ),
+        CommandId::TypstToggleSuper => run_inline_format(
+            InlineFormatKind::Superscript,
+            "Toggled superscript",
+            "Toggled superscript",
+        ),
+        CommandId::TypstToggleSub => run_inline_format(
+            InlineFormatKind::Subscript,
+            "Toggled subscript",
+            "Toggled subscript",
+        ),
+        CommandId::TypstToggleInlineCode => run_inline_format(
+            InlineFormatKind::InlineCode,
+            "Toggled inline code",
+            "Toggled inline code",
+        ),
+        CommandId::TypstToggleInlineMath => run_inline_format(
+            InlineFormatKind::InlineMath,
+            "Toggled inline math ($...$)",
+            "Toggled inline math ($...$)",
+        ),
         CommandId::TypstHeadingUp | CommandId::TypstHeadingDown => {
             let delta = if cmd == CommandId::TypstHeadingUp {
                 1
@@ -4946,9 +5010,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         )
                     })
                     .collect();
-                let plan = adjust_heading_level(&src, &sels, delta);
+                let is_md = is_markdown_language(active_lang.get_untracked().as_str());
+                let (plan, msg) = if is_md {
+                    (
+                        adjust_markdown_heading_level(&src, &sels, delta),
+                        "Adjusted Markdown heading level",
+                    )
+                } else {
+                    (
+                        adjust_heading_level(&src, &sels, delta),
+                        "Adjusted Typst heading level",
+                    )
+                };
                 if !plan.edits.is_empty() {
-                    apply_typst_edit_plan(plan, "Adjusted Typst heading level");
+                    apply_typst_edit_plan(plan, msg);
                 }
             }
         }
@@ -4970,10 +5045,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         )
                     })
                     .collect();
-                let cfg = services_dispatch.with(|s| s.user_settings.list_edit_config());
-                let plan = cycle_typst_list(&src, &sels, &cfg);
+                let is_md = is_markdown_language(active_lang.get_untracked().as_str());
+                let (plan, msg) = if is_md {
+                    (
+                        cycle_markdown_list(&src, &sels),
+                        "Cycled Markdown list type",
+                    )
+                } else {
+                    let cfg = services_dispatch.with(|s| s.user_settings.list_edit_config());
+                    (
+                        cycle_typst_list(&src, &sels, &cfg),
+                        "Cycled Typst list type",
+                    )
+                };
                 if !plan.edits.is_empty() {
-                    apply_typst_edit_plan(plan, "Cycled Typst list type");
+                    apply_typst_edit_plan(plan, msg);
                 }
             }
         }
@@ -4998,9 +5084,105 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         )
                     })
                     .collect();
-                let plan = wrap_inline_math(&src, &sels);
+                let is_md = is_markdown_language(active_lang.get_untracked().as_str());
+                let (plan, msg) = if is_md {
+                    (
+                        toggle_markdown_inline(&src, &sels, InlineFormatKind::InlineMath),
+                        "Toggled inline math ($...$)",
+                    )
+                } else {
+                    (wrap_inline_math(&src, &sels), "Inserted Typst inline math")
+                };
                 if !plan.edits.is_empty() || !plan.selections.is_empty() {
-                    apply_typst_edit_plan(plan, "Inserted Typst inline math");
+                    apply_typst_edit_plan(plan, msg);
+                }
+            }
+        }
+        CommandId::DocInsertLink
+        | CommandId::DocToggleDisplayMath
+        | CommandId::DocToggleCodeBlock
+        | CommandId::DocToggleBlockquote
+        | CommandId::DocToggleTaskCheckbox
+        | CommandId::DocInsertHorizontalRule
+        | CommandId::DocHeading1
+        | CommandId::DocHeading2
+        | CommandId::DocHeading3
+        | CommandId::DocHeading4
+        | CommandId::DocHeading5
+        | CommandId::DocHeading6 => {
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                let src = api.value();
+                let sels: Vec<EditRange> = api
+                    .selections()
+                    .into_iter()
+                    .map(|s| {
+                        let (a, b) = if s.anchor <= s.head {
+                            (s.anchor, s.head)
+                        } else {
+                            (s.head, s.anchor)
+                        };
+                        EditRange::new(
+                            EditPosition::new(a.line, a.column),
+                            EditPosition::new(b.line, b.column),
+                        )
+                    })
+                    .collect();
+                let is_typst = active_lang.get_untracked().as_str() == "typst";
+                let (plan, msg) = match cmd {
+                    CommandId::DocInsertLink => (
+                        insert_or_wrap_link(&src, &sels, is_typst),
+                        if is_typst {
+                            "Inserted Typst link (#link)"
+                        } else {
+                            "Inserted Markdown link"
+                        },
+                    ),
+                    CommandId::DocToggleDisplayMath => (
+                        toggle_display_math(&src, &sels, is_typst),
+                        "Toggled display math block",
+                    ),
+                    CommandId::DocToggleCodeBlock => {
+                        (toggle_code_block(&src, &sels), "Toggled fenced code block")
+                    }
+                    CommandId::DocToggleBlockquote => (
+                        toggle_blockquote(&src, &sels, is_typst),
+                        "Toggled blockquote",
+                    ),
+                    CommandId::DocToggleTaskCheckbox => {
+                        (toggle_task_checkbox(&src, &sels), "Toggled task checkbox")
+                    }
+                    CommandId::DocInsertHorizontalRule => (
+                        insert_horizontal_rule(&src, &sels, is_typst),
+                        "Inserted horizontal rule",
+                    ),
+                    CommandId::DocHeading1 => (
+                        set_heading_level(&src, &sels, 1, is_typst),
+                        "Toggled Heading 1",
+                    ),
+                    CommandId::DocHeading2 => (
+                        set_heading_level(&src, &sels, 2, is_typst),
+                        "Toggled Heading 2",
+                    ),
+                    CommandId::DocHeading3 => (
+                        set_heading_level(&src, &sels, 3, is_typst),
+                        "Toggled Heading 3",
+                    ),
+                    CommandId::DocHeading4 => (
+                        set_heading_level(&src, &sels, 4, is_typst),
+                        "Toggled Heading 4",
+                    ),
+                    CommandId::DocHeading5 => (
+                        set_heading_level(&src, &sels, 5, is_typst),
+                        "Toggled Heading 5",
+                    ),
+                    CommandId::DocHeading6 => (
+                        set_heading_level(&src, &sels, 6, is_typst),
+                        "Toggled Heading 6",
+                    ),
+                    _ => unreachable!(),
+                };
+                if !plan.edits.is_empty() || !plan.selections.is_empty() {
+                    apply_typst_edit_plan(plan, msg);
                 }
             }
         }
@@ -5453,6 +5635,53 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 next.label()
             )));
         }
+        CommandId::OpenInsertDateTimeModal => {
+            datetime_pattern_input.set(datetime_default_format.get_untracked());
+            datetime_modal_open.set(true);
+        }
+        CommandId::QuickInsertDateTime => {
+            let pat = datetime_default_format.get_untracked();
+            let tz = datetime_tz_mode.get_untracked();
+            let rendered = format_now(&pat, tz).rendered;
+            insert_snippet_at_caret(rendered.clone(), "Inserted date & time");
+            toast_status.set(SharedString::from(format!("Inserted: {rendered}")));
+        }
+    };
+
+    // Document-aware formatting check: true when the user is actively typing inside a Markdown
+    // or Typst document with no blocking modal open (`Ctrl+B` -> Bold, `Ctrl+Shift+H` -> Highlight).
+    let is_doc_editor_focused = move || {
+        if !editor_focused.get_untracked() {
+            return false;
+        }
+        let lang = active_lang.get_untracked();
+        let is_doc = lang.as_str() == "typst" || is_markdown_language(lang.as_str());
+        if !is_doc {
+            return false;
+        }
+        let any_modal = home_open.get_untracked()
+            || hex_mode.get_untracked()
+            || quick_open.get_untracked()
+            || go_to_line_open.get_untracked()
+            || settings_open.get_untracked()
+            || datetime_modal_open.get_untracked()
+            || summary_open.get_untracked()
+            || ws_popover_open.get_untracked()
+            || break_mode.get_untracked()
+            || fuzzy_picker.with_untracked(|f| f.open)
+            || grug_far.with_untracked(|g| g.open)
+            || context_menu.with_untracked(|m| m.open)
+            || typst_assist.with_untracked(|a| a.open)
+            || export_modal.with_untracked(|m| m.open)
+            || matrix_modal.with_untracked(|m| m.open)
+            || code_actions_state.with_untracked(|c| c.open)
+            || comment_composer.with_untracked(|c| c.open)
+            || rename_symbol_modal.with_untracked(|r| r.open)
+            || references_popover.with_untracked(|r| r.open)
+            || color_picker_state.with_untracked(|c| c.open)
+            || presentation_state.with_untracked(|p| p.open)
+            || active_asset_preview.with_untracked(Option::is_some);
+        !any_modal
     };
 
     // Global VS Code + Tinymist default keyboard shortcuts (`KeyScope::App`, `When::Always`,
@@ -5472,6 +5701,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             chord_pending,
             toast_status,
         },
+        is_doc_editor_focused,
         dispatch,
         move |idx| {
             let target =
@@ -5485,6 +5715,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             editor_completion_open.set(false);
             if fuzzy_picker.with_untracked(|f| f.open) {
                 fuzzy_picker.update(|f| f.open = false);
+                return true;
+            }
+            if datetime_modal_open.get_untracked() {
+                datetime_modal_open.set(false);
                 return true;
             }
             if grug_far.with_untracked(|g| g.open) {
@@ -5648,6 +5882,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let any_overlay_open = quick_open.get()
             || go_to_line_open.get()
             || settings_open.get()
+            || datetime_modal_open.get()
             || summary_open.get()
             || ws_popover_open.get()
             || break_mode.get()
@@ -5674,21 +5909,24 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     });
 
-    // Reactive Typst smart-key scope: ONLY active while the code editor itself has keyboard focus,
-    // no modal/popover/completion popup is open, and a `.typ` buffer is active (or a SnippetSession
-    // is active). Because `on_key_with` bindings inside `effect(...)` auto-dispose on re-run, input
-    // fields and non-Typst buffers keep 100% native `Enter`/`Tab`/`Backspace`/`Ctrl+V`, while Typst
-    // buffers get zero double-newlines or trailing tabs!
+    // Reactive Markdown & Typst smart-key scope: ONLY active while the code editor itself has
+    // keyboard focus, no modal/popover/completion popup is open, and a `.typ` or `.md` buffer is
+    // active (or a SnippetSession is active). Because `on_key_with` bindings inside `effect(...)`
+    // auto-dispose on re-run, input fields and code buffers keep 100% native editor shortcuts!
     effect(move || {
         let _rev = editor_focus_rev.get();
         let has_snippet =
             snippet_session.with(|s| s.as_ref().is_some_and(SnippetSession::is_active));
-        let is_typst_active = active_lang.get().as_str() == "typst";
+        let lang_now = active_lang.get();
+        let is_typst_active = lang_now.as_str() == "typst";
+        let is_markdown_active = !is_typst_active && is_markdown_language(lang_now.as_str());
+        let is_doc_active = is_typst_active || is_markdown_active;
         let modal_open = home_open.get()
             || hex_mode.get()
             || quick_open.get()
             || go_to_line_open.get()
             || settings_open.get()
+            || datetime_modal_open.get()
             || summary_open.get()
             || ws_popover_open.get()
             || break_mode.get()
@@ -5707,7 +5945,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             || color_picker_state.with(|c| c.open)
             || presentation_state.with(|p| p.open)
             || active_asset_preview.with(Option::is_some);
-        if !editor_focused.get() || modal_open || (!is_typst_active && !has_snippet) {
+        if !editor_focused.get() || modal_open || (!is_doc_active && !has_snippet) {
             return;
         }
 
@@ -5719,6 +5957,43 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             for_focus: false,
             over_focused: nsh_core::keymap::OverFocused::Always,
         };
+
+        // Intuitive VS Code (`Markdown All in One` + `Typst Companion`) single-chord document
+        // shortcuts while editing Markdown or Typst:
+        // - `Ctrl+B` Bold & `Ctrl+Shift+H` Highlight (via document-aware `shortcuts.rs`)
+        // - `Ctrl+I` Italic, `Ctrl+U` Underline, `Ctrl+E` Inline Code, `Ctrl+M` Inline Math
+        // - `Alt+S` & `Ctrl+Shift+U` Strikethrough (`Markdown All in One` / `Typst Companion`)
+        // - `Alt+C` Task List Checkbox (`Markdown All in One`)
+        // - `Ctrl+Shift+]` / `Ctrl+Shift+[` Heading Level Up / Down (code files keep native Fold)
+        if is_doc_active {
+            on_key_with("mod+i", ed_key_opts, move |_| {
+                dispatch(CommandId::TypstToggleItalic);
+            });
+            on_key_with("mod+u", ed_key_opts, move |_| {
+                dispatch(CommandId::TypstToggleUnderline);
+            });
+            on_key_with("mod+e", ed_key_opts, move |_| {
+                dispatch(CommandId::TypstToggleInlineCode);
+            });
+            on_key_with("ctrl+m", ed_key_opts, move |_| {
+                dispatch(CommandId::TypstInsertMath);
+            });
+            on_key_with("alt+s", ed_key_opts, move |_| {
+                dispatch(CommandId::TypstToggleStrike);
+            });
+            on_key_with("mod+shift+u", ed_key_opts, move |_| {
+                dispatch(CommandId::TypstToggleStrike);
+            });
+            on_key_with("alt+c", ed_key_opts, move |_| {
+                dispatch(CommandId::DocToggleTaskCheckbox);
+            });
+            on_key_with("mod+shift+]", ed_key_opts, move |_| {
+                dispatch(CommandId::TypstHeadingUp);
+            });
+            on_key_with("mod+shift+[", ed_key_opts, move |_| {
+                dispatch(CommandId::TypstHeadingDown);
+            });
+        }
 
         // Smart Typst `Tab`: 1) step active SnippetSession tabstops, 2) expand exact Typst snippet
         // trigger (`@a`, `FRAC`, `FIG`, etc. respecting math/markup scope), 3) smart list indent,
@@ -5779,6 +6054,22 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             return;
                         }
                     }
+                } else if is_markdown_language(active_lang.get_untracked().as_str()) {
+                    let sels = api.selections();
+                    if sels.len() == 1 && sels[0].anchor == sels[0].head {
+                        let pos = sels[0].head;
+                        let src = api.value();
+                        let cfg = services.with(|s| s.user_settings.list_edit_config());
+                        if let Some(plan) = handle_markdown_smart_tab(
+                            &src,
+                            EditPosition::new(pos.line, pos.column),
+                            false,
+                            &cfg,
+                        ) {
+                            apply_typst_edit_plan(plan, "Indented Markdown list item");
+                            return;
+                        }
+                    }
                 }
                 api.run(EditorCommand::Indent);
             }
@@ -5817,6 +6108,22 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             EditRange::collapsed(EditPosition::new(pos.line, pos.column));
                         if let Some(plan) = handle_smart_tab(&src, &[caret_range], true, &cfg) {
                             apply_typst_edit_plan(plan, "Outdented Typst list item");
+                            return;
+                        }
+                    }
+                } else if is_markdown_language(active_lang.get_untracked().as_str()) {
+                    let sels = api.selections();
+                    if sels.len() == 1 && sels[0].anchor == sels[0].head {
+                        let pos = sels[0].head;
+                        let src = api.value();
+                        let cfg = services.with(|s| s.user_settings.list_edit_config());
+                        if let Some(plan) = handle_markdown_smart_tab(
+                            &src,
+                            EditPosition::new(pos.line, pos.column),
+                            true,
+                            &cfg,
+                        ) {
+                            apply_typst_edit_plan(plan, "Outdented Markdown list item");
                             return;
                         }
                     }
@@ -5922,7 +6229,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         let clip_text = nsh_core::prelude::clipboard_text().await;
                         if !clip_text.is_empty()
                             && let Some(wrapped) =
-                                format_url_paste_over_selection(&selected_now, &clip_text, false)
+                                format_url_paste_over_selection(&clip_text, &selected_now, false)
                         {
                             insert_snippet_at_caret(wrapped, "Wrapped selection in #link(...)");
                             return;
@@ -6014,6 +6321,151 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             });
             on_key_with("alt+down", ed_repeat_opts, move |_| {
                 move_line_and_renumber(EditorCommand::MoveLinesDown);
+            });
+        } else if is_markdown_active {
+            // Smart Markdown `Ctrl+Enter`: toggle task checkbox in place or insert aligned list
+            // continuation line (fallback: native `EditorCommand::NewlineBelow`).
+            on_key_with("ctrl+enter", ed_key_opts, move |_| {
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    let sels = api.selections();
+                    if sels.len() == 1 && sels[0].anchor == sels[0].head {
+                        let pos = sels[0].head;
+                        let src = api.value();
+                        if let Some(plan) = handle_markdown_smart_ctrl_enter(
+                            &src,
+                            EditPosition::new(pos.line, pos.column),
+                        ) {
+                            apply_typst_edit_plan(plan, "Toggled Markdown task / continuation");
+                            return;
+                        }
+                    }
+                    api.run(EditorCommand::NewlineBelow);
+                }
+            });
+
+            // Smart Markdown `Enter`: list/task/blockquote continuation or clean exit on empty marker.
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    repeat: true,
+                    ..ed_key_opts
+                },
+                move |_| {
+                    if let Some(api) = editor_ref.api::<EditorApi>() {
+                        let sels = api.selections();
+                        if sels.len() == 1 && sels[0].anchor == sels[0].head {
+                            let pos = sels[0].head;
+                            let src = api.value();
+                            if let Some(plan) = handle_markdown_smart_enter(
+                                &src,
+                                EditPosition::new(pos.line, pos.column),
+                            ) {
+                                apply_typst_edit_plan(plan, "Continued Markdown list");
+                                return;
+                            }
+                        }
+                        api.run(EditorCommand::Newline);
+                    }
+                },
+            );
+
+            // Smart Markdown `Backspace`: strip empty list/task/blockquote prefix cleanly.
+            on_key_with(
+                "backspace",
+                KeyOptions {
+                    repeat: true,
+                    ..ed_key_opts
+                },
+                move |_| {
+                    if let Some(api) = editor_ref.api::<EditorApi>() {
+                        let sels = api.selections();
+                        if sels.len() == 1 && sels[0].anchor == sels[0].head {
+                            let pos = sels[0].head;
+                            let src = api.value();
+                            if let Some(plan) = handle_markdown_smart_backspace(
+                                &src,
+                                EditPosition::new(pos.line, pos.column),
+                            ) {
+                                apply_typst_edit_plan(plan, "Removed Markdown list marker");
+                                return;
+                            }
+                        }
+                        api.run(EditorCommand::DeleteBackward);
+                    }
+                },
+            );
+
+            // Smart `Ctrl+V` in Markdown: clipboard image -> `![image](...)`, URL over selection ->
+            // `[selection](url)`, otherwise native `EditorCommand::Paste`.
+            on_key_with("mod+v", ed_key_opts, move |_| {
+                let selected_now = editor_ref
+                    .api::<EditorApi>()
+                    .map(|api| api.selected_text())
+                    .unwrap_or_default();
+                spawn(async move {
+                    if let Some(img) = nsh_core::prelude::clipboard_image().await
+                        && decode_clipboard_image_data_uri(&img.url).is_some()
+                    {
+                        run_paste_clipboard_image();
+                        return;
+                    }
+                    if !selected_now.is_empty() {
+                        let clip_text = nsh_core::prelude::clipboard_text().await;
+                        if !clip_text.is_empty()
+                            && let Some(wrapped) =
+                                format_markdown_url_paste_over_selection(&clip_text, &selected_now)
+                        {
+                            insert_snippet_at_caret(wrapped, "Wrapped selection in Markdown link");
+                            return;
+                        }
+                    }
+                    if let Some(api) = editor_ref.api::<EditorApi>() {
+                        api.run(EditorCommand::Paste);
+                    }
+                });
+            });
+
+            // Post-Move-Line Ordered List Renumbering (`Alt+Up` / `Alt+Down`) in Markdown.
+            let move_md_line_and_renumber = move |cmd: EditorCommand| {
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    api.run(cmd);
+                    let updated = api.value();
+                    let cur_line = api.selections().last().map_or(0, |s| s.head.line);
+                    if auto_renumber_lists.get_untracked() {
+                        let edits = renumber_markdown_ordered_lists(&updated, cur_line);
+                        if !edits.is_empty() {
+                            let cur_sels: Vec<EditRange> = api
+                                .selections()
+                                .into_iter()
+                                .map(|s| {
+                                    EditRange::new(
+                                        EditPosition::new(s.anchor.line, s.anchor.column),
+                                        EditPosition::new(s.head.line, s.head.column),
+                                    )
+                                })
+                                .collect();
+                            apply_typst_edit_plan(
+                                EditPlan {
+                                    edits,
+                                    selections: cur_sels,
+                                },
+                                "Moved line & renumbered Markdown list",
+                            );
+                            return;
+                        }
+                    }
+                    on_editor_text_changed(updated, "Moved line");
+                }
+            };
+            let ed_repeat_opts = KeyOptions {
+                repeat: true,
+                ..ed_key_opts
+            };
+            on_key_with("alt+up", ed_repeat_opts, move |_| {
+                move_md_line_and_renumber(EditorCommand::MoveLinesUp);
+            });
+            on_key_with("alt+down", ed_repeat_opts, move |_| {
+                move_md_line_and_renumber(EditorCommand::MoveLinesDown);
             });
         }
     });
@@ -9058,10 +9510,80 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         remember_last_session.set(defaults.remember_last_session);
                         typst_path_input.set(defaults.typst_binary_path);
                         tinymist_path_input.set(defaults.tinymist_binary_path);
+                        datetime_default_format.set(defaults.datetime_default_format.clone());
+                        datetime_pattern_input.set(defaults.datetime_default_format);
+                        datetime_tz_mode.set(TimeZoneMode::Local);
+                        datetime_custom_presets.set(defaults.datetime_custom_presets);
                         persist_session_state(false);
                         toast_status.set(SharedString::from("Settings reset to defaults (Light Mode)"));
                     },
                     move || settings_open.set(false),
+                )
+            },
+        ))
+        // 7a-dt. Insert Date, Time & ISO Week Number Picker / Customizer (`Alt+Shift+D`)
+        .child(when(
+            move || datetime_modal_open.get(),
+            move || {
+                datetime_modal_view(
+                    DateTimeModalState {
+                        pattern_input: datetime_pattern_input,
+                        custom_label_input: datetime_label_input,
+                        tz_mode: datetime_tz_mode,
+                        custom_presets: datetime_custom_presets,
+                        default_format: datetime_default_format,
+                        mini_animate_enabled,
+                    },
+                    move |rendered: String| {
+                        datetime_modal_open.set(false);
+                        insert_snippet_at_caret(rendered.clone(), "Inserted date & time");
+                        toast_status.set(SharedString::from(format!("Inserted: {rendered}")));
+                    },
+                    move |pat: String, tz: TimeZoneMode| {
+                        let cleaned = if pat.trim().is_empty() {
+                            DEFAULT_DATETIME_FORMAT.to_owned()
+                        } else {
+                            pat.trim().to_owned()
+                        };
+                        datetime_default_format.set(cleaned.clone());
+                        datetime_tz_mode.set(tz);
+                        services.with_mut(|mut s| {
+                            s.user_settings.datetime_default_format = cleaned.clone();
+                            s.user_settings.datetime_use_utc = tz == TimeZoneMode::Utc;
+                            s.persist_user_settings();
+                        });
+                        toast_status.set(SharedString::from(format!(
+                            "Default Date/Time format saved: {cleaned}"
+                        )));
+                    },
+                    move |preset: SavedDateTimePreset| {
+                        let label = preset.label.clone();
+                        datetime_custom_presets.update(|list| {
+                            list.retain(|existing| existing.label != preset.label);
+                            list.push(preset);
+                        });
+                        let updated_list = datetime_custom_presets.get_untracked();
+                        services.with_mut(|mut s| {
+                            s.user_settings.datetime_custom_presets = updated_list;
+                            s.persist_user_settings();
+                        });
+                        toast_status
+                            .set(SharedString::from(format!("Saved custom preset: {label}")));
+                    },
+                    move |idx: usize| {
+                        datetime_custom_presets.update(|list| {
+                            if idx < list.len() {
+                                list.remove(idx);
+                            }
+                        });
+                        let updated_list = datetime_custom_presets.get_untracked();
+                        services.with_mut(|mut s| {
+                            s.user_settings.datetime_custom_presets = updated_list;
+                            s.persist_user_settings();
+                        });
+                        toast_status.set(SharedString::from("Removed custom Date/Time preset"));
+                    },
+                    move || datetime_modal_open.set(false),
                 )
             },
         ))

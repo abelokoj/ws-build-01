@@ -1111,6 +1111,7 @@ dependencies = [
 name = "ecclesia-shell"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dirs",
  "ecclesia-dap",
  "ecclesia-editor",
