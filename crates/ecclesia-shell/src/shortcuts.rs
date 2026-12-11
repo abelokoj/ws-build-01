@@ -10,7 +10,7 @@
 //! `Alt+Up/Down`, `Shift+Alt+Up/Down`, `Ctrl+Shift+K/L`, `Ctrl+.` Quick Fix, `F3`, `F12`, etc.).
 
 use nsh_base::editor::{EditorLanguage, register_language};
-use nsh_base::{Editor, EditorApi};
+use nsh_base::{Editor, EditorApi, EditorCommand};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
@@ -413,6 +413,12 @@ pub(crate) fn register_shell_shortcuts(
         if handles.break_mode.get_untracked() {
             handles.break_mode.set(false);
             focus_editor();
+            return;
+        }
+        // No overlay was open: delegate `Escape` to the editor so multi-cursors (`Ctrl+D`)
+        // and selections collapse back to a single caret cleanly.
+        if let Some(api) = handles.editor_ref.api::<EditorApi>() {
+            api.run(EditorCommand::SingleSelection);
         }
     });
 }
@@ -523,6 +529,38 @@ mod tests {
                 assert!(
                     seen.insert(parsed),
                     "duplicate global shortcut {spec:?} on {os:?}"
+                );
+            }
+
+            // Sacred native editor clipboard, undo/redo, selection & comment shortcuts must NEVER
+            // be shadowed by `GLOBAL_SHORTCUT_KEYS` (`OverFocused::Always`)!
+            let sacred_editor_keys = [
+                "mod+c",
+                "mod+x",
+                "mod+v",
+                "mod+a",
+                "mod+z",
+                "mod+shift+z",
+                "mod+d",
+                "mod+l",
+                "mod+shift+l",
+                "mod+shift+k",
+                "mod+/",
+                "shift+alt+a",
+            ];
+            for &sacred in &sacred_editor_keys {
+                let parsed = Keystroke::parse_with(sacred, apple)
+                    .unwrap_or_else(|err| panic!("invalid sacred key {sacred:?}: {err}"));
+                assert!(
+                    !seen.contains(&parsed),
+                    "global shortcut shadows native editor key {sacred:?} on {os:?}"
+                );
+            }
+            if !apple {
+                let redo = Keystroke::parse_with("ctrl+y", false).expect("ctrl+y");
+                assert!(
+                    !seen.contains(&redo),
+                    "global shortcut shadows native editor Redo (`ctrl+y`) on {os:?}"
                 );
             }
 

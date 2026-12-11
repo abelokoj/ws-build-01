@@ -1,7 +1,17 @@
-//! Theme-styled editor right-click context menu (`on_context_menu` & `Shift+F10`) featuring
-//! live offline spell-check quick fixes, standard clipboard/selection actions, selection-aware
-//! case conversions (Title Case, UPPERCASE, lowercase, Sentence case, camelCase, PascalCase,
-//! snake_case, kebab-case, CONSTANT_CASE, Invert Case), writing & line operations, and encoders.
+//! Theme-styled editor right-click context menu (`on_context_menu` & `Shift+F10`) combining the
+//! signature selection & text actions from **VS Code**, **Zed**, and **Notepad++**:
+//!
+//! - **VS Code:** Cut/Copy/Paste/Delete, Add Next & Change All Occurrences, Expand/Shrink
+//!   Selection, Split Selection into Lines, Go to Definition, Find All References, Rename Symbol,
+//!   Code Actions / Quick Fixes, Format Document, Command Palette, Line/Block Comments, Fold/Unfold.
+//! - **Zed:** Copy Trimmed (dedented), Find Selection in File, Search Selection in Project,
+//!   Surround Selection (`(...)`, `"..."`, `` `...` ``, `[...]`, `{...}`), Duplicate/Move Lines,
+//!   Copy File Path.
+//! - **Notepad++:** 5-Color Style Token Highlighting (highlight all occurrences in Cyan / Amber /
+//!   Rose / Violet / Emerald + Clear Styles), 10 Case Conversions, Line Sort / Deduplicate /
+//!   Reverse / Join / Wrap / Trim / Number / Quotes / Slugify, JSON / Base64 / URL / HTML /
+//!   SHA-256 Encoders, Search on Web (respecting Air-Gapped Offline Mode), Word & Selection Count.
+//! - **Plus:** Live Offline Spell-Check Quick Fixes & Native Typst Authoring Formatting.
 
 use ecclesia_search::WordSpanAtCursor;
 use ecclesia_ui::controls::keycap;
@@ -25,6 +35,8 @@ pub(crate) struct EditorContextMenuState {
     pub suggestions: Vec<String>,
     /// Whether the editor currently has a non-empty text selection.
     pub has_selection: bool,
+    /// Exact text currently selected (or empty when caret only).
+    pub selected_text: String,
     /// Word count inside the current selection (0 when no selection).
     pub selection_words: usize,
     /// Character count inside the current selection (0 when no selection).
@@ -48,10 +60,55 @@ pub(crate) enum ContextMenuAction {
     AddToDictionary(String),
     /// Ignore the misspelled word for this session.
     IgnoreWord(String),
-    /// Run a native `nsh_base::EditorCommand` (Cut, Copy, Paste, Select, Comment, Fold).
+    /// Run a native `nsh_base::EditorCommand` (Cut, Copy, Paste, Delete, Select, Multi-Cursor,
+    /// Expand/Shrink, Duplicate/Move Lines, Indent/Outdent, Comment, Fold/Unfold).
     EditorCmd(EditorCommand),
-    /// Dispatch a shell [`CommandId`] (selection-aware Case/Line/Encode transforms, View toggles).
+    /// Dispatch a shell [`CommandId`] (selection-aware Case/Line/Encode transforms, LSP, View).
     ShellCmd(CommandId),
+    /// Zed-style Copy Trimmed: dedent/trim the active selection and write to the system clipboard.
+    CopyTrimmedSelection,
+    /// Zed / Notepad++: populate the buffer Find panel with the selected text and focus Search.
+    FindSelectionInFile,
+    /// Zed / VS Code: open Workspace Grep Fuzzy Picker pre-filled with the selected text.
+    SearchSelectionInProject,
+    /// Zed / LazyVim: surround the active selection with a delimiter pair (`(`, `"`, `` ` ``, `[`, `{`).
+    SurroundWith(char),
+    /// Notepad++ 5-Color Style Token: highlight every occurrence of the selection/word in slot `1..=5`.
+    StyleTokenSlot(u8),
+    /// Notepad++: clear all 5 Style Token highlight slots.
+    ClearAllStyleTokens,
+    /// Notepad++: search the selected text on the web (blocked cleanly in Air-Gapped Offline Mode).
+    SearchSelectionOnWeb,
+}
+
+/// Removes shared leading indentation and trims surrounding blank lines from `text` (Zed Copy Trimmed).
+#[must_use]
+pub(crate) fn trim_and_dedent_selection(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return text.trim().to_owned();
+    }
+    let min_indent = lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count()
+        })
+        .min()
+        .unwrap_or(0);
+    let dedented: Vec<&str> = lines
+        .iter()
+        .map(|line| {
+            if line.len() >= min_indent && line.is_char_boundary(min_indent) {
+                &line[min_indent..]
+            } else {
+                line.trim_start()
+            }
+        })
+        .collect();
+    dedented.join("\n").trim().to_owned()
 }
 
 /// Renders the positioned floating editor context menu with click-outside dismissal.
@@ -61,10 +118,11 @@ pub(crate) fn editor_context_menu_view(
     on_close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let snap = state.get_untracked();
-    let left_x = snap.x.clamp(12.0, 828.0);
-    let top_y = snap.y.clamp(42.0, 260.0);
+    let left_x = snap.x.clamp(12.0, 1480.0);
+    let top_y = snap.y.clamp(42.0, 380.0);
+    let has_sel = snap.has_selection;
     let scope_badge = if snap.is_typst {
-        if snap.has_selection {
+        if has_sel {
             format!(
                 "Typst · Selection · {}w / {}ch",
                 snap.selection_words, snap.selection_chars
@@ -72,7 +130,7 @@ pub(crate) fn editor_context_menu_view(
         } else {
             "Typst · Document / Caret".to_owned()
         }
-    } else if snap.has_selection {
+    } else if has_sel {
         format!(
             "Selection · {}w / {}ch",
             snap.selection_words, snap.selection_chars
@@ -106,9 +164,10 @@ pub(crate) fn editor_context_menu_view(
                 .absolute()
                 .left(px(left_x))
                 .top(px(top_y))
-                .w(px(316.0))
-                .max_h(px(480.0))
+                .w(px(336.0))
+                .max_h(px(520.0))
                 .flex_col()
+                .overflow_hidden()
                 .rounded(px(10.0))
                 .bg(move || theme().popover)
                 .border_1()
@@ -121,6 +180,7 @@ pub(crate) fn editor_context_menu_view(
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .bg(move || theme().sidebar)
                         .border_b_1()
                         .border_color(move || theme().border)
                         .child(
@@ -132,6 +192,7 @@ pub(crate) fn editor_context_menu_view(
                         .child(view().flex_1())
                         .child(
                             button()
+                                .cursor(Cursor::Pointer)
                                 .on_press(on_close)
                                 .px(px(6.0))
                                 .py(px(2.0))
@@ -145,7 +206,7 @@ pub(crate) fn editor_context_menu_view(
                         ),
                 )
                 .child(
-                    scroll().smooth_wheel(true).flex_1().child(
+                    scroll().smooth_wheel(true).flex_1().min_h(px(0.0)).child(
                         view()
                             .flex_col()
                             .p(px(6.0))
@@ -211,16 +272,155 @@ pub(crate) fn editor_context_menu_view(
                                         }))
                                 },
                             ))
-                            // 1b. Typst Authoring Format & Tinymist LSP Tools (only for `.typ` buffers)
+                            // 2. Clipboard & Selection Core (VS Code + Zed + Notepad++)
+                            .child(menu_heading("EDIT & SELECTION"))
+                            .child(menu_item("Cut", "Ctrl+X", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Cut));
+                            }))
+                            .child(menu_item("Copy", "Ctrl+C", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Copy));
+                            }))
+                            .child(when(
+                                move || has_sel,
+                                move || {
+                                    menu_item("Copy Trimmed", "Zed", move || {
+                                        on_action(ContextMenuAction::CopyTrimmedSelection);
+                                    })
+                                },
+                            ))
+                            .child(menu_item("Paste", "Ctrl+V", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Paste));
+                            }))
+                            .child(when(
+                                move || has_sel,
+                                move || {
+                                    menu_item("Delete Selection", "Del", move || {
+                                        on_action(ContextMenuAction::EditorCmd(
+                                            EditorCommand::DeleteForward,
+                                        ));
+                                    })
+                                },
+                            ))
+                            .child(menu_item("Select All", "Ctrl+A", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::SelectAll));
+                            }))
+                            .child(menu_item("Select Line", "Ctrl+L", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::SelectLine));
+                            }))
+                            // 3. Selection Search, Multi-Cursor & Smart Range (VS Code + Zed + Notepad++)
+                            .child(menu_divider())
+                            .child(menu_heading("SELECTION & SEARCH"))
+                            .child(when(
+                                move || has_sel,
+                                move || {
+                                    view()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(menu_item(
+                                            "Find Selection in File",
+                                            "Ctrl+F",
+                                            move || {
+                                                on_action(ContextMenuAction::FindSelectionInFile);
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Search Selection in Project",
+                                            "Alt+Shift+P",
+                                            move || {
+                                                on_action(
+                                                    ContextMenuAction::SearchSelectionInProject,
+                                                );
+                                            },
+                                        ))
+                                        .child(menu_item(
+                                            "Search Selection on Web",
+                                            "Web",
+                                            move || {
+                                                on_action(ContextMenuAction::SearchSelectionOnWeb);
+                                            },
+                                        ))
+                                },
+                            ))
+                            .child(menu_item("Add Next Occurrence", "Ctrl+D", move || {
+                                on_action(ContextMenuAction::EditorCmd(
+                                    EditorCommand::SelectNextOccurrence,
+                                ));
+                            }))
+                            .child(menu_item(
+                                "Change All Occurrences",
+                                "Ctrl+Shift+L",
+                                move || {
+                                    on_action(ContextMenuAction::EditorCmd(
+                                        EditorCommand::SelectAllOccurrences,
+                                    ));
+                                },
+                            ))
+                            .child(menu_item("Expand Selection", "Alt+Shift+→", move || {
+                                on_action(ContextMenuAction::EditorCmd(
+                                    EditorCommand::ExpandSelection,
+                                ));
+                            }))
+                            .child(menu_item("Shrink Selection", "Alt+Shift+←", move || {
+                                on_action(ContextMenuAction::EditorCmd(
+                                    EditorCommand::ShrinkSelection,
+                                ));
+                            }))
+                            .child(menu_item(
+                                "Split Selection into Lines",
+                                "Alt+Shift+I",
+                                move || {
+                                    on_action(ContextMenuAction::EditorCmd(
+                                        EditorCommand::SplitSelectionIntoLines,
+                                    ));
+                                },
+                            ))
+                            // 4. Code Navigation & Refactor (VS Code + Zed)
+                            .child(menu_divider())
+                            .child(menu_heading("CODE & NAVIGATION"))
+                            .child(menu_item("Go to Definition", "F12", move || {
+                                on_action(ContextMenuAction::ShellCmd(
+                                    CommandId::TypstGoToDefinition,
+                                ));
+                            }))
+                            .child(menu_item("Find All References", "Shift+F12", move || {
+                                on_action(ContextMenuAction::ShellCmd(
+                                    CommandId::TypstFindReferences,
+                                ));
+                            }))
+                            .child(menu_item("Rename Symbol", "Shift+F2", move || {
+                                on_action(ContextMenuAction::ShellCmd(
+                                    CommandId::TypstRenameSymbol,
+                                ));
+                            }))
+                            .child(menu_item(
+                                "Code Actions / Quick Fixes",
+                                "Ctrl+.",
+                                move || {
+                                    on_action(ContextMenuAction::ShellCmd(
+                                        CommandId::TypstCodeActions,
+                                    ));
+                                },
+                            ))
+                            .child(menu_item("Format Document", "Alt+Shift+F", move || {
+                                on_action(ContextMenuAction::ShellCmd(
+                                    CommandId::FormatTypstDocument,
+                                ));
+                            }))
+                            .child(menu_item("Command Palette...", "F1", move || {
+                                on_action(ContextMenuAction::ShellCmd(
+                                    CommandId::ToggleQuickCommands,
+                                ));
+                            }))
+                            // 5. Typst Authoring Format & Tools (only for `.typ` buffers)
                             .child(when(
                                 move || state.with(|s| s.is_typst),
                                 move || {
                                     view()
                                         .flex_col()
                                         .gap(px(2.0))
-                                        .pb(px(4.0))
-                                        .mb(px(4.0))
-                                        .border_b_1()
+                                        .pt(px(4.0))
+                                        .mt(px(4.0))
+                                        .border_t_1()
                                         .border_color(move || theme().border)
                                         .child(menu_heading("TYPST FORMAT & TOOLS"))
                                         .child(menu_item(
@@ -260,6 +460,15 @@ pub(crate) fn editor_context_menu_view(
                                             },
                                         ))
                                         .child(menu_item(
+                                            "Strikethrough (#strike[...])",
+                                            "Alt+Shift+S",
+                                            move || {
+                                                on_action(ContextMenuAction::ShellCmd(
+                                                    CommandId::TypstToggleStrike,
+                                                ));
+                                            },
+                                        ))
+                                        .child(menu_item(
                                             "Inline Math ($...$)",
                                             "Alt+Shift+M",
                                             move || {
@@ -270,7 +479,7 @@ pub(crate) fn editor_context_menu_view(
                                         ))
                                         .child(menu_item(
                                             "Insert Matrix (mat(...))",
-                                            "",
+                                            "Ctrl+Alt+M",
                                             move || {
                                                 on_action(ContextMenuAction::ShellCmd(
                                                     CommandId::TypstInsertMatrix,
@@ -283,34 +492,6 @@ pub(crate) fn editor_context_menu_view(
                                             move || {
                                                 on_action(ContextMenuAction::ShellCmd(
                                                     CommandId::TypstPasteClipboardImage,
-                                                ));
-                                            },
-                                        ))
-                                        .child(menu_item("Go to Definition", "F12", move || {
-                                            on_action(ContextMenuAction::ShellCmd(
-                                                CommandId::TypstGoToDefinition,
-                                            ));
-                                        }))
-                                        .child(menu_item(
-                                            "Code Actions / Quick Fixes",
-                                            "Ctrl+.",
-                                            move || {
-                                                on_action(ContextMenuAction::ShellCmd(
-                                                    CommandId::TypstCodeActions,
-                                                ));
-                                            },
-                                        ))
-                                        .child(menu_item("Rename Symbol", "Shift+F2", move || {
-                                            on_action(ContextMenuAction::ShellCmd(
-                                                CommandId::TypstRenameSymbol,
-                                            ));
-                                        }))
-                                        .child(menu_item(
-                                            "Find All References",
-                                            "Shift+F12",
-                                            move || {
-                                                on_action(ContextMenuAction::ShellCmd(
-                                                    CommandId::TypstFindReferences,
                                                 ));
                                             },
                                         ))
@@ -330,23 +511,9 @@ pub(crate) fn editor_context_menu_view(
                                         }))
                                 },
                             ))
-                            // 2. Standard Clipboard & Selection
-                            .child(menu_heading("EDIT & SELECTION"))
-                            .child(menu_item("Cut", "Ctrl+X", move || {
-                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Cut));
-                            }))
-                            .child(menu_item("Copy", "Ctrl+C", move || {
-                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Copy));
-                            }))
-                            .child(menu_item("Paste", "Ctrl+V", move || {
-                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Paste));
-                            }))
-                            .child(menu_item("Select All", "Ctrl+A", move || {
-                                on_action(ContextMenuAction::EditorCmd(EditorCommand::SelectAll));
-                            }))
-                            .child(menu_item("Select Line", "Ctrl+L", move || {
-                                on_action(ContextMenuAction::EditorCmd(EditorCommand::SelectLine));
-                            }))
+                            // 6. Surround, Comments, Indent & Folding (Zed + VS Code + Notepad++)
+                            .child(menu_divider())
+                            .child(menu_heading("SURROUND, COMMENTS & LINES"))
                             .child(menu_item("Toggle Line Comment", "Ctrl+/", move || {
                                 on_action(ContextMenuAction::EditorCmd(
                                     EditorCommand::ToggleComment,
@@ -361,7 +528,122 @@ pub(crate) fn editor_context_menu_view(
                                     ));
                                 },
                             ))
-                            // 3. Convert Case (Selection-Aware)
+                            .child(when(
+                                move || has_sel,
+                                move || {
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .px(px(6.0))
+                                        .py(px(4.0))
+                                        .child(
+                                            text("Surround:")
+                                                .text_xs()
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child(compact_chip("( )", move || {
+                                            on_action(ContextMenuAction::SurroundWith('('));
+                                        }))
+                                        .child(compact_chip("\" \"", move || {
+                                            on_action(ContextMenuAction::SurroundWith('"'));
+                                        }))
+                                        .child(compact_chip("` `", move || {
+                                            on_action(ContextMenuAction::SurroundWith('`'));
+                                        }))
+                                        .child(compact_chip("[ ]", move || {
+                                            on_action(ContextMenuAction::SurroundWith('['));
+                                        }))
+                                        .child(compact_chip("{ }", move || {
+                                            on_action(ContextMenuAction::SurroundWith('{'));
+                                        }))
+                                },
+                            ))
+                            .child(menu_item("Indent Selection / Line", "Tab", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Indent));
+                            }))
+                            .child(menu_item(
+                                "Outdent Selection / Line",
+                                "Shift+Tab",
+                                move || {
+                                    on_action(ContextMenuAction::EditorCmd(EditorCommand::Outdent));
+                                },
+                            ))
+                            .child(menu_item(
+                                "Duplicate Line Down",
+                                "Alt+Shift+↓",
+                                move || {
+                                    on_action(ContextMenuAction::EditorCmd(
+                                        EditorCommand::DuplicateLinesDown,
+                                    ));
+                                },
+                            ))
+                            .child(menu_item("Move Line Up", "Alt+↑", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::MoveLinesUp));
+                            }))
+                            .child(menu_item("Move Line Down", "Alt+↓", move || {
+                                on_action(ContextMenuAction::EditorCmd(
+                                    EditorCommand::MoveLinesDown,
+                                ));
+                            }))
+                            .child(menu_item("Fold Region", "Ctrl+Shift+[", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Fold));
+                            }))
+                            .child(menu_item("Unfold Region", "Ctrl+Shift+]", move || {
+                                on_action(ContextMenuAction::EditorCmd(EditorCommand::Unfold));
+                            }))
+                            // 7. Style Token Highlighting (Notepad++ 5-Color All-Occurrences Marker)
+                            .child(menu_divider())
+                            .child(menu_heading("STYLE ALL OCCURRENCES (NOTEPAD++)"))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .child(style_token_chip(
+                                        "1 Cyan",
+                                        hsla(192.0 / 360.0, 0.82, 0.48, 0.30),
+                                        move || {
+                                            on_action(ContextMenuAction::StyleTokenSlot(1));
+                                        },
+                                    ))
+                                    .child(style_token_chip(
+                                        "2 Amber",
+                                        hsla(38.0 / 360.0, 0.90, 0.50, 0.30),
+                                        move || {
+                                            on_action(ContextMenuAction::StyleTokenSlot(2));
+                                        },
+                                    ))
+                                    .child(style_token_chip(
+                                        "3 Rose",
+                                        hsla(346.0 / 360.0, 0.80, 0.55, 0.30),
+                                        move || {
+                                            on_action(ContextMenuAction::StyleTokenSlot(3));
+                                        },
+                                    ))
+                                    .child(style_token_chip(
+                                        "4 Violet",
+                                        hsla(270.0 / 360.0, 0.78, 0.60, 0.30),
+                                        move || {
+                                            on_action(ContextMenuAction::StyleTokenSlot(4));
+                                        },
+                                    ))
+                                    .child(style_token_chip(
+                                        "5 Green",
+                                        hsla(146.0 / 360.0, 0.72, 0.44, 0.30),
+                                        move || {
+                                            on_action(ContextMenuAction::StyleTokenSlot(5));
+                                        },
+                                    ))
+                                    .child(compact_chip("Clear All", move || {
+                                        on_action(ContextMenuAction::ClearAllStyleTokens);
+                                    })),
+                            )
+                            // 8. Convert Case (Selection-Aware — Notepad++ / VS Code / Zed)
                             .child(menu_divider())
                             .child(menu_heading("CONVERT CASE"))
                             .child(menu_item("Convert to Title Case", "", move || {
@@ -414,7 +696,7 @@ pub(crate) fn editor_context_menu_view(
                                     CommandId::TransformInvertCase,
                                 ));
                             }))
-                            // 4. Writing & Line Operations (Selection-Aware)
+                            // 9. Writing & Line Operations (Selection-Aware — Notepad++ / Zed)
                             .child(menu_divider())
                             .child(menu_heading("WRITING & LINE TOOLS"))
                             .child(menu_item("Sort Lines A → Z", "", move || {
@@ -479,7 +761,7 @@ pub(crate) fn editor_context_menu_view(
                             .child(menu_item("Slugify (url-friendly)", "", move || {
                                 on_action(ContextMenuAction::ShellCmd(CommandId::SlugifyText));
                             }))
-                            // 5. Encode, Hash & Format (Selection-Aware)
+                            // 10. Encode, Hash & Format (Selection-Aware — Notepad++)
                             .child(menu_divider())
                             .child(menu_heading("ENCODE & FORMAT"))
                             .child(menu_item("Format JSON (Pretty)", "", move || {
@@ -509,9 +791,12 @@ pub(crate) fn editor_context_menu_view(
                             .child(menu_item("SHA-256 Hash", "", move || {
                                 on_action(ContextMenuAction::ShellCmd(CommandId::Sha256HashText));
                             }))
-                            // 6. View, Spell Check & Navigation
+                            // 11. File, View, Spell Check & Navigation
                             .child(menu_divider())
-                            .child(menu_heading("VIEW & WRITING"))
+                            .child(menu_heading("FILE, VIEW & WRITING"))
+                            .child(menu_item("Copy File Path", "Ctrl+K L", move || {
+                                on_action(ContextMenuAction::ShellCmd(CommandId::CopyFilePath));
+                            }))
                             .child(menu_item("Toggle Live Spell Check", "F7", move || {
                                 on_action(ContextMenuAction::ShellCmd(CommandId::ToggleSpellCheck));
                             }))
@@ -535,6 +820,50 @@ pub(crate) fn editor_context_menu_view(
         )
 }
 
+fn compact_chip(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .accessibility_label(label)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().secondary)
+        .hover(|s| s.bg(move || theme().accent))
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().secondary_foreground),
+        )
+}
+
+fn style_token_chip(
+    label: &'static str,
+    tint: Hsla,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .accessibility_label(format!("Style Token {label}"))
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(tint)
+        .hover(|s| s.bg(move || theme().accent))
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().popover_foreground),
+        )
+}
+
 fn menu_heading(label: &'static str) -> impl IntoElement {
     text(label)
         .px(px(8.0))
@@ -555,6 +884,7 @@ fn menu_item(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
+        .cursor(Cursor::Pointer)
         .on_press(on_press)
         .w_full()
         .px(px(8.0))
@@ -579,6 +909,7 @@ fn menu_item_dynamic(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
+        .cursor(Cursor::Pointer)
         .on_press(on_press)
         .w_full()
         .px(px(8.0))
@@ -596,4 +927,18 @@ fn menu_item_dynamic(
         )
         .child(view().flex_1())
         .child(when(move || !badge.is_empty(), move || keycap(badge)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_and_dedent_selection_removes_shared_indent() {
+        let input = "\n    fn hello() {\n        println!(\"hi\");\n    }\n";
+        assert_eq!(
+            trim_and_dedent_selection(input),
+            "fn hello() {\n    println!(\"hi\");\n}"
+        );
+    }
 }

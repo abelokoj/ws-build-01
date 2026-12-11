@@ -229,42 +229,18 @@ pub(crate) fn export_modal_view(
         );
     }
 
-    let mut ppi_preset_row = view().flex_row().items_center().gap_1();
-    for preset in PNG_PPI_PRESETS {
-        let is_preset = move || state.with(|s| s.ppi == preset);
-        ppi_preset_row = ppi_preset_row.child(
-            button()
-                .on_press(move || state.update(|s| s.ppi = preset))
-                .accessibility_label(format!("Set PNG resolution to {preset} PPI"))
-                .selected(is_preset)
-                .px(px(7.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(move || {
-                    if is_preset() {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if is_preset() {
-                        theme().primary
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .hover(|s| s.bg(move || theme().accent))
-                .child(text(format!("{preset}")).text_xs().text_color(move || {
-                    if is_preset() {
-                        theme().primary_foreground
-                    } else {
-                        theme().secondary_foreground
-                    }
-                })),
-        );
-    }
+    let is_pdf_action = |action: TypstExportAction| {
+        matches!(
+            action,
+            TypstExportAction::Pdf17
+                | TypstExportAction::PdfA2b
+                | TypstExportAction::PdfA3b
+                | TypstExportAction::PdfUa1
+        )
+    };
+    let is_image_action = |action: TypstExportAction| {
+        matches!(action, TypstExportAction::Png | TypstExportAction::Svg)
+    };
 
     view()
         .test_id("typst-export-modal")
@@ -314,149 +290,229 @@ pub(crate) fn export_modal_view(
                         .child(modal_section_label("OUTPUT FORMAT"))
                         .child(format_grid),
                 )
-                // Page range input
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_1()
-                        .child(modal_section_label("PAGE RANGE (OPTIONAL)"))
-                        .child(
-                            input()
-                                .value(move || state.with(|s| s.pages.clone()))
-                                .on_change(move |next: &str| {
-                                    state.update(|s| s.pages = next.to_owned());
-                                })
-                                .placeholder("All pages (e.g. 1-5, 8)")
-                                .placeholder_color(|| color(theme().muted_foreground))
-                                .caret_color(|| color(theme().primary))
-                                .w_full()
-                                .h(px(30.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(move || theme().background)
-                                .border_1()
-                                .border_color(move || theme().input)
-                                .text_xs()
-                                .text_color(move || theme().foreground),
-                        ),
-                )
-                // Custom PNG PPI stepper & presets (72..=600)
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(modal_section_label("PNG RESOLUTION (72..=600 PPI)"))
-                                .child(view().flex_1())
-                                .child(pill_badge(move || {
-                                    format!(
-                                        "{} PPI",
-                                        state.with(|s| s.ppi.clamp(MIN_EXPORT_PPI, MAX_EXPORT_PPI))
-                                    )
-                                })),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(stepper_button("−", "Decrease PNG PPI", move || {
-                                    state.update(|s| {
-                                        s.ppi = s
-                                            .ppi
-                                            .saturating_sub(24)
-                                            .clamp(MIN_EXPORT_PPI, MAX_EXPORT_PPI);
-                                    });
-                                }))
-                                .child(
-                                    text(move || {
+                // Page range input (only for paged outputs: PDF, PNG, SVG)
+                .child(when(
+                    move || state.with(|s| is_pdf_action(s.action) || is_image_action(s.action)),
+                    move || {
+                        view()
+                            .flex_col()
+                            .gap_1()
+                            .child(modal_section_label("PAGE RANGE (OPTIONAL)"))
+                            .child(
+                                input()
+                                    .value(move || state.with(|s| s.pages.clone()))
+                                    .on_change(move |next: &str| {
+                                        state.update(|s| s.pages = next.to_owned());
+                                    })
+                                    .placeholder("All pages (e.g. 1-5, 8)")
+                                    .placeholder_color(|| color(theme().muted_foreground))
+                                    .caret_color(|| color(theme().primary))
+                                    .w_full()
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(move || theme().background)
+                                    .border_1()
+                                    .border_color(move || theme().input)
+                                    .text_xs()
+                                    .text_color(move || theme().foreground),
+                            )
+                    },
+                ))
+                // Custom PNG PPI stepper & presets (ONLY shown when PNG output is selected —
+                // PDF exports compile directly as native vector PDF via Typst!)
+                .child(when(
+                    move || state.with(|s| s.action == TypstExportAction::Png),
+                    move || {
+                        let mut ppi_row = view().flex_row().items_center().gap_1();
+                        for preset in PNG_PPI_PRESETS {
+                            let is_preset = move || state.with(|s| s.ppi == preset);
+                            ppi_row = ppi_row.child(
+                                button()
+                                    .on_press(move || state.update(|s| s.ppi = preset))
+                                    .accessibility_label(format!(
+                                        "Set PNG resolution to {preset} PPI"
+                                    ))
+                                    .selected(is_preset)
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(move || {
+                                        if is_preset() {
+                                            theme().primary
+                                        } else {
+                                            theme().border
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if is_preset() {
+                                            theme().primary
+                                        } else {
+                                            theme().secondary
+                                        }
+                                    })
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(text(format!("{preset}")).text_xs().text_color(
+                                        move || {
+                                            if is_preset() {
+                                                theme().primary_foreground
+                                            } else {
+                                                theme().secondary_foreground
+                                            }
+                                        },
+                                    )),
+                            );
+                        }
+                        view()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(modal_section_label("PNG RESOLUTION (72..=600 PPI)"))
+                                    .child(view().flex_1())
+                                    .child(pill_badge(move || {
                                         format!(
                                             "{} PPI",
                                             state.with(|s| {
                                                 s.ppi.clamp(MIN_EXPORT_PPI, MAX_EXPORT_PPI)
                                             })
                                         )
-                                    })
-                                    .text_xs()
-                                    .font_family(DEFAULT_CODE_FONT_STACK)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                                )
-                                .child(stepper_button("+", "Increase PNG PPI", move || {
-                                    state.update(|s| {
-                                        s.ppi = s
-                                            .ppi
-                                            .saturating_add(24)
-                                            .clamp(MIN_EXPORT_PPI, MAX_EXPORT_PPI);
-                                    });
-                                }))
-                                .child(view().flex_1())
-                                .child(ppi_preset_row),
-                        ),
-                )
-                // Export Option Toggles
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_1()
-                        .child(modal_section_label("EXPORT FLAGS"))
-                        .child(toggle_option_row(
-                            "Transparent Background",
-                            "Emit `--fill transparent` for PNG/SVG exports",
-                            move || state.with(|s| s.transparent_bg),
-                            move || state.update(|s| s.transparent_bg = !s.transparent_bg),
-                        ))
-                        .child(toggle_option_row(
-                            "Merged Single Image",
-                            "Join all pages vertically into a single PNG/SVG (`--merged`)",
-                            move || state.with(|s| s.merged),
-                            move || state.update(|s| s.merged = !s.merged),
-                        ))
-                        .child(when(
-                            move || state.with(|s| s.merged),
-                            move || {
+                                    })),
+                            )
+                            .child(
                                 view()
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .pl(px(8.0))
+                                    .child(stepper_button("−", "Decrease PNG PPI", move || {
+                                        state.update(|s| {
+                                            s.ppi = s
+                                                .ppi
+                                                .saturating_sub(24)
+                                                .clamp(MIN_EXPORT_PPI, MAX_EXPORT_PPI);
+                                        });
+                                    }))
                                     .child(
-                                        text("Merged gap:")
-                                            .text_xs()
-                                            .text_color(move || theme().muted_foreground),
+                                        text(move || {
+                                            format!(
+                                                "{} PPI",
+                                                state.with(|s| {
+                                                    s.ppi.clamp(MIN_EXPORT_PPI, MAX_EXPORT_PPI)
+                                                })
+                                            )
+                                        })
+                                        .text_xs()
+                                        .font_family(DEFAULT_CODE_FONT_STACK)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().foreground),
                                     )
-                                    .child(
-                                        input()
-                                            .value(move || state.with(|s| s.merged_gap.clone()))
-                                            .on_change(move |next: &str| {
-                                                state.update(|s| s.merged_gap = next.to_owned());
-                                            })
-                                            .placeholder("e.g. 12pt (optional)")
-                                            .placeholder_color(|| color(theme().muted_foreground))
-                                            .caret_color(|| color(theme().primary))
-                                            .flex_1()
-                                            .h(px(26.0))
-                                            .px(px(6.0))
-                                            .rounded(px(5.0))
-                                            .bg(move || theme().background)
-                                            .border_1()
-                                            .border_color(move || theme().input)
-                                            .text_xs()
-                                            .text_color(move || theme().foreground),
-                                    )
-                            },
-                        ))
-                        .child(toggle_option_row(
-                            "PDF Tagged (Accessibility)",
-                            "Include PDF structure tags (uncheck for `--no-pdf-tags`)",
-                            move || state.with(|s| s.pdf_tagged),
-                            move || state.update(|s| s.pdf_tagged = !s.pdf_tagged),
-                        )),
-                )
+                                    .child(stepper_button("+", "Increase PNG PPI", move || {
+                                        state.update(|s| {
+                                            s.ppi = s
+                                                .ppi
+                                                .saturating_add(24)
+                                                .clamp(MIN_EXPORT_PPI, MAX_EXPORT_PPI);
+                                        });
+                                    }))
+                                    .child(view().flex_1())
+                                    .child(ppi_row),
+                            )
+                    },
+                ))
+                // Export Option Toggles (format-aware: only show PDF flags for PDF and PNG/SVG flags for PNG/SVG)
+                .child(when(
+                    move || state.with(|s| is_pdf_action(s.action) || is_image_action(s.action)),
+                    move || {
+                        view()
+                            .flex_col()
+                            .gap_1()
+                            .child(modal_section_label("EXPORT FLAGS"))
+                            .child(when(
+                                move || state.with(|s| is_image_action(s.action)),
+                                move || {
+                                    view()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(toggle_option_row(
+                                            "Transparent Background",
+                                            "Emit `--fill transparent` for PNG/SVG exports",
+                                            move || state.with(|s| s.transparent_bg),
+                                            move || {
+                                                state.update(|s| {
+                                                    s.transparent_bg = !s.transparent_bg;
+                                                });
+                                            },
+                                        ))
+                                        .child(toggle_option_row(
+                                            "Merged Single Image",
+                                            "Join all pages vertically into a single PNG/SVG (`--merged`)",
+                                            move || state.with(|s| s.merged),
+                                            move || state.update(|s| s.merged = !s.merged),
+                                        ))
+                                        .child(when(
+                                            move || state.with(|s| s.merged),
+                                            move || {
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .pl(px(8.0))
+                                                    .child(
+                                                        text("Merged gap:")
+                                                            .text_xs()
+                                                            .text_color(move || {
+                                                                theme().muted_foreground
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        input()
+                                                            .value(move || {
+                                                                state.with(|s| s.merged_gap.clone())
+                                                            })
+                                                            .on_change(move |next: &str| {
+                                                                state.update(|s| {
+                                                                    s.merged_gap = next.to_owned();
+                                                                });
+                                                            })
+                                                            .placeholder("e.g. 12pt (optional)")
+                                                            .placeholder_color(|| {
+                                                                color(theme().muted_foreground)
+                                                            })
+                                                            .caret_color(|| color(theme().primary))
+                                                            .flex_1()
+                                                            .h(px(26.0))
+                                                            .px(px(6.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(move || theme().background)
+                                                            .border_1()
+                                                            .border_color(move || theme().input)
+                                                            .text_xs()
+                                                            .text_color(move || theme().foreground),
+                                                    )
+                                            },
+                                        ))
+                                },
+                            ))
+                            .child(when(
+                                move || state.with(|s| is_pdf_action(s.action)),
+                                move || {
+                                    view()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(toggle_option_row(
+                                            "PDF Tagged (Accessibility)",
+                                            "Compiles native vector PDF directly via Typst (uncheck for `--no-pdf-tags`)",
+                                            move || state.with(|s| s.pdf_tagged),
+                                            move || state.update(|s| s.pdf_tagged = !s.pdf_tagged),
+                                        ))
+                                },
+                            ))
+                    },
+                ))
                 // Summary bar + Footer Actions
                 .child(
                     view()

@@ -64,24 +64,24 @@ fn register_bundled_code_fonts() {
     let Some(fonts_dir) = find_bundled_fonts_dir() else {
         return;
     };
-    // Load only the primary Regular code face (~2.3 MB) plus compact FiraMath-Regular (~175 KB)
-    // instead of all 4 Maple faces (~9.3 MB × 3 DirectWrite/GDI copies). DirectWrite synthesizes
-    // crisp bold/italic weights automatically while Fira Math guarantees identical math glyphs.
-    let regular_path = fonts_dir.join(BUNDLED_CODE_FONT_FILES[0]);
-    let math_path = fonts_dir.join(BUNDLED_MATH_FONT_FILE);
+    // Register ALL 4 static hinted `Maple Mono NF` faces (Regular, Bold, Italic, BoldItalic)
+    // alongside `FiraMath-Regular.otf` so DirectWrite/CoreText/Fontconfig resolve Maple Mono NF's
+    // true cursive Italic, Bold, and Bold Italic glyphs instead of synthetically slanting Regular!
+    let mut font_paths: Vec<PathBuf> = BUNDLED_CODE_FONT_FILES
+        .iter()
+        .map(|file| fonts_dir.join(file))
+        .collect();
+    font_paths.push(fonts_dir.join(BUNDLED_MATH_FONT_FILE));
     spawn(async move {
         let loaded = blocking(move || {
-            (
-                std::fs::read(&regular_path).ok(),
-                std::fs::read(&math_path).ok(),
-            )
+            font_paths
+                .into_iter()
+                .filter_map(|path| std::fs::read(&path).ok())
+                .collect::<Vec<Vec<u8>>>()
         })
         .await;
-        if let Ok((code_bytes, math_bytes)) = loaded {
-            if let Some(bytes) = code_bytes {
-                let _ = register_font(bytes).await;
-            }
-            if let Some(bytes) = math_bytes {
+        if let Ok(faces) = loaded {
+            for bytes in faces {
                 let _ = register_font(bytes).await;
             }
         }
@@ -154,11 +154,11 @@ pub fn App() -> impl IntoElement {
 }
 
 /// Bounds NSH's process-wide decoded image & encoded file caches so scrolling through 147+ page
-/// Typst previews stays ultra-lean (~32 MiB decoded pixel budget + 8 MiB encoded cache, down from
-/// the 256 MiB + 32 MiB desktop default).
+/// Typst previews stays lean while comfortably holding 6+ high-DPI Fit-Width pages in GPU/RAM
+/// without cache-eviction thrashing (~96 MiB decoded pixel budget + 16 MiB encoded cache).
 pub fn configure_lean_image_memory_budget() {
-    nsh_core::image::budget().set_limit(32 << 20);
-    nsh_core::image::loader::loader().set_encoded_limit(8 << 20);
+    nsh_core::image::budget().set_limit(96 << 20);
+    nsh_core::image::loader::loader().set_encoded_limit(16 << 20);
 }
 
 /// Constructs the NSH [`Root`] with Ecclesia Editor's OKLCH theme tokens pre-applied before first paint.
@@ -690,13 +690,21 @@ mod tests {
         h.wait_for("Theme: Material")
             .expect("Material theme activated via Ctrl+K T");
         h.press_key("ctrl+,")
-            .expect("open Settings to check Material & Dracula presets");
+            .expect("open Settings to check Light default + Material & Dracula presets");
+        h.wait_for(
+            "Material Light Palette: Background #FAFAFA · Foreground #263238 · Accent #00897B",
+        )
+        .expect("Material Light default hex palette verified in Settings");
+        h.press("Dark Mode")
+            .expect("switch to Dark Mode in Settings");
         h.wait_for("Material Palette: Background #212121 · Foreground #EEFFFF · Accent #80CBC4")
-            .expect("Material hex palette verified in Settings");
+            .expect("Material dark hex palette verified in Settings");
         h.press("Dracula")
             .expect("select Dracula theme in Settings");
         h.wait_for("Dracula Palette: Background #282A36 · Foreground #F8F8F2 · Accent #BD93F9")
             .expect("Dracula hex palette verified in Settings");
+        h.press("Light Mode")
+            .expect("switch back to Light Mode in Settings");
         h.press_key("escape").expect("close Settings");
 
         h.press_key("ctrl+k").expect("Ctrl+K prefix");
@@ -1030,10 +1038,24 @@ mod tests {
             .expect("spelling issues metric");
         h.press_key("escape").expect("close word count summary");
 
-        // 4. Open Editor Context Menu (`Shift+F10`) -> click `Convert to Title Case` on the selected line ONLY!
+        // 4. Open Editor Context Menu (`Shift+F10`) -> verify combined VS Code + Zed + Notepad++
+        //    selection actions and click `Convert to Title Case` on the selected line ONLY!
         h.press_key("shift+f10").expect("open context menu");
         h.wait_for("Selection · 9w / 44ch")
             .expect("context menu shows active selection word count");
+        h.wait_for("Copy Trimmed").expect("Zed Copy Trimmed action");
+        h.wait_for("Find Selection in File")
+            .expect("Zed/Notepad++ Find Selection in File");
+        h.wait_for("Search Selection in Project")
+            .expect("Zed/VS Code Search Selection in Project");
+        h.wait_for("Add Next Occurrence")
+            .expect("VS Code/Zed Add Next Occurrence");
+        h.wait_for("Change All Occurrences")
+            .expect("VS Code/Zed Change All Occurrences");
+        h.wait_for("Expand Selection")
+            .expect("VS Code/Zed Expand Selection");
+        h.wait_for("STYLE ALL OCCURRENCES (NOTEPAD++)")
+            .expect("Notepad++ 5-color style token section");
         h.press("Convert to Title Case")
             .expect("click Convert to Title Case in context menu");
         h.wait_for("Converted to Title Case")
@@ -1043,6 +1065,20 @@ mod tests {
         // Verify second line was NOT modified by the selection-scoped Title Case transform!
         h.wait_for("please review teh documnet carefully.")
             .expect("unselected second line remained untouched");
+
+        // 4b. Regression test: `Ctrl+C` MUST copy selected text inside the focused editor (never
+        //     shadowed by app-wide `OverFocused::Always` preview copy) and `Escape` collapses selection!
+        h.press("The Quick Brown Fox Jumps Over the Lazy Dog")
+            .expect("re-focus editor line 1");
+        h.press_key("ctrl+l").expect("select line 1");
+        h.press_key("ctrl+c")
+            .expect("Ctrl+C copies selected line from editor");
+        h.press_key("escape")
+            .expect("Escape collapses active selection back to single caret");
+        h.press_key("ctrl+end").expect("move to end of buffer");
+        h.press_key("ctrl+v")
+            .expect("Ctrl+V pastes text copied via Ctrl+C");
+        h.press_key("ctrl+z").expect("undo pasted line");
 
         // 5. Open Search & Text Tools sidebar (`Ctrl+Shift+F`), fix `teh` -> `the` in-place,
         //    and add `documnet` to the custom dictionary!
@@ -1268,8 +1304,9 @@ mod tests {
             0.0
         );
 
-        // 6. Lean decoded image memory budget (32 MiB cap, down from 256 MiB desktop default).
-        assert_eq!(nsh_core::image::budget().limit(), 32 << 20);
+        // 6. Lean decoded image memory budget (96 MiB cap, down from 256 MiB desktop default,
+        //    comfortably holding 6+ wide Fit-Width HiDPI preview pages without eviction thrashing).
+        assert_eq!(nsh_core::image::budget().limit(), 96 << 20);
 
         // 7. Optical 82% icon normalization verified across every toolbar icon.
         let (_, _, vw, vh) = ecclesia_ui::icons::Icon::ZoomIn.normalized_view_box();
@@ -1383,14 +1420,22 @@ mod tests {
         h.press("Close Preview Background Picker")
             .expect("close preview background bar");
 
-        // 6. Settings Modal: Resizable Toolbar Icons + Typst Experience (`Ctrl+,`).
+        // 6. Settings Modal: Categorized Sidebar, Editor Font Size, Toolbar Icons + Typst Experience (`Ctrl+,`).
         h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+        h.wait_for("Settings Category: Editor")
+            .expect("Settings category sidebar mounted");
         h.wait_for("Toolbar, Sidebar & Math Icons Size")
             .expect("Toolbar icon resize section");
         h.press("Set Toolbar Icon Size to 24px Large")
             .expect("resize toolbar icons to 24px");
         h.wait_for("Toolbar & sidebar icon size: 24px")
             .expect("toolbar icon resize toast");
+        h.press("Set Editor Font Size to 15pt Comfortable")
+            .expect("set editor font size to 15pt in Settings");
+        h.wait_for("Editor font size: 15.0pt")
+            .expect("editor font size toast");
+        h.press("Set Editor Font Size to 13pt Default")
+            .expect("restore editor font size to 13pt in Settings");
         h.wait_for("Typst Experience & Smooth Scrolling")
             .expect("Typst Experience settings section");
         h.press_key("escape").expect("Escape closes settings");
@@ -1537,8 +1582,8 @@ mod tests {
 
             // Open Settings (`Ctrl+,`) and toggle Remember Last Workspace & Document OFF.
             h.press_key("ctrl+,").expect("Ctrl+, opens settings");
-            h.wait_for("Startup & Session Resume")
-                .expect("Startup & Session Resume section");
+            h.wait_for("Startup, Session Resume & Privacy")
+                .expect("Startup, Session Resume & Privacy section");
             h.wait_for("Resume On").expect("resume on pill");
             h.press("Remember Last Workspace & Document")
                 .expect("toggle remember last session off");
@@ -1602,13 +1647,20 @@ mod tests {
         h.wait_for("Ln 1:1 · 16%")
             .expect("cursor Ln/Col pill in status bar");
 
-        // 2. Tokyo Night & Catppuccin built-in theme presets in Settings (`Ctrl+,`).
+        // 2. Tokyo Night & Catppuccin built-in theme presets in Settings (`Ctrl+,`), verifying
+        //    Light Mode as default and toggling Dark Mode cleanly.
         h.press_key("ctrl+,").expect("Ctrl+, opens settings");
         h.wait_for("Tokyo Night").expect("Tokyo Night theme button");
         h.wait_for("Catppuccin").expect("Catppuccin theme button");
         h.press("Tokyo Night").expect("select Tokyo Night theme");
+        h.wait_for(
+            "Tokyo Night Day Palette: Background #E1E2E7 · Foreground #343B58 · Accent #3760BF",
+        )
+        .expect("Tokyo Night Day (Light default) palette summary");
+        h.press("Dark Mode")
+            .expect("switch to Dark Mode in Settings");
         h.wait_for("Tokyo Night Palette: Background #1A1B26 · Foreground #C0CAF5 · Accent #7AA2F7")
-            .expect("Tokyo Night palette summary");
+            .expect("Tokyo Night dark palette summary");
         h.press("Catppuccin").expect("select Catppuccin theme");
         h.wait_for(
             "Catppuccin Mocha Palette: Background #1E1E2E · Foreground #CDD6F4 · Accent #CBA6F7",

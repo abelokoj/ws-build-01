@@ -580,6 +580,23 @@ pub fn page_display_size(
     page_display_size_f32(page, zoom_percent as f32, slide_mode)
 }
 
+/// Computes the optimal rasterization `pixel_per_pt` for a preview page displayed at `zoom_pct`
+/// (`50.0..=300.0`).
+///
+/// Since [`page_display_size_f32`] draws a ~600 pt page at `460 * (zoom_pct / 100)` logical px,
+/// `1.15 * (zoom_pct / 100)` clamped to `1.25..=2.75 px/pt` delivers crisp HiDPI pixels (~1.5×
+/// logical density) while capping a full 266%–300% Fit-Width page at ~1,680 px wide (~14 MiB
+/// RGBA instead of 55 MiB) — ~4× faster to rasterize and upload with zero cache thrashing.
+#[must_use]
+pub fn target_preview_pixel_per_pt(zoom_pct: f32) -> f32 {
+    let safe_zoom = if zoom_pct.is_finite() {
+        zoom_pct.clamp(50.0, 300.0)
+    } else {
+        100.0
+    };
+    ((safe_zoom / 100.0) * 1.15).clamp(1.25, 2.75)
+}
+
 /// Computes the rendered display width & height (in logical points) of `page` at a continuous
 /// fractional `zoom_pct` (`50.0..=300.0`), powering silky 60/120 Hz smooth zoom transitions.
 #[must_use]
@@ -1741,11 +1758,10 @@ fn render_preview_viewport_core(
                 }
                 running.set(false);
                 // Trigger zoom-exact on-demand vector re-rasterization for visible pages once
-                // the smooth zoom transition settles (crisp at 200%–300%+ zoom).
+                // the smooth zoom transition settles (crisp at 200%–300% zoom).
                 let settled_pct = zoom_f32.get_untracked();
                 let (lo, hi) = visible_window.get_untracked();
-                let target_px_per_pt = ((settled_pct / 100.0) * 2.0).clamp(1.5, 6.0);
-                on_zoom_settled(lo, hi, target_px_per_pt);
+                on_zoom_settled(lo, hi, target_preview_pixel_per_pt(settled_pct));
             });
         }
     };
@@ -1785,8 +1801,7 @@ fn render_preview_viewport_core(
                     zoom_percent.set(rounded);
                 }
                 let (lo, hi) = visible_window.get_untracked();
-                let target_px_per_pt = ((target / 100.0) * 2.0).clamp(1.5, 6.0);
-                on_zoom_settled(lo, hi, target_px_per_pt);
+                on_zoom_settled(lo, hi, target_preview_pixel_per_pt(target));
             }
         });
     }
@@ -1895,10 +1910,13 @@ fn render_preview_viewport_core(
         });
     }
 
-    // Lazily rasterize any un-rendered placeholder pages as soon as they scroll into view.
+    // Lazily rasterize any un-rendered placeholder pages as soon as they scroll into view OR
+    // whenever a new compile revision arrives with an un-rendered page inside `visible_window`.
+    // `on_zoom_settled` routes into the root-owned single-flight worker (never spawning inside
+    // this child effect), so effect re-runs can never cancel an in-flight page rasterization!
     effect(move || {
         let (lo, hi) = visible_window.get();
-        let needs_lazy_render = live_state.with_untracked(|s| {
+        let needs_lazy_render = live_state.with(|s| {
             !s.pages.is_empty()
                 && s.in_process_active
                 && (lo..=hi.min(s.pages.len().saturating_sub(1)))
@@ -1906,8 +1924,7 @@ fn render_preview_viewport_core(
         });
         if needs_lazy_render {
             let z = zoom_f32.get_untracked();
-            let scale = ((z / 100.0) * 2.0).clamp(1.5, 4.0);
-            on_zoom_settled(lo, hi, scale);
+            on_zoom_settled(lo, hi, target_preview_pixel_per_pt(z));
         }
     });
 
@@ -4544,5 +4561,15 @@ mod tests {
         cache.retain_visible(0, 0);
         assert_eq!(cache.0.borrow().len(), 1);
         assert!(cache.0.borrow().contains_key(&0));
+    }
+
+    #[test]
+    fn target_preview_pixel_per_pt_stays_crisp_and_bounded_at_wide_fit_width_zooms() {
+        assert!((target_preview_pixel_per_pt(50.0) - 1.25).abs() < 0.01);
+        assert!((target_preview_pixel_per_pt(100.0) - 1.25).abs() < 0.01);
+        assert!((target_preview_pixel_per_pt(150.0) - 1.725).abs() < 0.01);
+        assert!((target_preview_pixel_per_pt(266.0) - 2.75).abs() < 0.01);
+        assert!((target_preview_pixel_per_pt(300.0) - 2.75).abs() < 0.01);
+        assert!((target_preview_pixel_per_pt(f32::NAN) - 1.25).abs() < 0.01);
     }
 }

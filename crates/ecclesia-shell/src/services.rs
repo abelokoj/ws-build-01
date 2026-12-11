@@ -191,12 +191,25 @@ pub struct ShellServices {
     pub remote_targets: Vec<RemoteTarget>,
     /// Current workspace root directory on disk.
     pub workspace_root: PathBuf,
+    /// When `true` (desktop app), read/write OS-global `settings.json` in addition to workspace
+    /// `.ecclesia/settings.json` so appearance, font size, and editor settings persist everywhere.
+    pub use_global_settings: bool,
 }
 
 impl ShellServices {
     /// Initializes all backend engines cleanly with zero network traffic on startup.
     #[must_use]
     pub fn initialize(workspace_root: PathBuf, initial_offline: bool) -> Self {
+        Self::initialize_with_global_settings(workspace_root, initial_offline, false)
+    }
+
+    /// Initializes all backend engines with optional OS-global `settings.json` persistence.
+    #[must_use]
+    pub fn initialize_with_global_settings(
+        workspace_root: PathBuf,
+        initial_offline: bool,
+        use_global_settings: bool,
+    ) -> Self {
         let mode = if initial_offline {
             NetworkMode::Offline
         } else {
@@ -262,7 +275,7 @@ impl ShellServices {
             EnterpriseAiPolicy::default(),
         );
 
-        let user_settings = UserSettings::load(&workspace_root);
+        let user_settings = UserSettings::load_effective(&workspace_root, use_global_settings);
         let spell_checker = SpellChecker::load_for_workspace(&workspace_root);
         let review_comments = ReviewCommentStore::load(&workspace_root).unwrap_or_default();
         let snapshot_history = SnapshotHistoryStore::load(&workspace_root).unwrap_or_default();
@@ -317,6 +330,7 @@ impl ShellServices {
             identities,
             remote_targets,
             workspace_root,
+            use_global_settings,
         };
 
         // Ensure at least one starter persistent Buffer Note exists so users immediately see
@@ -644,7 +658,7 @@ impl ShellServices {
     ) -> (Option<DetectedTool>, Option<DetectedTool>, Option<u32>) {
         self.user_settings.typst_binary_path = typst_path;
         self.user_settings.tinymist_binary_path = tinymist_path;
-        let _ = self.user_settings.save(&self.workspace_root);
+        self.persist_user_settings();
 
         self.typst_binary_probed = true;
         self.typst_toolchain_probed = true;
@@ -687,39 +701,56 @@ impl ShellServices {
         )
     }
 
-    /// Persists the user's Typst preview dark-mode toggle into `.ecclesia/settings.json`.
-    pub fn save_typst_preview_dark_mode(&mut self, dark: bool) {
-        self.user_settings.typst_preview_dark_mode = dark;
+    /// Persists [`Self::user_settings`] to `.ecclesia/settings.json` and, when enabled for the
+    /// desktop runtime, to the OS-global user settings file so preferences stick across folders.
+    pub fn persist_user_settings(&self) {
         let _ = self.user_settings.save(&self.workspace_root);
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
     }
 
-    /// Persists the user's selected Typst preview background reading theme into
-    /// `.ecclesia/settings.json`.
+    /// Resets [`Self::user_settings`] back to [`UserSettings::default`] (Light Mode, default
+    /// font/icon sizes, word wrap, spell check, etc.) and persists immediately.
+    pub fn reset_user_settings(&mut self) -> UserSettings {
+        self.user_settings = UserSettings::default();
+        self.persist_user_settings();
+        self.push_lsp_configuration();
+        self.user_settings.clone()
+    }
+
+    /// Persists the user's Typst preview dark-mode toggle into settings.
+    pub fn save_typst_preview_dark_mode(&mut self, dark: bool) {
+        self.user_settings.typst_preview_dark_mode = dark;
+        self.persist_user_settings();
+    }
+
+    /// Persists the user's selected Typst preview background reading theme into settings.
     pub fn save_typst_preview_bg_theme(&mut self, theme_id: &str) {
         self.user_settings.typst_preview_bg_theme = theme_id.to_owned();
-        let _ = self.user_settings.save(&self.workspace_root);
+        self.persist_user_settings();
     }
 
     /// Persists the user's selected UI theme family and dark/light appearance.
     pub fn save_theme_preference(&mut self, family_id: &str, dark_mode: bool) {
         self.user_settings.theme_family_id = family_id.to_owned();
         self.user_settings.dark_mode = dark_mode;
-        let _ = self.user_settings.save(&self.workspace_root);
+        self.persist_user_settings();
     }
 
-    /// Clamps and persists the user's Typst icon & math symbol size into `.ecclesia/settings.json`.
+    /// Clamps and persists the user's Typst icon & math symbol size into settings.
     pub fn save_typst_icon_size(&mut self, size_px: u16) -> u16 {
         let clamped = size_px.clamp(
             crate::settings::TYPST_ICON_SIZE_MIN,
             crate::settings::TYPST_ICON_SIZE_MAX,
         );
         self.user_settings.typst_icon_size_px = clamped;
-        let _ = self.user_settings.save(&self.workspace_root);
+        self.persist_user_settings();
         clamped
     }
 
     /// Persists editor view & writing preferences (`word_wrap`, `spell_check_enabled`,
-    /// `show_whitespaces`, `show_line_numbers`) into `.ecclesia/settings.json`.
+    /// `show_whitespaces`, `show_line_numbers`) into settings.
     pub fn save_editor_preferences(
         &mut self,
         word_wrap: bool,
@@ -731,7 +762,7 @@ impl ShellServices {
         self.user_settings.spell_check_enabled = spell_check_enabled;
         self.user_settings.show_whitespaces = show_whitespaces;
         self.user_settings.show_line_numbers = show_line_numbers;
-        let _ = self.user_settings.save(&self.workspace_root);
+        self.persist_user_settings();
     }
 
     /// Adds `word` to the workspace custom spell-check dictionary (`.ecclesia/dictionary.txt`).
@@ -1674,10 +1705,10 @@ impl ShellServices {
         parse_lsp_packages_resource(&value)
     }
 
-    /// Persists [`Self::user_settings`] to `.ecclesia/settings.json` and pushes updated Typst LSP
-    /// configuration via [`Self::push_lsp_configuration`].
+    /// Persists [`Self::user_settings`] and pushes updated Typst LSP configuration via
+    /// [`Self::push_lsp_configuration`].
     pub fn save_typst_experience_settings(&mut self) {
-        let _ = self.user_settings.save(&self.workspace_root);
+        self.persist_user_settings();
         self.push_lsp_configuration();
     }
 

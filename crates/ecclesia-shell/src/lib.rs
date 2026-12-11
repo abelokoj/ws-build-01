@@ -37,7 +37,9 @@ use clipboard_img::{
     read_clipboard_image_png, save_clipboard_image_to_assets,
 };
 use commands::{CommandId, eval_quick_input, filter_commands, parse_go_to_line_query};
-use context_menu::{ContextMenuAction, EditorContextMenuState, editor_context_menu_view};
+use context_menu::{
+    ContextMenuAction, EditorContextMenuState, editor_context_menu_view, trim_and_dedent_selection,
+};
 use ecclesia_editor::{
     DocumentMetrics, ensure_pygments_highlighter, register_all_pygments_languages,
 };
@@ -49,11 +51,12 @@ use ecclesia_git::{
 use ecclesia_modal::{FlashJumpState, InputProfile, add_surround};
 use ecclesia_net::NetworkMode;
 use ecclesia_search::{
-    BIG_FILE_BYTES_THRESHOLD, Base64Variant, BytesPerRow, CaseKind, DuplicateMode, EmptyMode,
-    FileReplacePreview, HashAlgo, SortKind, SortOrder, SpellChecker, SpellIssue, TodoKind,
-    TrimSide, WordSpanAtCursor, WorkspaceFileEntry, WorkspaceReplaceQuery, apply_workspace_replace,
-    base64_decode, base64_encode, classify_big_file, collapse_whitespace,
-    compute_active_indent_scope, compute_focus_paragraph_range, compute_hash, compute_text_stats,
+    BIG_FILE_BYTES_THRESHOLD, Base64Variant, BytesPerRow, CaseKind, CaseSensitivity, DuplicateMode,
+    EmptyMode, FileReplacePreview, HashAlgo, SortKind, SortOrder, SpellChecker, SpellIssue,
+    StyleSlot, TodoKind, TrimSide, WordBoundary, WordSpanAtCursor, WorkspaceFileEntry,
+    WorkspaceReplaceQuery, apply_workspace_replace, base64_decode, base64_encode,
+    classify_big_file, collapse_whitespace, compute_active_indent_scope,
+    compute_focus_paragraph_range, compute_hash, compute_text_stats,
     extract_buffer_word_completions, format_hex_dump, format_json, fuzzy_filter_files,
     fuzzy_score_match, html_escape, html_unescape, index_workspace_files, join_lines,
     live_grep_workspace, minify_json, number_lines, preview_workspace_replace,
@@ -84,7 +87,7 @@ use ecclesia_ui::controls::{
 use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized};
 use ecclesia_ui::theme::{
     DEFAULT_CODE_FONT_STACK, DEFAULT_MATH_FONT_STACK, Density, FAMILIES, ThemeChoice,
-    apply as apply_theme,
+    apply as apply_theme, code_font_stack_for,
 };
 use file_drop::{
     DroppedFileKind, MAX_DROPPED_FILE_BYTES, classify_dropped_file, format_typst_dropped_asset,
@@ -123,7 +126,10 @@ use preview_tabs::{
 };
 use services::{NoteSummaryItem, ServiceHandle, ShellServices};
 pub use settings::{LastSessionState, SavedSessionTab};
-use settings_ui::{TypstExperienceSettings, settings_modal_with_experience};
+use settings_ui::{
+    EditorPreferencesSettings, SettingsCategory, SettingsModalState, TypstExperienceSettings,
+    settings_modal_view,
+};
 use smooth_motion::{SmoothScrollState, SmoothZoomState, compute_anchored_scroll_y};
 use start_page::start_page_view;
 use trouble_ui::{TroubleFilter, TroubleItem, TroubleSeverity, trouble_drawer_view};
@@ -140,8 +146,9 @@ use typst_preview::{
     PresentationState, PreviewJumpFlash, PreviewLayoutSplit, PreviewSearchState,
     PreviewSelectionState, TypstLiveState, TypstPreviewSignals, compute_fit_page_zoom,
     compute_fit_width_zoom, compute_page_scroll_y_f32, prebuild_themed_pages,
-    typst_bottom_status_strip, typst_live_preview_pane, typst_popout_window_view,
-    typst_presentation_overlay, typst_speaker_window_view, typst_top_toolbar_controls,
+    target_preview_pixel_per_pt, typst_bottom_status_strip, typst_live_preview_pane,
+    typst_popout_window_view, typst_presentation_overlay, typst_speaker_window_view,
+    typst_top_toolbar_controls,
 };
 use typst_studio::{TypstExportAction, TypstStudioAction, TypstStudioContext, TypstStudioTab};
 use workbench::{
@@ -327,9 +334,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         .or_else(|| resumed_workspace.clone())
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let services = ServiceHandle::new(ShellServices::initialize(
+    let services = ServiceHandle::new(ShellServices::initialize_with_global_settings(
         workspace_root,
         config.start_offline,
+        config.use_global_session,
     ));
 
     let initial_remember_session = if session_file.is_some() {
@@ -387,6 +395,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let show_whitespaces = signal(services.with(|s| s.user_settings.show_whitespaces));
     let show_line_numbers = signal(services.with(|s| s.user_settings.show_line_numbers));
     let spell_rev = signal(0_u64);
+    let style_token_rev = signal(0_u64);
     let selected_text_sig = signal(String::new());
     let diag_cursor_idx = signal(0_usize);
     let spell_cursor_idx = signal(0_usize);
@@ -400,6 +409,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let hex_mode =
         signal(config.start_hex || (should_restore_full_state && initial_session.hex_mode));
     let settings_open = signal(false);
+    let settings_category = signal(SettingsCategory::All);
+    let settings_search_query = signal(String::new());
+    let typst_auto_compile = signal(services.with(|s| s.user_settings.typst_auto_compile));
+    let markdown_auto_preview = signal(services.with(|s| s.user_settings.markdown_auto_preview));
     let md_mode = signal(if should_restore_full_state {
         initial_session
             .markdown_view_mode
@@ -421,10 +434,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         initial_session
             .editor_font_size_x10
             .map(|v| (v as f32 / 10.0).clamp(9.0, 28.0))
-            .unwrap_or(13.0)
+            .unwrap_or_else(|| services.with(|s| s.user_settings.clamped_editor_font_size_pt()))
     } else {
-        13.0
+        services.with(|s| s.user_settings.clamped_editor_font_size_pt())
     };
+    let editor_font_family = signal(services.with(|s| s.user_settings.editor_font_family.clone()));
     let editor_font_size = signal(restored_font_pt);
     let restored_zoom = if should_restore_full_state {
         initial_session
@@ -559,6 +573,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let inproc_hidpi_kick = signal(Option::<(workbench::TabId, u64)>::None);
     let inproc_hidpi_seq = signal(0_u64);
     let inproc_kick_rev = signal(0_u64);
+    let inproc_zoom_pending = signal(Option::<(workbench::TabId, usize, usize, f32)>::None);
+    let inproc_zoom_running = signal(false);
+    let inproc_zoom_kick_rev = signal(0_u64);
 
     let preview_jump_flash = signal(Option::<PreviewJumpFlash>::None);
     let preview_jump_seq = signal(0_u64);
@@ -580,7 +597,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let typst_assist = signal(TypstAssistState::default());
     let chord_pending = signal(false);
 
-    let input_profile = signal(InputProfile::StandardVsCode);
+    let initial_input_profile = services.with(|s| {
+        match s
+            .user_settings
+            .input_profile
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "vim" | "lazyvim" => InputProfile::VimLazyVim,
+            "hybrid" => InputProfile::Hybrid,
+            _ => InputProfile::StandardVsCode,
+        }
+    });
+    let input_profile = signal(initial_input_profile);
     let toast_status = signal(SharedString::from("Ready"));
 
     let note_search_query = signal(String::new());
@@ -862,7 +892,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let active_head_text = signal(Option::<String>::None);
     let active_git_hunks = signal(Vec::<GutterHunk>::new());
     let active_git_blame = signal(HashMap::<u32, BlameLineInfo>::new());
-    let git_blame_enabled = signal(true);
+    let git_blame_enabled = signal(services.with(|s| s.user_settings.git_blame_enabled));
 
     let fuzzy_picker = signal(FuzzyPickerState::default());
     let fuzzy_picker_query = signal(String::new());
@@ -880,8 +910,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
 
     let flash_state = signal(FlashJumpState::new());
     let flash_query = signal(String::new());
-    let focus_dim_enabled = signal(false);
-    let auto_pairs_enabled = signal(true);
+    let focus_dim_enabled = signal(services.with(|s| s.user_settings.focus_dim_enabled));
+    let auto_pairs_enabled = signal(services.with(|s| s.user_settings.auto_pairs_enabled));
 
     let big_file_status = computed(move || analysis_text.with(|txt| classify_big_file(txt)));
     let buffer_todo_count = computed(move || {
@@ -1199,7 +1229,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         scroll_ref: preview_scroll_ref,
     };
 
-    let apply_current_theme = move || {
+    let apply_theme_tokens_only = move || {
         let idx = family_idx.get_untracked() % FAMILIES.len();
         let is_dark = dark_mode.get_untracked();
         let appearance = if is_dark {
@@ -1212,9 +1242,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             appearance,
             ..Default::default()
         });
+    };
+    let apply_current_theme = move || {
+        apply_theme_tokens_only();
+        let idx = family_idx.get_untracked() % FAMILIES.len();
+        let is_dark = dark_mode.get_untracked();
         services.with_mut(|mut s| s.save_theme_preference(FAMILIES[idx].id, is_dark));
     };
-    apply_current_theme();
+    apply_theme_tokens_only();
 
     // Lazily extracts selectable PDF text layers for `tab_id` off the UI thread (deduplicated per
     // tab so large 147-page documents never spawn repeated cold PDF compiles on every edit).
@@ -1276,9 +1311,93 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
-    // Re-rasterizes visible preview pages directly from cached `Arc<PagedDocument>` (both lazy
-    // off-screen pages scrolling into view and zoom-exact crisp re-renders at `1.5..=6.0 px/pt`),
-    // pre-building any active background theme sidecar PNGs on the worker thread.
+    // Root-owned single-flight coalescing worker for on-demand lazy page rasterization & zoom-exact
+    // sharpening. Because it runs in a root `effect` triggered ONLY when `inproc_zoom_running`
+    // transitions `false -> true`, child effect re-runs (scroll, Fit-Width, compile updates) can
+    // NEVER cancel an in-flight rasterization and leave a page stuck on `"Rendering page N..."`!
+    effect(move || {
+        let rev = inproc_zoom_kick_rev.get();
+        if rev == 0 {
+            return;
+        }
+        spawn(async move {
+            loop {
+                let mut next_req = None;
+                inproc_zoom_pending.update(|slot| {
+                    next_req = slot.take();
+                });
+                let Some((tid, lo, hi, pixel_per_pt)) = next_req else {
+                    inproc_zoom_running.set(false);
+                    break;
+                };
+                let Some(session) = services.with(|s| s.get_in_process_typst_for_tab(tid.0)) else {
+                    continue;
+                };
+                let target_ppi = (pixel_per_pt * 72.0).round() as u32;
+                let pages_to_render: Vec<usize> = preview_area.with_untracked(|p| {
+                    let entry = p.typst_state_for(tid);
+                    if entry.pages.is_empty() {
+                        return Vec::new();
+                    }
+                    let end = hi.min(entry.pages.len().saturating_sub(1));
+                    (lo..=end)
+                        .filter(|&idx| {
+                            entry.pages.get(idx).is_some_and(|pg| {
+                                !pg.is_rendered()
+                                    || (pg.width_px as f32 / pg.width_pt().max(1.0) * 72.0
+                                        - target_ppi as f32)
+                                        .abs()
+                                        > 20.0
+                            })
+                        })
+                        .collect()
+                });
+                if pages_to_render.is_empty() {
+                    continue;
+                }
+                let bg_theme_now = typst_preview_bg_theme.get_untracked();
+                let dark_now = typst_preview_dark.get_untracked();
+                let keep_img_now = preserve_images_in_dark.get_untracked();
+                let updated_pages = blocking(move || {
+                    let mut out =
+                        session.render_pages_at_scale(&pages_to_render, pixel_per_pt, false);
+                    if !out.is_empty() {
+                        prebuild_themed_pages(&mut out, bg_theme_now, dark_now, keep_img_now);
+                    }
+                    out
+                })
+                .await
+                .unwrap_or_default();
+                if updated_pages.is_empty() {
+                    continue;
+                }
+                preview_area.update(|p| {
+                    if let Some(entry) = p.typst_states.get_mut(&tid) {
+                        for up in &updated_pages {
+                            if let Some(slot) = entry.pages.get_mut(up.page_index)
+                                && (!slot.is_rendered() || up.render_rev >= slot.render_rev)
+                            {
+                                *slot = up.clone();
+                            }
+                        }
+                    }
+                });
+                if preview_area.with_untracked(|p| p.active_source_id == Some(tid)) {
+                    typst_live.update(|st| {
+                        for up in updated_pages {
+                            if let Some(slot) = st.pages.get_mut(up.page_index)
+                                && (!slot.is_rendered() || up.render_rev >= slot.render_rev)
+                            {
+                                *slot = up;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    });
+
+    // O(1) non-spawning enqueue handle for lazy off-screen page rendering and zoom-exact sharpening.
     let on_zoom_settled_preview = move |lo: usize, hi: usize, pixel_per_pt: f32| {
         let target_tab = preview_area
             .with_untracked(|p| p.active_source_id)
@@ -1286,77 +1405,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let Some(tid) = target_tab else {
             return;
         };
-        let Some(session) = services.with(|s| s.get_in_process_typst_for_tab(tid.0)) else {
-            return;
-        };
-        let target_ppi = (pixel_per_pt * 72.0).round() as u32;
-        let pages_to_render: Vec<usize> = preview_area.with_untracked(|p| {
-            let entry = p.typst_state_for(tid);
-            if entry.pages.is_empty() {
-                return Vec::new();
-            }
-            let end = hi.min(entry.pages.len().saturating_sub(1));
-            (lo..=end)
-                .filter(|&idx| {
-                    entry.pages.get(idx).is_some_and(|pg| {
-                        !pg.is_rendered()
-                            || (pg.width_px as f32 / pg.width_pt().max(1.0) * 72.0
-                                - target_ppi as f32)
-                                .abs()
-                                > 18.0
-                    })
-                })
-                .collect()
-        });
-        if pages_to_render.is_empty() {
-            return;
+        inproc_zoom_pending.set(Some((tid, lo, hi, pixel_per_pt)));
+        if !inproc_zoom_running.get_untracked() {
+            inproc_zoom_running.set(true);
+            inproc_zoom_kick_rev.update(|r| *r = r.wrapping_add(1));
         }
-        let bg_theme_now = typst_preview_bg_theme.get_untracked();
-        let dark_now = typst_preview_dark.get_untracked();
-        let keep_img_now = preserve_images_in_dark.get_untracked();
-        spawn(async move {
-            let updated_pages = blocking(move || {
-                let mut out = Vec::with_capacity(pages_to_render.len());
-                let count = session.cached_page_count();
-                if count == 0 {
-                    return out;
-                }
-                for idx in pages_to_render {
-                    if idx < count
-                        && let Some(page) = session.render_page_at_scale(idx, pixel_per_pt, false)
-                    {
-                        out.push(page);
-                    }
-                }
-                if !out.is_empty() {
-                    prebuild_themed_pages(&mut out, bg_theme_now, dark_now, keep_img_now);
-                }
-                out
-            })
-            .await
-            .unwrap_or_default();
-            if updated_pages.is_empty() {
-                return;
-            }
-            preview_area.update(|p| {
-                if let Some(entry) = p.typst_states.get_mut(&tid) {
-                    for up in &updated_pages {
-                        if let Some(slot) = entry.pages.get_mut(up.page_index) {
-                            *slot = up.clone();
-                        }
-                    }
-                }
-            });
-            if preview_area.with_untracked(|p| p.active_source_id == Some(tid)) {
-                typst_live.update(|st| {
-                    for up in updated_pages {
-                        if let Some(slot) = st.pages.get_mut(up.page_index) {
-                            *slot = up;
-                        }
-                    }
-                });
-            }
-        });
     };
 
     // Root-owned debounced idle HiDPI sharpen pass (220 ms after live typing settles):
@@ -1376,7 +1429,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             }
             if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
                 let z = typst_zoom_f32.get_untracked();
-                let exact_scale = ((z / 100.0) * 2.0).clamp(1.5, 4.0);
+                let exact_scale = target_preview_pixel_per_pt(z);
                 let center = preview_current_page.get_untracked();
                 on_zoom_settled_preview(
                     center.saturating_sub(1),
@@ -1453,7 +1506,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 });
 
                 let zoom_now = typst_zoom_f32.get_untracked();
-                let target_scale = ((zoom_now / 100.0) * 2.0).clamp(1.5, 4.0);
+                let target_scale = target_preview_pixel_per_pt(zoom_now);
                 let compile_scale = if cur_fast {
                     target_scale.min(1.35)
                 } else {
@@ -1473,9 +1526,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 let src_clone = cur_source;
                 let fast_flag = cur_fast;
                 let outcome = blocking(move || {
-                    // Always rasterize clean Light Mode PNGs; pre-build any active
-                    // reading-theme sidecars right here on the worker thread so the UI
-                    // thread NEVER blocks decoding or recoloring PNGs!
+                    // Always rasterize clean Light Mode RGBA buffers in RAM; pre-build any active
+                    // reading-theme buffers right here on the worker thread so the UI thread NEVER
+                    // blocks recoloring pixels!
                     let mut paged = if fast_flag {
                         sess_clone.compile_paged_with_options(
                             &root_clone,
@@ -1484,7 +1537,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             compile_scale,
                             false,
                             priority_page,
-                            2,
+                            3,
                         )
                     } else {
                         sess_clone.compile_paged_with_priority(
@@ -1954,7 +2007,26 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     };
 
     let persist_editor_prefs = move || {
+        let profile_key = match input_profile.get_untracked() {
+            InputProfile::StandardVsCode => "vscode",
+            InputProfile::VimLazyVim => "vim",
+            InputProfile::Hybrid => "hybrid",
+        };
         services.with_mut(|mut s| {
+            let fam = editor_font_family.get_untracked();
+            s.user_settings.editor_font_family = if fam.trim().is_empty() {
+                "Maple Mono NF".to_owned()
+            } else {
+                fam.trim().to_owned()
+            };
+            s.user_settings.editor_font_size_x10 =
+                (editor_font_size.get_untracked() * 10.0).round() as u32;
+            s.user_settings.auto_pairs_enabled = auto_pairs_enabled.get_untracked();
+            s.user_settings.git_blame_enabled = git_blame_enabled.get_untracked();
+            s.user_settings.focus_dim_enabled = focus_dim_enabled.get_untracked();
+            s.user_settings.input_profile = profile_key.to_owned();
+            s.user_settings.typst_auto_compile = typst_auto_compile.get_untracked();
+            s.user_settings.markdown_auto_preview = markdown_auto_preview.get_untracked();
             s.save_editor_preferences(
                 word_wrap.get_untracked(),
                 spell_check_enabled.get_untracked(),
@@ -1962,6 +2034,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 show_line_numbers.get_untracked(),
             );
         });
+        persist_session_state(false);
     };
 
     let open_or_refresh_typst_assist = move |force_open: bool| {
@@ -2427,6 +2500,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             misspelled_word,
             suggestions,
             has_selection: !sel.is_empty(),
+            selected_text: sel,
             selection_words: sel_stats.words,
             selection_chars: sel_stats.chars,
             is_typst: is_typst_now,
@@ -3923,9 +3997,68 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
         CommandId::ToggleSettingsModal => {
             let will_open = !settings_open.get_untracked();
+            if will_open {
+                settings_search_query.set(String::new());
+            }
             settings_open.set(will_open);
             if will_open {
-                sync_typst_toolchain_state();
+                let already_probed = services_dispatch.with(|s| s.typst_toolchain_probed);
+                if already_probed {
+                    let (det_typst, det_tinymist, pid) = services_dispatch.with(|s| {
+                        let p = s
+                            .tinymist_lsp
+                            .as_ref()
+                            .and_then(|lsp| lsp.is_running().then(|| lsp.pid()));
+                        (s.detected_typst.clone(), s.detected_tinymist.clone(), p)
+                    });
+                    typst_live.update(|st| {
+                        st.detected_typst = det_typst;
+                        st.detected_tinymist = det_tinymist;
+                        st.tinymist_pid = pid;
+                    });
+                } else {
+                    // Probe external `typst`/`tinymist` off the UI thread so Settings opens in 0 ms!
+                    let custom_typst =
+                        services_dispatch.with(|s| s.user_settings.typst_binary_path.clone());
+                    let custom_tinymist =
+                        services_dispatch.with(|s| s.user_settings.tinymist_binary_path.clone());
+                    spawn(async move {
+                        let (det_t, det_tm) = blocking(move || {
+                            let t_opt = if custom_typst.trim().is_empty() {
+                                None
+                            } else {
+                                Some(custom_typst.trim())
+                            };
+                            let tm_opt = if custom_tinymist.trim().is_empty() {
+                                None
+                            } else {
+                                Some(custom_tinymist.trim())
+                            };
+                            (
+                                ecclesia_typst::detect_typst_binary(t_opt),
+                                ecclesia_typst::detect_tinymist_binary(tm_opt),
+                            )
+                        })
+                        .await
+                        .unwrap_or((None, None));
+                        services_dispatch.with_mut(|mut s| {
+                            s.typst_binary_probed = true;
+                            s.typst_toolchain_probed = true;
+                            s.detected_typst = det_t.clone();
+                            s.detected_tinymist = det_tm.clone();
+                        });
+                        let pid = services_dispatch.with(|s| {
+                            s.tinymist_lsp
+                                .as_ref()
+                                .and_then(|lsp| lsp.is_running().then(|| lsp.pid()))
+                        });
+                        typst_live.update(|st| {
+                            st.detected_typst = det_t;
+                            st.detected_tinymist = det_tm;
+                            st.tinymist_pid = pid;
+                        });
+                    });
+                }
             }
         }
         CommandId::CompileTypstNow => {
@@ -5485,16 +5618,18 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
-    // Allow `Ctrl+C` to copy selected text from the Typst preview whenever preview text is selected.
+    // Allow `Ctrl+C` to copy selected text from the Typst preview ONLY when focus is outside
+    // editable inputs/editor (`When::NotEditing`, `OverFocused::Never`). Using `OverFocused::Always`
+    // here would sort after `nsh_base::editor`'s `on_key_with("mod+c")` and swallow editor Copy!
     on_key_with(
         "mod+c",
         KeyOptions {
             scope: KeyScope::App,
-            when: nsh_core::keymap::When::Always,
+            when: nsh_core::keymap::When::NotEditing,
             repeat: false,
             pass_through: true,
             for_focus: false,
-            over_focused: nsh_core::keymap::OverFocused::Always,
+            over_focused: nsh_core::keymap::OverFocused::Never,
         },
         move |_| {
             let has_preview_sel = preview_selection.with_untracked(|s| !s.text.is_empty());
@@ -5503,27 +5638,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             }
         },
     );
-
-    // Re-assert `Ctrl+J` (Toggle Bottom Panel) above `editor()`'s native `JoinLines` whenever
-    // the editor gains focus so `Ctrl+J` works reliably everywhere just like VS Code.
-    effect(move || {
-        let _rev = editor_focus_rev.get();
-        on_key_with(
-            "mod+j",
-            KeyOptions {
-                scope: KeyScope::App,
-                when: nsh_core::keymap::When::Always,
-                repeat: false,
-                pass_through: false,
-                for_focus: false,
-                over_focused: nsh_core::keymap::OverFocused::Always,
-            },
-            move |_| {
-                chord_pending.set(false);
-                dispatch(CommandId::ToggleTerminalDrawer);
-            },
-        );
-    });
 
     // NSH v0.9.0 `#4767` blurs focus whenever a mounted modal/popover subtree is removed from the
     // window (`blur_detached_focus`). Automatically restore keyboard focus to the active editor
@@ -5575,6 +5689,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             || quick_open.get()
             || go_to_line_open.get()
             || settings_open.get()
+            || summary_open.get()
+            || ws_popover_open.get()
             || break_mode.get()
             || fuzzy_picker.with(|f| f.open)
             || grug_far.with(|g| g.open)
@@ -5732,24 +5848,33 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 }
             });
 
-            // Smart Typst `Enter`: list continuation/exit with native newline fallback.
-            on_key_with("enter", ed_key_opts, move |_| {
-                if let Some(api) = editor_ref.api::<EditorApi>() {
-                    let sels = api.selections();
-                    if sels.len() == 1 && sels[0].anchor == sels[0].head {
-                        let pos = sels[0].head;
-                        let src = api.value();
-                        let cfg = services.with(|s| s.user_settings.list_edit_config());
-                        if let Some(plan) =
-                            handle_smart_enter(&src, EditPosition::new(pos.line, pos.column), &cfg)
-                        {
-                            apply_typst_edit_plan(plan, "Continued Typst list");
-                            return;
+            // Smart Typst `Enter`: list continuation/exit with native newline fallback (repeatable).
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    repeat: true,
+                    ..ed_key_opts
+                },
+                move |_| {
+                    if let Some(api) = editor_ref.api::<EditorApi>() {
+                        let sels = api.selections();
+                        if sels.len() == 1 && sels[0].anchor == sels[0].head {
+                            let pos = sels[0].head;
+                            let src = api.value();
+                            let cfg = services.with(|s| s.user_settings.list_edit_config());
+                            if let Some(plan) = handle_smart_enter(
+                                &src,
+                                EditPosition::new(pos.line, pos.column),
+                                &cfg,
+                            ) {
+                                apply_typst_edit_plan(plan, "Continued Typst list");
+                                return;
+                            }
                         }
+                        api.run(EditorCommand::Newline);
                     }
-                    api.run(EditorCommand::Newline);
-                }
-            });
+                },
+            );
 
             // Smart Typst `Backspace`: smart list marker outdent with native backspace fallback.
             on_key_with(
@@ -5880,10 +6005,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     on_editor_text_changed(updated, "Moved line");
                 }
             };
-            on_key_with("alt+up", ed_key_opts, move |_| {
+            let ed_repeat_opts = KeyOptions {
+                repeat: true,
+                ..ed_key_opts
+            };
+            on_key_with("alt+up", ed_repeat_opts, move |_| {
                 move_line_and_renumber(EditorCommand::MoveLinesUp);
             });
-            on_key_with("alt+down", ed_key_opts, move |_| {
+            on_key_with("alt+down", ed_repeat_opts, move |_| {
                 move_line_and_renumber(EditorCommand::MoveLinesDown);
             });
         }
@@ -6131,6 +6260,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     });
 
     let handle_context_menu_action = move |action: ContextMenuAction| {
+        let selected_snap = context_menu.with_untracked(|m| m.selected_text.clone());
         context_menu.update(|m| m.open = false);
         match action {
             ContextMenuAction::ReplaceWord { span, replacement } => {
@@ -6149,6 +6279,101 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 }
             }
             ContextMenuAction::ShellCmd(cmd) => dispatch(cmd),
+            ContextMenuAction::CopyTrimmedSelection => {
+                let text = if !selected_snap.is_empty() {
+                    selected_snap
+                } else {
+                    editor_ref
+                        .api::<EditorApi>()
+                        .map(|api| api.selected_text())
+                        .unwrap_or_default()
+                };
+                if !text.is_empty() {
+                    let trimmed = trim_and_dedent_selection(&text);
+                    drop(set_clipboard_text(trimmed));
+                    toast_status.set(SharedString::from("Copied trimmed selection"));
+                }
+            }
+            ContextMenuAction::FindSelectionInFile => {
+                let query = selected_snap.trim().to_owned();
+                if !query.is_empty() {
+                    find_query.set(query);
+                    active_panel.set(Some(SidePanel::Search));
+                    toast_status.set(SharedString::from("Finding selected text in file"));
+                }
+            }
+            ContextMenuAction::SearchSelectionInProject => {
+                let query = selected_snap.trim().to_owned();
+                if !query.is_empty() {
+                    open_fuzzy_picker(FuzzyPickerTab::Grep);
+                    fuzzy_picker_query.set(query);
+                    toast_status.set(SharedString::from("Searching selected text in project"));
+                }
+            }
+            ContextMenuAction::SurroundWith(delim) => {
+                let label = match delim {
+                    '(' => "Surrounded selection with (...)",
+                    '"' => "Surrounded selection with \"...\"",
+                    '`' => "Surrounded selection with `...`",
+                    '[' => "Surrounded selection with [...]",
+                    '{' => "Surrounded selection with {...}",
+                    _ => "Surrounded selection",
+                };
+                surround_selection_with(delim, label);
+            }
+            ContextMenuAction::StyleTokenSlot(slot_num) => {
+                let slot = match slot_num {
+                    1 => StyleSlot::One,
+                    2 => StyleSlot::Two,
+                    3 => StyleSlot::Three,
+                    4 => StyleSlot::Four,
+                    _ => StyleSlot::Five,
+                };
+                let token = if !selected_snap.trim().is_empty() {
+                    selected_snap.trim().to_owned()
+                } else if let Some(api) = editor_ref.api::<EditorApi>() {
+                    let src = api.value();
+                    let pos = api.selections().last().map(|s| s.head).unwrap_or_default();
+                    let byte_off = utf16_pos_to_byte_offset(&src, pos.line, pos.column);
+                    extract_word_around_byte(&src, byte_off)
+                } else {
+                    String::new()
+                };
+                if !token.is_empty() {
+                    services.with_mut(|mut s| {
+                        s.style_tokens.mark_slot(
+                            slot,
+                            token.clone(),
+                            CaseSensitivity::Insensitive,
+                            WordBoundary::Any,
+                        );
+                    });
+                    style_token_rev.update(|r| *r = r.wrapping_add(1));
+                    toast_status.set(SharedString::from(format!(
+                        "Styled all occurrences of \"{token}\" (Slot {slot_num})"
+                    )));
+                }
+            }
+            ContextMenuAction::ClearAllStyleTokens => {
+                services.with_mut(|mut s| s.style_tokens.clear_all());
+                style_token_rev.update(|r| *r = r.wrapping_add(1));
+                toast_status.set(SharedString::from("Cleared all Style Token highlights"));
+            }
+            ContextMenuAction::SearchSelectionOnWeb => {
+                let query = selected_snap.trim().to_owned();
+                if query.is_empty() {
+                    return;
+                }
+                if offline_mode.get_untracked() {
+                    toast_status.set(SharedString::from(
+                        "Web search blocked: Air-Gapped Offline Mode is active",
+                    ));
+                    return;
+                }
+                let encoded = url_encode(&query);
+                let url = format!("https://duckduckgo.com/?q={encoded}");
+                on_open_external_url(url);
+            }
         }
     };
 
@@ -7063,6 +7288,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                             editor()
                                                                                 .flex_1()
                                                                                 .auto_focus(true)
+                                                                                .font_family(move || {
+                                                                                    editor_font_family.with(|fam| {
+                                                                                        Some(SharedString::from(
+                                                                                            code_font_stack_for(fam),
+                                                                                        ))
+                                                                                    })
+                                                                                })
                                                                                 .font_size(move || {
                                                                                     px(editor_font_size
                                                                                         .get())
@@ -7148,8 +7380,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     let cursor_line0 = current_cursor_line
                                                                                         .get()
                                                                                         .saturating_sub(1);
+                                                                                    let _style_rev = style_token_rev.get();
                                                                                     analysis_text.with(|src| {
-                                                                                        build_editor_decorations(
+                                                                                        let mut decs = build_editor_decorations(
                                                                                             &EditorDecorationContext {
                                                                                                 source: src,
                                                                                                 active_lang: lang.as_str(),
@@ -7169,7 +7402,33 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 big_file,
                                                                                                 cursor_line0,
                                                                                             },
-                                                                                        )
+                                                                                        );
+                                                                                        if !big_file {
+                                                                                            let spans = services.with(|s| {
+                                                                                                if s.style_tokens.active_slot_count() == 0 {
+                                                                                                    Vec::new()
+                                                                                                } else {
+                                                                                                    s.style_tokens.find_all_ranges(src)
+                                                                                                }
+                                                                                            });
+                                                                                            for sp in spans.into_iter().take(400) {
+                                                                                                let mut dec = EditorDecoration::default();
+                                                                                                dec.range = EditorRange::new(
+                                                                                                    byte_offset_to_utf16_pos(src, sp.start),
+                                                                                                    byte_offset_to_utf16_pos(src, sp.end),
+                                                                                                );
+                                                                                                let cls = match sp.slot {
+                                                                                                    StyleSlot::One => "bg-cyan-500/30 rounded-sm",
+                                                                                                    StyleSlot::Two => "bg-amber-500/30 rounded-sm",
+                                                                                                    StyleSlot::Three => "bg-rose-500/30 rounded-sm",
+                                                                                                    StyleSlot::Four => "bg-purple-500/30 rounded-sm",
+                                                                                                    StyleSlot::Five => "bg-emerald-500/30 rounded-sm",
+                                                                                                };
+                                                                                                dec.class = Some(SharedString::from(cls));
+                                                                                                decs.push(dec);
+                                                                                            }
+                                                                                        }
+                                                                                        decs
                                                                                     })
                                                                                 })
                                                                                 .on_text_press(move |ev: &EditorTextPressEvent| {
@@ -8651,24 +8910,69 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 )
             },
         ))
-        // 7. Settings Modal (Appearance / Themes, Typst & Tinymist Paths, Experience & Smooth Scroll)
+        // 7. Settings Modal (Categorized & Searchable Appearance, Editor, Typst, Privacy, Toolchain)
         .child(when(
             move || settings_open.get(),
             move || {
-                settings_modal_with_experience(
+                let modal_state = SettingsModalState {
+                    active_category: settings_category,
+                    search_query: settings_search_query,
                     family_idx,
                     dark_mode,
+                    typst_path_input,
+                    tinymist_path_input,
+                    typst_icon_size_px,
+                    live_state: typst_live,
+                    experience: typst_experience,
+                    editor: EditorPreferencesSettings {
+                        editor_font_family,
+                        editor_font_size,
+                        word_wrap,
+                        show_line_numbers,
+                        show_whitespaces,
+                        spell_check_enabled,
+                        auto_pairs_enabled,
+                        git_blame_enabled,
+                        focus_dim_enabled,
+                        input_profile,
+                        typst_auto_compile,
+                        markdown_auto_preview,
+                        preview_bg_theme: typst_preview_bg_theme,
+                        offline_mode,
+                        workspace_trusted,
+                    },
+                };
+                settings_modal_view(
+                    modal_state,
                     move |idx| {
                         family_idx.set(idx % FAMILIES.len());
                         apply_current_theme();
                         let label = FAMILIES[idx % FAMILIES.len()].label;
                         toast_status.set(SharedString::from(format!("Theme: {label}")));
                     },
-                    move || dispatch(CommandId::ToggleAppearance),
-                    typst_path_input,
-                    tinymist_path_input,
-                    typst_icon_size_px,
-                    typst_live,
+                    move |next_dark: bool| {
+                        if dark_mode.get_untracked() != next_dark {
+                            dark_mode.set(next_dark);
+                            apply_current_theme();
+                            toast_status.set(SharedString::from(if next_dark {
+                                "Appearance: Dark Mode"
+                            } else {
+                                "Appearance: Light Mode"
+                            }));
+                        }
+                    },
+                    move |choice: PreviewBackgroundTheme| {
+                        typst_preview_bg_theme.set(choice);
+                        typst_preview_dark.set(choice.is_dark());
+                        services.with_mut(|mut s| {
+                            s.save_typst_preview_bg_theme(choice.id());
+                            s.save_typst_preview_dark_mode(choice.is_dark());
+                        });
+                        toast_status.set(SharedString::from(format!(
+                            "Preview Background: {}",
+                            choice.label()
+                        )));
+                    },
                     move || dispatch(CommandId::DecreaseTypstIconSize),
                     move || dispatch(CommandId::ResetTypstIconSize),
                     move || dispatch(CommandId::IncreaseTypstIconSize),
@@ -8679,11 +8983,85 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             "Toolbar & sidebar icon size: {saved}px"
                         )));
                     },
+                    move |family: String| {
+                        let cleaned = if family.trim().is_empty() {
+                            "Maple Mono NF".to_owned()
+                        } else {
+                            family.trim().to_owned()
+                        };
+                        editor_font_family.set(cleaned.clone());
+                        persist_editor_prefs();
+                        toast_status
+                            .set(SharedString::from(format!("Editor font family: {cleaned}")));
+                    },
+                    move |pt: f32| {
+                        let clamped = pt.clamp(9.0, 28.0);
+                        editor_font_size.set(clamped);
+                        persist_editor_prefs();
+                        toast_status
+                            .set(SharedString::from(format!("Editor font size: {clamped:.1}pt")));
+                    },
+                    move |profile: InputProfile| {
+                        input_profile.set(profile);
+                        persist_editor_prefs();
+                        toast_status.set(SharedString::from(format!("Input Mode: {profile:?}")));
+                    },
+                    persist_editor_prefs,
+                    save_typst_experience,
+                    move || dispatch(CommandId::ToggleOfflineMode),
+                    move || {
+                        let trusted = services.with_mut(|mut s| s.toggle_workspace_trust());
+                        workspace_trusted.set(trusted);
+                        toast_status.set(SharedString::from(if trusted {
+                            "Workspace Trusted"
+                        } else {
+                            "Workspace Restricted Mode"
+                        }));
+                    },
                     save_toolchain_paths,
                     auto_detect_toolchain_paths,
+                    move || {
+                        let defaults = services.with_mut(|mut s| s.reset_user_settings());
+                        family_idx.set(
+                            FAMILIES
+                                .iter()
+                                .position(|f| f.id == defaults.theme_family_id)
+                                .unwrap_or(0),
+                        );
+                        dark_mode.set(defaults.dark_mode);
+                        apply_theme_tokens_only();
+                        typst_icon_size_px.set(defaults.clamped_typst_icon_size());
+                        editor_font_size.set(defaults.clamped_editor_font_size_pt());
+                        editor_font_family.set(defaults.editor_font_family);
+                        word_wrap.set(defaults.word_wrap);
+                        show_line_numbers.set(defaults.show_line_numbers);
+                        show_whitespaces.set(defaults.show_whitespaces);
+                        spell_check_enabled.set(defaults.spell_check_enabled);
+                        auto_pairs_enabled.set(defaults.auto_pairs_enabled);
+                        git_blame_enabled.set(defaults.git_blame_enabled);
+                        focus_dim_enabled.set(defaults.focus_dim_enabled);
+                        input_profile.set(InputProfile::StandardVsCode);
+                        typst_auto_compile.set(defaults.typst_auto_compile);
+                        markdown_auto_preview.set(defaults.markdown_auto_preview);
+                        typst_preview_bg_theme.set(PreviewBackgroundTheme::Original);
+                        typst_preview_dark.set(false);
+                        smooth_scrolling.set(defaults.typst_smooth_scrolling);
+                        mini_animate_enabled.set(defaults.mini_animate_enabled);
+                        mini_animate_cursor_style.set(CursorMotionStyle::default());
+                        math_conceal_enabled.set(defaults.typst_math_conceal_enabled);
+                        math_conceal_mode.set(defaults.typst_math_conceal_mode);
+                        auto_renumber_lists.set(defaults.typst_auto_renumber_lists);
+                        hover_periscope.set(defaults.typst_hover_periscope);
+                        preserve_images_in_dark.set(defaults.typst_preserve_images_in_dark);
+                        prose_shortcuts.set(defaults.typst_prose_shortcuts);
+                        auto_expand_math_snippets.set(defaults.typst_auto_expand_math_snippets);
+                        remember_last_session.set(defaults.remember_last_session);
+                        typst_path_input.set(defaults.typst_binary_path);
+                        tinymist_path_input.set(defaults.tinymist_binary_path);
+                        persist_session_state(false);
+                        toast_status.set(SharedString::from("Settings reset to defaults (Light Mode)"));
+                    },
                     move || settings_open.set(false),
-                    Some(typst_experience),
-                    save_typst_experience,
                 )
             },
         ))

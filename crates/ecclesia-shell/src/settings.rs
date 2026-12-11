@@ -53,6 +53,19 @@ pub struct UserSettings {
     pub show_whitespaces: bool,
     /// Show gutter line numbers.
     pub show_line_numbers: bool,
+    /// Preferred editor code font family (default `"Maple Mono NF"` — bundled with Regular, Bold,
+    /// true cursive Italic, and Bold Italic).
+    pub editor_font_family: String,
+    /// Editor font size in tenths of a point (`90..=280`, default `130` = `13.0pt`).
+    pub editor_font_size_x10: u32,
+    /// Auto-close matching brackets, parentheses, and quotes (`mini.pairs`).
+    pub auto_pairs_enabled: bool,
+    /// Display inline Git blame annotations for the active line.
+    pub git_blame_enabled: bool,
+    /// Dim non-active paragraphs to keep focus on the active block (`twilight.nvim`).
+    pub focus_dim_enabled: bool,
+    /// Keyboard editing profile (`"vscode" | "vim" | "hybrid"`).
+    pub input_profile: String,
     /// Enable inline Typst math concealing (`typst-math` parity).
     pub typst_math_conceal_enabled: bool,
     /// Inline math concealing tier (`"off" | "basic" | "medium" | "complex"`).
@@ -98,11 +111,17 @@ impl Default for UserSettings {
             typst_icon_size_px: TYPST_ICON_SIZE_DEFAULT,
             markdown_auto_preview: true,
             theme_family_id: "ecclesia-neutral".to_owned(),
-            dark_mode: true,
+            dark_mode: false,
             word_wrap: true,
             spell_check_enabled: true,
             show_whitespaces: false,
             show_line_numbers: true,
+            editor_font_family: "Maple Mono NF".to_owned(),
+            editor_font_size_x10: 130,
+            auto_pairs_enabled: true,
+            git_blame_enabled: true,
+            focus_dim_enabled: false,
+            input_profile: "vscode".to_owned(),
             typst_math_conceal_enabled: true,
             typst_math_conceal_mode: "complex".to_owned(),
             typst_math_reveal_offset: 0,
@@ -129,20 +148,24 @@ impl UserSettings {
         workspace_root.join(".ecclesia").join("settings.json")
     }
 
-    /// Loads user settings from `workspace_root/.ecclesia/settings.json`, falling back to
-    /// [`UserSettings::default`] if the file does not exist or cannot be parsed.
+    /// Returns the OS-standard global user settings path
+    /// (`%APPDATA%\EcclesiaEditor\settings.json` on Windows,
+    /// `~/.config/EcclesiaEditor/settings.json` on Linux,
+    /// `~/Library/Application Support/EcclesiaEditor/settings.json` on macOS).
     #[must_use]
-    pub fn load(workspace_root: &Path) -> Self {
-        let path = Self::file_path(workspace_root);
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+    pub fn global_file_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join("EcclesiaEditor").join("settings.json"))
     }
 
-    /// Atomically saves user settings to `workspace_root/.ecclesia/settings.json`.
-    pub fn save(&self, workspace_root: &Path) -> std::io::Result<()> {
-        let path = Self::file_path(workspace_root);
+    /// Loads user settings from an arbitrary JSON file path, returning `None` if missing or invalid.
+    #[must_use]
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    /// Atomically saves user settings to an arbitrary JSON file path.
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -150,8 +173,50 @@ impl UserSettings {
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)?;
+        fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// Loads user settings from `workspace_root/.ecclesia/settings.json`, falling back to
+    /// [`UserSettings::default`] if the file does not exist or cannot be parsed.
+    #[must_use]
+    pub fn load(workspace_root: &Path) -> Self {
+        Self::load_from_path(&Self::file_path(workspace_root)).unwrap_or_default()
+    }
+
+    /// Loads effective settings: workspace `.ecclesia/settings.json` when present, otherwise
+    /// OS-global `settings.json` (when `use_global` is `true`), otherwise [`UserSettings::default`].
+    #[must_use]
+    pub fn load_effective(workspace_root: &Path, use_global: bool) -> Self {
+        if let Some(ws) = Self::load_from_path(&Self::file_path(workspace_root)) {
+            return ws;
+        }
+        if use_global
+            && let Some(global_path) = Self::global_file_path()
+            && let Some(global) = Self::load_from_path(&global_path)
+        {
+            return global;
+        }
+        Self::default()
+    }
+
+    /// Atomically saves user settings to `workspace_root/.ecclesia/settings.json`.
+    pub fn save(&self, workspace_root: &Path) -> std::io::Result<()> {
+        self.save_to_path(&Self::file_path(workspace_root))
+    }
+
+    /// Atomically saves user settings to the OS-global user settings path when available.
+    pub fn save_global(&self) -> std::io::Result<()> {
+        if let Some(path) = Self::global_file_path() {
+            self.save_to_path(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the persisted editor font size in points, clamped to `9.0..=28.0`.
+    #[must_use]
+    pub fn clamped_editor_font_size_pt(&self) -> f32 {
+        (self.editor_font_size_x10 as f32 / 10.0).clamp(9.0, 28.0)
     }
 
     /// Returns `Some(&str)` when the user explicitly pasted a non-empty `typst` binary path.
@@ -459,6 +524,12 @@ mod tests {
             spell_check_enabled: true,
             show_whitespaces: true,
             show_line_numbers: true,
+            editor_font_family: "JetBrains Mono".to_owned(),
+            editor_font_size_x10: 150,
+            auto_pairs_enabled: false,
+            git_blame_enabled: false,
+            focus_dim_enabled: true,
+            input_profile: "vim".to_owned(),
             typst_math_conceal_enabled: false,
             typst_math_conceal_mode: "medium".to_owned(),
             typst_math_reveal_offset: 2,
@@ -597,5 +668,19 @@ mod tests {
         assert!(!list_plus.auto_renumber);
         assert_eq!(list_plus.ordered_marker, OrderedMarker::Plus);
         assert!(list_plus.adaptive_indent);
+    }
+
+    #[test]
+    fn default_appearance_is_light_mode_and_editor_defaults_are_sane() {
+        let defaults = UserSettings::default();
+        assert!(!defaults.dark_mode, "default appearance must be Light Mode");
+        assert!(defaults.word_wrap);
+        assert!(defaults.show_line_numbers);
+        assert!(defaults.auto_pairs_enabled);
+        assert!(defaults.git_blame_enabled);
+        assert!(!defaults.focus_dim_enabled);
+        assert_eq!(defaults.editor_font_size_x10, 130);
+        assert!((defaults.clamped_editor_font_size_pt() - 13.0).abs() < 0.01);
+        assert_eq!(defaults.input_profile, "vscode");
     }
 }

@@ -421,29 +421,31 @@ fn recolor_rgb_pixel(
 
 /// Un-premultiplies a `tiny-skia` premultiplied RGBA8 pixmap buffer into straight RGBA8 pixels
 /// ready for zero-copy upload to `nsh_core::element::ImageSrc::rgba` (zero PNG encoding or disk I/O).
+/// Unpremultiplies a `tiny_skia` premultiplied RGBA8 pixel buffer in place into straight RGBA8
+/// (skipping opaque `a == 255` pixels without writing, which covers >98% of typical Typst pages).
+pub fn unpremultiply_tiny_skia_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0.iter_mut() {
+        let a = px[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            *px = [0, 0, 0, 0];
+            continue;
+        }
+        let a_u32 = u32::from(a);
+        let half = a_u32 >> 1;
+        px[0] = ((u32::from(px[0]) * 255 + half) / a_u32).min(255) as u8;
+        px[1] = ((u32::from(px[1]) * 255 + half) / a_u32).min(255) as u8;
+        px[2] = ((u32::from(px[2]) * 255 + half) / a_u32).min(255) as u8;
+    }
+}
+
+/// Converts a `tiny_skia` premultiplied RGBA8 pixel slice into straight RGBA8 in a single pass.
 #[must_use]
 pub fn unpremultiply_tiny_skia_rgba(premul_rgba: &[u8]) -> Arc<[u8]> {
-    let mut out = vec![0_u8; premul_rgba.len()];
-    for (src, dst) in premul_rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(out.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let a = src[3];
-        if a == 255 {
-            *dst = *src;
-        } else if a == 0 {
-            *dst = [0, 0, 0, 0];
-        } else {
-            let a_u32 = u32::from(a);
-            let half = a_u32 >> 1;
-            dst[0] = ((u32::from(src[0]) * 255 + half) / a_u32).min(255) as u8;
-            dst[1] = ((u32::from(src[1]) * 255 + half) / a_u32).min(255) as u8;
-            dst[2] = ((u32::from(src[2]) * 255 + half) / a_u32).min(255) as u8;
-            dst[3] = a;
-        }
-    }
+    let mut out = premul_rgba.to_vec();
+    unpremultiply_tiny_skia_rgba_in_place(&mut out);
     Arc::from(out)
 }
 

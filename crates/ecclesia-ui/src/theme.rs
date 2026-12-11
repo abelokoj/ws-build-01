@@ -22,6 +22,21 @@ pub use crate::scrollbar::{
 /// Default monospace code font stack with bundled hinted `Maple Mono NF` first.
 pub const DEFAULT_CODE_FONT_STACK: &str = "\"Maple Mono NF\", \"JetBrains Mono\", \"Cascadia Code\", \"SF Mono\", ui-monospace, monospace";
 
+/// Default primary code font family name (bundled with Regular, Bold, Italic & Bold Italic).
+pub const DEFAULT_CODE_FONT_FAMILY: &str = "Maple Mono NF";
+
+/// Builds a CSS-style monospace font fallback stack prioritizing `primary_family` (preserving
+/// its native Regular, Bold, Italic, and Bold Italic faces) before [`DEFAULT_CODE_FONT_STACK`].
+#[must_use]
+pub fn code_font_stack_for(primary_family: &str) -> String {
+    let trimmed = primary_family.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_CODE_FONT_FAMILY) {
+        return DEFAULT_CODE_FONT_STACK.to_owned();
+    }
+    let sanitized = trimmed.replace('"', "");
+    format!("\"{sanitized}\", {DEFAULT_CODE_FONT_STACK}")
+}
+
 /// Math-capable Unicode glyph font stack prioritizing bundled OFL `Fira Math` (`FiraMath-Regular.otf`)
 /// so all 580+ Typst math symbols render identically across Windows, macOS, and Linux, falling back
 /// to `Cambria Math`, `STIX Two Math`, and `DejaVu Sans`.
@@ -216,7 +231,7 @@ impl Default for ThemeChoice {
         Self {
             family_id: FAMILIES[0].id,
             contrast: Contrast::Standard,
-            appearance: Appearance::Dark,
+            appearance: Appearance::Light,
             radius_px: 8.0,
             density: Density::Regular,
         }
@@ -1433,5 +1448,16 @@ mod tests {
         assert_eq!(cat["cssVars"]["light"]["primary"], "#8839EF");
         assert_hex_variant_contrast(&cat["cssVars"]["dark"], "catppuccin dark");
         assert_hex_variant_contrast(&cat["cssVars"]["light"], "catppuccin light");
+    }
+
+    #[test]
+    fn code_font_stack_prioritizes_selected_family_with_fallbacks() {
+        assert_eq!(code_font_stack_for(""), DEFAULT_CODE_FONT_STACK);
+        assert_eq!(
+            code_font_stack_for("Maple Mono NF"),
+            DEFAULT_CODE_FONT_STACK
+        );
+        let custom = code_font_stack_for("Victor Mono");
+        assert!(custom.starts_with("\"Victor Mono\", \"Maple Mono NF\""));
     }
 }

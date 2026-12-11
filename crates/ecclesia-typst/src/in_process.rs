@@ -52,7 +52,7 @@ use crate::backend::{
 use crate::config::TinymistConfig;
 use crate::dark_mode::{
     PreviewBackgroundTheme, recolor_rgba_for_theme, themed_rgba_content_hash,
-    unpremultiply_tiny_skia_rgba,
+    unpremultiply_tiny_skia_rgba_in_place,
 };
 use crate::export::{ExportFormat, PdfStandard};
 use crate::lsp_client::{LspCompletionItem, LspHoverInfo, LspLocation, TinymistLspClient};
@@ -612,10 +612,11 @@ impl InProcessTypstSession {
                     .saturating_add(eager_budget.saturating_sub(1))
                     .min(total_pages.saturating_sub(1));
 
-                let mut pages = Vec::with_capacity(total_pages);
+                let mut pages: Vec<RenderedTypstPage> = Vec::with_capacity(total_pages);
                 let mut links = Vec::new();
                 let mut text_layers = Vec::with_capacity(total_pages);
                 let mut next_page_cache = HashMap::with_capacity(total_pages);
+                let mut pending_raster: Vec<(usize, f32, f32, u128)> = Vec::new();
 
                 for (page_index, page) in doc.pages().iter().enumerate() {
                     let w_pt = (page.frame.width().to_pt() as f32).max(1.0);
@@ -623,9 +624,9 @@ impl InProcessTypstSession {
                     let frame_hash = typst::utils::hash128(&page.frame);
 
                     // Fast path: if this page's compiled Frame is identical to the previous
-                    // compile (and rendered at the same scale/mode), reuse its in-memory
-                    // `RgbaPageBuffer` (`Arc::clone` in O(1)), text layer, and links with ZERO
-                    // rasterization, ZERO pixel copies, and ZERO GPU re-upload!
+                    // compile, reuse its text layer, links, and existing `RgbaPageBuffer`
+                    // (`Arc::clone` in O(1)) — NEVER downgrading a sharper or already-rendered
+                    // unchanged page back to a blank "Rendering page..." placeholder!
                     if let Some(cached) = prev_page_cache.get(&page_index)
                         && cached.frame_hash == frame_hash
                     {
@@ -634,59 +635,46 @@ impl InProcessTypstSession {
                         links.extend(page_links.iter().cloned());
                         text_layers.push(text_layer.clone());
 
-                        if cached.scale_bucket == scale_bucket
-                            && cached.dark_mode == dark_mode
+                        // Keep already-rendered RGBA buffer when scale is already sharp enough
+                        // (e.g. fast typing at 1.35× while page is already cached at 2.75×),
+                        // or when outside the eager window so unchanged pages never flash blank!
+                        let in_eager = page_index >= eager_lo && page_index <= eager_hi;
+                        if cached.dark_mode == dark_mode
                             && cached.page.is_rgba()
+                            && (cached.scale_bucket + 15 >= scale_bucket || !in_eager)
                         {
                             pages.push(cached.page.clone());
                             next_page_cache.insert(page_index, cached.clone());
                             continue;
                         }
 
-                        // Frame unchanged, but needs rasterization at new scale/mode (or lazy scroll):
-                        if page_index >= eager_lo
-                            && page_index <= eager_hi
-                            && let Some(rendered_page) = rasterize_page_to_rgba(
-                                page,
-                                page_index,
-                                w_pt,
-                                h_pt,
-                                frame_hash,
-                                scale_bucket,
-                                dark_mode,
-                                rev,
-                                &opts,
-                            )
+                        let placeholder = if cached.dark_mode == dark_mode && cached.page.is_rgba()
                         {
-                            pages.push(rendered_page.clone());
-                            next_page_cache.insert(
-                                page_index,
-                                CachedPageEntry {
-                                    frame_hash,
-                                    scale_bucket,
-                                    dark_mode,
-                                    page: rendered_page,
-                                    text_layer,
-                                    links: page_links,
-                                },
-                            );
-                            continue;
-                        }
-
-                        let placeholder =
-                            RenderedTypstPage::lazy_placeholder(page_index, w_pt, h_pt, rev);
+                            cached.page.clone()
+                        } else {
+                            RenderedTypstPage::lazy_placeholder(page_index, w_pt, h_pt, rev)
+                        };
+                        let placeholder_scale =
+                            if cached.dark_mode == dark_mode && cached.page.is_rgba() {
+                                cached.scale_bucket
+                            } else {
+                                scale_bucket
+                            };
                         pages.push(placeholder.clone());
                         next_page_cache.insert(
                             page_index,
                             CachedPageEntry {
                                 frame_hash,
-                                scale_bucket,
+                                scale_bucket: placeholder_scale,
                                 dark_mode,
                                 page: placeholder,
                                 text_layer,
                                 links: page_links,
                             },
                         );
+                        if in_eager {
+                            pending_raster.push((page_index, w_pt, h_pt, frame_hash));
+                        }
                         continue;
                     }
 
@@ -710,38 +698,6 @@ impl InProcessTypstSession {
                     };
                     text_layers.push(text_layer.clone());
 
-                    // Eagerly rasterize only the initial visible window straight into straight
-                    // RGBA8 RAM buffers (zero PNG encode, zero disk writes). Remaining pages
-                    // return as exact-dimension lazy placeholders rasterized on scroll.
-                    if page_index >= eager_lo
-                        && page_index <= eager_hi
-                        && let Some(rendered_page) = rasterize_page_to_rgba(
-                            page,
-                            page_index,
-                            w_pt,
-                            h_pt,
-                            frame_hash,
-                            scale_bucket,
-                            dark_mode,
-                            rev,
-                            &opts,
-                        )
-                    {
-                        pages.push(rendered_page.clone());
-                        next_page_cache.insert(
-                            page_index,
-                            CachedPageEntry {
-                                frame_hash,
-                                scale_bucket,
-                                dark_mode,
-                                page: rendered_page,
-                                text_layer,
-                                links: page_links,
-                            },
-                        );
-                        continue;
-                    }
-
                     let placeholder =
                         RenderedTypstPage::lazy_placeholder(page_index, w_pt, h_pt, rev);
                     pages.push(placeholder.clone());
@@ -756,6 +712,33 @@ impl InProcessTypstSession {
                             links: page_links,
                         },
                     );
+                    if page_index >= eager_lo && page_index <= eager_hi {
+                        pending_raster.push((page_index, w_pt, h_pt, frame_hash));
+                    }
+                }
+
+                // Parallel multi-core rasterization of eager pages (up to 4 CPU threads via
+                // `std::thread::scope`, zero extra crates, `#![forbid(unsafe_code)]`).
+                if !pending_raster.is_empty() {
+                    let rendered_batch = rasterize_pages_parallel(
+                        doc.pages(),
+                        &pending_raster,
+                        scale_bucket,
+                        dark_mode,
+                        rev,
+                        &opts,
+                    );
+                    for rendered_page in rendered_batch {
+                        let idx = rendered_page.page_index;
+                        if let Some(slot) = pages.get_mut(idx) {
+                            *slot = rendered_page.clone();
+                        }
+                        if let Some(entry) = next_page_cache.get_mut(&idx) {
+                            entry.scale_bucket = scale_bucket;
+                            entry.dark_mode = dark_mode;
+                            entry.page = rendered_page;
+                        }
+                    }
                 }
 
                 // Store updated page cache (previous unused `Arc<[u8]>` buffers drop immediately!).
@@ -858,6 +841,86 @@ impl InProcessTypstSession {
             entry.page = rendered.clone();
         }
         Some(rendered)
+    }
+
+    /// Re-rasterizes a batch of cached pages in parallel across CPU cores directly from
+    /// `Arc<PagedDocument>` into straight-RGBA8 [`RgbaPageBuffer`]s without recompiling.
+    #[must_use]
+    pub fn render_pages_at_scale(
+        &self,
+        page_indices: &[usize],
+        pixel_per_pt: f32,
+        dark_mode: bool,
+    ) -> Vec<RenderedTypstPage> {
+        if page_indices.is_empty() {
+            return Vec::new();
+        }
+        let scale = sanitize_pixel_per_pt(pixel_per_pt);
+        let scale_bucket = (scale * 100.0).round() as u32;
+        let (doc, rev, mut cached_hits, to_render_indices) = {
+            let Ok(guard) = self.state.lock() else {
+                return Vec::new();
+            };
+            let Some(doc) = guard.document.as_ref().map(Arc::clone) else {
+                return Vec::new();
+            };
+            let total = doc.pages().len();
+            let mut hits = Vec::new();
+            let mut misses = Vec::new();
+            for &idx in page_indices {
+                if idx >= total {
+                    continue;
+                }
+                if let Some(hit) = guard
+                    .page_cache
+                    .get(&idx)
+                    .filter(|c| {
+                        c.scale_bucket == scale_bucket
+                            && c.dark_mode == dark_mode
+                            && c.page.is_rgba()
+                    })
+                    .map(|c| c.page.clone())
+                {
+                    hits.push(hit);
+                } else {
+                    misses.push(idx);
+                }
+            }
+            (doc, guard.render_rev, hits, misses)
+        };
+        if to_render_indices.is_empty() {
+            return cached_hits;
+        }
+        let jobs: Vec<(usize, f32, f32, u128)> = to_render_indices
+            .into_iter()
+            .filter_map(|idx| {
+                let page = doc.pages().get(idx)?;
+                let w_pt = (page.frame.width().to_pt() as f32).max(1.0);
+                let h_pt = (page.frame.height().to_pt() as f32).max(1.0);
+                let frame_hash = typst::utils::hash128(&page.frame);
+                Some((idx, w_pt, h_pt, frame_hash))
+            })
+            .collect();
+        let opts = RenderOptions {
+            pixel_per_pt: Scalar::new(f64::from(scale)),
+            render_bleed: false,
+        };
+        let rendered =
+            rasterize_pages_parallel(doc.pages(), &jobs, scale_bucket, dark_mode, rev, &opts);
+        if let Ok(mut guard) = self.state.lock() {
+            for ((idx, _, _, frame_hash), page) in jobs.iter().zip(rendered.iter()) {
+                if page.page_index == *idx
+                    && let Some(entry) = guard.page_cache.get_mut(idx)
+                    && entry.frame_hash == *frame_hash
+                {
+                    entry.scale_bucket = scale_bucket;
+                    entry.dark_mode = dark_mode;
+                    entry.page = page.clone();
+                }
+            }
+        }
+        cached_hits.extend(rendered);
+        cached_hits
     }
 
     /// Compiles `live_source` into a live Typst `HtmlDocument` (`typst.app` HTML preview mode),
@@ -1443,6 +1506,73 @@ fn run_on_large_stack<R: Send + 'static>(
 /// Rasterizes a compiled Typst page straight into an in-memory straight-RGBA8 [`RenderedTypstPage`]
 /// (zero PNG compression, zero disk I/O).
 #[allow(clippy::too_many_arguments)]
+fn rasterize_pages_parallel(
+    doc_pages: &[typst_layout::Page],
+    jobs: &[(usize, f32, f32, u128)],
+    scale_bucket: u32,
+    dark_mode: bool,
+    render_rev: u64,
+    opts: &RenderOptions,
+) -> Vec<RenderedTypstPage> {
+    if jobs.len() <= 1 {
+        return jobs
+            .iter()
+            .filter_map(|&(idx, w_pt, h_pt, frame_hash)| {
+                let page = doc_pages.get(idx)?;
+                rasterize_page_to_rgba(
+                    page,
+                    idx,
+                    w_pt,
+                    h_pt,
+                    frame_hash,
+                    scale_bucket,
+                    dark_mode,
+                    render_rev,
+                    opts,
+                )
+            })
+            .collect();
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(1, 4)
+        .min(jobs.len());
+    let chunk_size = jobs.len().div_ceil(worker_count);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for chunk in jobs.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .filter_map(|&(idx, w_pt, h_pt, frame_hash)| {
+                        let page = doc_pages.get(idx)?;
+                        rasterize_page_to_rgba(
+                            page,
+                            idx,
+                            w_pt,
+                            h_pt,
+                            frame_hash,
+                            scale_bucket,
+                            dark_mode,
+                            render_rev,
+                            opts,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut out = Vec::with_capacity(jobs.len());
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                out.extend(part);
+            }
+        }
+        out
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rasterize_page_to_rgba(
     page: &typst_layout::Page,
     page_index: usize,
@@ -1455,19 +1585,22 @@ fn rasterize_page_to_rgba(
     opts: &RenderOptions,
 ) -> Option<RenderedTypstPage> {
     let pixmap = typst_render::render(page, opts);
-    let straight_rgba = unpremultiply_tiny_skia_rgba(pixmap.data());
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let mut raw = pixmap.take();
+    unpremultiply_tiny_skia_rgba_in_place(&mut raw);
     let base_hash = frame_hash
         ^ (u128::from(scale_bucket).wrapping_mul(0x517C_C1B7_2722_0A95_2545_F491_4F6C_DD1D))
         ^ (if dark_mode { 1 } else { 0 });
     let (pixels, content_hash) = if dark_mode {
         (
-            recolor_rgba_for_theme(&straight_rgba, PreviewBackgroundTheme::Dark, true),
+            recolor_rgba_for_theme(&raw, PreviewBackgroundTheme::Dark, true),
             themed_rgba_content_hash(base_hash, PreviewBackgroundTheme::Dark, true),
         )
     } else {
-        (straight_rgba, base_hash)
+        (Arc::from(raw), base_hash)
     };
-    let buf = RgbaPageBuffer::new(pixmap.width(), pixmap.height(), content_hash, pixels)?;
+    let buf = RgbaPageBuffer::new(width, height, content_hash, pixels)?;
     Some(RenderedTypstPage::from_rgba_buffer(
         page_index, buf, width_pt, height_pt, render_rev,
     ))
@@ -2296,6 +2429,51 @@ mod tests {
         let r2 = t2.join().expect("thread 2 completed");
         assert!(r1.succeeded && r1.pages.len() == 2);
         assert!(r2.succeeded && r2.pages.len() == 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_compile_preserves_already_rendered_unchanged_pages_and_parallel_batch_renders() {
+        let dir =
+            std::env::temp_dir().join(format!("ecclesia_inproc_preserve_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let entry = dir.join("preserve.typ");
+
+        let v1 = "= P1\nIntro\n#pagebreak()\n= P2\nMiddle\n#pagebreak()\n= P3\nStable conclusion\n";
+        fs::write(&entry, v1).expect("write preserve.typ");
+
+        let session = InProcessTypstSession::new();
+        let out1 = session.compile_paged(&dir, &entry, v1, 2.5, false);
+        assert!(out1.succeeded && out1.pages.len() == 3);
+        let p3_v1 = out1.pages[2]
+            .rgba_buffer
+            .clone()
+            .expect("page 3 rendered at 2.5x");
+
+        // Fast typing edit on Page 1 at lower scale (1.35x) with eager budget 2 must NOT discard
+        // Page 3 back into an unrendered placeholder — it must keep Page 3's crisp RGBA buffer!
+        let v2 = "= P1\nIntro edited\n#pagebreak()\n= P2\nMiddle\n#pagebreak()\n= P3\nStable conclusion\n";
+        let out2 = session.compile_paged_with_options(&dir, &entry, v2, 1.35, false, 0, 2);
+        assert!(out2.succeeded && out2.pages.len() == 3);
+        assert!(
+            out2.pages[2].is_rendered(),
+            "unchanged page 3 must never regress to an unrendered placeholder"
+        );
+        let p3_v2 = out2.pages[2]
+            .rgba_buffer
+            .clone()
+            .expect("page 3 RGBA preserved");
+        assert!(
+            Arc::ptr_eq(&p3_v1.pixels, &p3_v2.pixels),
+            "unchanged page 3 must keep its sharper cached RGBA buffer in O(1)"
+        );
+
+        // Parallel batch render across multiple pages returns every requested page rendered.
+        let batch = session.render_pages_at_scale(&[0, 1, 2], 2.0, false);
+        assert_eq!(batch.len(), 3);
+        assert!(batch.iter().all(RenderedTypstPage::is_rendered));
 
         let _ = fs::remove_dir_all(&dir);
     }
