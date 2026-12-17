@@ -5,6 +5,8 @@
 //! `$TM_FILENAME_BASE`, `$TM_LINE_NUMBER`, `$CURRENT_YEAR`, `$CLIPBOARD`, etc.),
 //! mirrored tabstops, and escaped literals (`\$`, `\}`, `\\`).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -244,6 +246,26 @@ impl SnippetSession {
         self.active_stop()?.ranges.first().copied()
     }
 
+    /// Returns all document-absolute `(start_byte, end_byte)` spans belonging to the
+    /// currently active tabstop, sorted ascending by start byte.
+    ///
+    /// Returns an empty vector when the session is inactive (cancelled, exhausted, or
+    /// already positioned on the final `$0` exit stop).
+    #[must_use]
+    pub fn active_ranges(&self) -> Vec<(usize, usize)> {
+        if !self.is_active() {
+            return Vec::new();
+        }
+        self.current_stop_ranges()
+    }
+
+    /// Returns `true` when the currently active tabstop has more than one linked/mirrored
+    /// occurrence.
+    #[must_use]
+    pub fn has_mirrored_active_tabstop(&self) -> bool {
+        self.is_active() && self.active_stop().is_some_and(|stop| stop.ranges.len() > 1)
+    }
+
     /// Returns `true` while the session is focused on an interactive tabstop (before `$0`
     /// is reached or [`Self::cancel`] is called).
     #[must_use]
@@ -283,6 +305,140 @@ impl SnippetSession {
         }
         self.active_idx -= 1;
         self.primary_range()
+    }
+
+    /// Advances to the next tabstop in Tab order and returns all document-absolute
+    /// `(start_byte, end_byte)` spans for that stop, sorted ascending by start byte.
+    ///
+    /// Once the final `$0` stop is reached, its range(s) are returned for final cursor
+    /// placement and [`Self::is_active`] becomes `false`. Subsequent calls return an empty
+    /// vector.
+    pub fn next_tabstop_ranges(&mut self) -> Vec<(usize, usize)> {
+        if !self.is_active() {
+            self.active_idx = self.stops.len();
+            return Vec::new();
+        }
+        self.active_idx = self.active_idx.saturating_add(1);
+        self.current_stop_ranges()
+    }
+
+    /// Moves back to the previous tabstop (`Shift+Tab`) and returns all document-absolute
+    /// `(start_byte, end_byte)` spans for that stop, sorted ascending by start byte.
+    ///
+    /// Returns an empty vector if the session is inactive or already at the first tabstop.
+    pub fn prev_tabstop_ranges(&mut self) -> Vec<(usize, usize)> {
+        if !self.is_active() || self.active_idx == 0 {
+            return Vec::new();
+        }
+        self.active_idx -= 1;
+        self.current_stop_ranges()
+    }
+
+    /// Replaces every mirrored span of the active tabstop with `replacement` and updates
+    /// all tracked tabstop byte offsets across the session.
+    ///
+    /// Returns non-overlapping `(orig_start, orig_end, replacement)` edits in ascending
+    /// pre-edit byte offset order so callers can pass them directly to an atomic batch edit
+    /// API (or apply them in reverse order to a [`String`]). Returns an empty vector when
+    /// the session is inactive.
+    pub fn apply_active_replacement(&mut self, replacement: &str) -> Vec<(usize, usize, String)> {
+        let orig_ranges = self.apply_active_ranges_len_update(replacement.len());
+        orig_ranges
+            .into_iter()
+            .map(|(start, end)| (start, end, replacement.to_owned()))
+            .collect()
+    }
+
+    /// Updates all tracked tabstop byte offsets after an editor's native multi-cursor mode
+    /// edits every span in [`Self::active_ranges`] simultaneously in lockstep so each
+    /// active mirror span now has byte length `new_active_len`.
+    ///
+    /// Does nothing when the session is inactive.
+    pub fn notify_multi_cursor_edit(&mut self, new_active_len: usize) {
+        let _ = self.apply_active_ranges_len_update(new_active_len);
+    }
+
+    /// Updates all tracked tabstop byte offsets after a single buffer edit replaces the
+    /// byte range `edit_start..old_end` with `new_len` bytes.
+    ///
+    /// Downstream spans shift by the signed byte delta, and spans containing the edit are
+    /// adjusted accordingly.
+    pub fn notify_single_edit(&mut self, edit_start: usize, old_end: usize, new_len: usize) {
+        let old_len = old_end.saturating_sub(edit_start);
+        let _ = self.apply_buffer_edit(edit_start, old_len, new_len);
+    }
+
+    fn current_stop_ranges(&self) -> Vec<(usize, usize)> {
+        let Some(stop) = self.active_stop() else {
+            return Vec::new();
+        };
+        let mut ranges = stop.ranges.clone();
+        ranges.sort_unstable();
+        ranges
+    }
+
+    fn apply_active_ranges_len_update(&mut self, new_active_len: usize) -> Vec<(usize, usize)> {
+        if !self.is_active() {
+            return Vec::new();
+        }
+        let sorted_active = self.current_stop_ranges();
+        let mut non_overlapping: Vec<(usize, usize)> = Vec::with_capacity(sorted_active.len());
+        for (start, end) in sorted_active {
+            let clamped_start = start.min(end);
+            if let Some(&(_, prev_end)) = non_overlapping.last()
+                && clamped_start < prev_end
+            {
+                continue;
+            }
+            non_overlapping.push((clamped_start, end));
+        }
+        if non_overlapping.is_empty() {
+            return Vec::new();
+        }
+
+        for &(edit_start, edit_end) in non_overlapping.iter().rev() {
+            let old_len = edit_end.saturating_sub(edit_start);
+            if edit_end < self.origin_byte {
+                self.origin_byte = shift_offset(self.origin_byte, old_len, new_active_len);
+            } else if edit_start < self.origin_byte {
+                self.origin_byte = edit_start;
+            }
+        }
+
+        let mut updated_active_ranges = Vec::with_capacity(non_overlapping.len());
+        let mut removed: usize = 0;
+        let mut added: usize = 0;
+        for &(start, end) in &non_overlapping {
+            let new_start = start.saturating_sub(removed).saturating_add(added);
+            let new_end = new_start.saturating_add(new_active_len);
+            updated_active_ranges.push((new_start, new_end));
+            removed = removed.saturating_add(end.saturating_sub(start));
+            added = added.saturating_add(new_active_len);
+        }
+
+        for (idx, stop) in self.stops.iter_mut().enumerate() {
+            if idx == self.active_idx {
+                continue;
+            }
+            for &(edit_start, edit_end) in non_overlapping.iter().rev() {
+                let old_len = edit_end.saturating_sub(edit_start);
+                for range in &mut stop.ranges {
+                    *range = adjust_tabstop_range(
+                        range.0,
+                        range.1,
+                        edit_start,
+                        old_len,
+                        new_active_len,
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(active_stop) = self.stops.get_mut(self.active_idx) {
+            active_stop.ranges = updated_active_ranges;
+        }
+
+        non_overlapping
     }
 
     /// Adjusts all tracked tabstop ranges for a buffer edit replacing
@@ -859,14 +1015,19 @@ fn collect_placeholder_defaults(
         match node {
             SnippetNode::Placeholder { index, children } => {
                 collect_placeholder_defaults(children, ctx, depth + 1, defaults);
-                if !defaults.contains_key(index) {
+                if !defaults
+                    .get(index)
+                    .is_some_and(|existing| !existing.is_empty())
+                {
                     let mut preview = String::new();
                     render_preview(children, ctx, depth + 1, &mut preview);
                     defaults.insert(*index, preview);
                 }
             }
             SnippetNode::Choice { index, options } => {
-                if !defaults.contains_key(index)
+                if !defaults
+                    .get(index)
+                    .is_some_and(|existing| !existing.is_empty())
                     && let Some(first) = options.first()
                 {
                     let mut bounded = String::new();
@@ -1209,5 +1370,250 @@ mod tests {
         assert_eq!(session.primary_range(), Some((6, 9)));
         assert_eq!(session.next_tabstop(), Some((10, 10)));
         assert!(!session.is_active());
+    }
+
+    fn apply_ascending_edits(buffer: &mut String, edits: &[(usize, usize, String)]) {
+        for (start, end, replacement) in edits.iter().rev() {
+            buffer.replace_range(*start..*end, replacement);
+        }
+    }
+
+    #[test]
+    fn mirrored_html_tag_snippet_expands_and_applies_growing_and_shrinking_replacements() {
+        let prefix = "  ";
+        let expanded = expand_snippet("<${1:div}>$2</$1>$0", &SnippetContext::new());
+        assert_eq!(expanded.text, "<div></div>");
+
+        let mut buffer = format!("{prefix}{}", expanded.text);
+        let mut session = SnippetSession::from_expanded(prefix.len(), &expanded);
+
+        assert!(session.is_active());
+        assert!(session.has_mirrored_active_tabstop());
+        let initial = session.active_ranges();
+        assert_eq!(initial, vec![(3, 6), (9, 12)]);
+        assert_eq!(&buffer[initial[0].0..initial[0].1], "div");
+        assert_eq!(&buffer[initial[1].0..initial[1].1], "div");
+
+        // Growing replacement: "div" (3) -> "section" (7).
+        let grow_edits = session.apply_active_replacement("section");
+        assert_eq!(
+            grow_edits,
+            vec![(3, 6, "section".to_owned()), (9, 12, "section".to_owned()),]
+        );
+        apply_ascending_edits(&mut buffer, &grow_edits);
+        assert_eq!(buffer, "  <section></section>");
+
+        let grown = session.active_ranges();
+        assert_eq!(grown, vec![(3, 10), (13, 20)]);
+        assert_eq!(&buffer[grown[0].0..grown[0].1], "section");
+        assert_eq!(&buffer[grown[1].0..grown[1].1], "section");
+
+        // Verify $2 and $0 shifted accurately after growing replacement.
+        let mut grown_probe = session.clone();
+        let stop2_grown = grown_probe.next_tabstop_ranges();
+        assert_eq!(stop2_grown, vec![(11, 11)]);
+        assert_eq!(&buffer[..stop2_grown[0].0], "  <section>");
+        assert_eq!(&buffer[stop2_grown[0].1..], "</section>");
+        let stop0_grown = grown_probe.next_tabstop_ranges();
+        assert_eq!(stop0_grown, vec![(buffer.len(), buffer.len())]);
+        assert!(!grown_probe.is_active());
+        assert!(grown_probe.active_ranges().is_empty());
+
+        // Shrinking replacement: "section" (7) -> "p" (1).
+        let shrink_edits = session.apply_active_replacement("p");
+        assert_eq!(
+            shrink_edits,
+            vec![(3, 10, "p".to_owned()), (13, 20, "p".to_owned())]
+        );
+        apply_ascending_edits(&mut buffer, &shrink_edits);
+        assert_eq!(buffer, "  <p></p>");
+
+        let shrunk = session.active_ranges();
+        assert_eq!(shrunk, vec![(3, 4), (7, 8)]);
+        assert_eq!(&buffer[shrunk[0].0..shrunk[0].1], "p");
+        assert_eq!(&buffer[shrunk[1].0..shrunk[1].1], "p");
+
+        // Step to $2, insert content, step back to mirrored $1, then step to $0.
+        let stop2 = session.next_tabstop_ranges();
+        assert_eq!(stop2, vec![(5, 5)]);
+        assert!(!session.has_mirrored_active_tabstop());
+        assert_eq!(&buffer[..stop2[0].0], "  <p>");
+        assert_eq!(&buffer[stop2[0].1..], "</p>");
+
+        buffer.replace_range(stop2[0].0..stop2[0].1, "hello");
+        session.notify_single_edit(stop2[0].0, stop2[0].1, 5);
+        assert_eq!(buffer, "  <p>hello</p>");
+        assert_eq!(session.active_ranges(), vec![(5, 10)]);
+
+        let back_to_1 = session.prev_tabstop_ranges();
+        assert_eq!(back_to_1, vec![(3, 4), (12, 13)]);
+        assert!(session.has_mirrored_active_tabstop());
+        assert_eq!(&buffer[back_to_1[0].0..back_to_1[0].1], "p");
+        assert_eq!(&buffer[back_to_1[1].0..back_to_1[1].1], "p");
+
+        assert_eq!(session.next_tabstop_ranges(), vec![(5, 10)]);
+        let stop0 = session.next_tabstop_ranges();
+        assert_eq!(stop0, vec![(buffer.len(), buffer.len())]);
+        assert!(!session.is_active());
+        assert!(session.active_ranges().is_empty());
+        assert!(!session.has_mirrored_active_tabstop());
+        assert!(session.next_tabstop_ranges().is_empty());
+        assert!(session.prev_tabstop_ranges().is_empty());
+    }
+
+    #[test]
+    fn notify_multi_cursor_edit_keeps_tabstops_exact_for_growing_shrinking_and_utf8() {
+        let expanded = expand_snippet(
+            r#"let ${1:x} = $2; println!("{:?}", $1);$0"#,
+            &SnippetContext::new(),
+        );
+        assert_eq!(expanded.text, r#"let x = ; println!("{:?}", x);"#);
+
+        let mut buffer = expanded.text.clone();
+        let mut session = SnippetSession::from_expanded(0, &expanded);
+        assert!(session.has_mirrored_active_tabstop());
+        assert_eq!(session.active_ranges().len(), 2);
+
+        // Simulate native multi-cursor edit replacing both $1 spans with a longer identifier.
+        let longer = "counter_value";
+        for (s, e) in session.active_ranges().into_iter().rev() {
+            buffer.replace_range(s..e, longer);
+        }
+        session.notify_multi_cursor_edit(longer.len());
+        assert_eq!(
+            buffer,
+            r#"let counter_value = ; println!("{:?}", counter_value);"#
+        );
+        for (s, e) in session.active_ranges() {
+            assert_eq!(&buffer[s..e], longer);
+        }
+
+        // Verify $2 and $0 via a cloned probe after the growing multi-cursor edit.
+        let mut probe_long = session.clone();
+        let s2_long = probe_long.next_tabstop_ranges();
+        assert_eq!(s2_long.len(), 1);
+        assert_eq!(&buffer[..s2_long[0].0], "let counter_value = ");
+        assert_eq!(
+            &buffer[s2_long[0].1..],
+            r#"; println!("{:?}", counter_value);"#
+        );
+        assert_eq!(
+            probe_long.next_tabstop_ranges(),
+            vec![(buffer.len(), buffer.len())]
+        );
+
+        // Simulate shrinking multi-cursor edit down to empty, then typing multi-byte UTF-8.
+        for (s, e) in session.active_ranges().into_iter().rev() {
+            buffer.replace_range(s..e, "");
+        }
+        session.notify_multi_cursor_edit(0);
+        assert_eq!(buffer, r#"let  = ; println!("{:?}", );"#);
+
+        let utf8_name = "αβ";
+        for (s, e) in session.active_ranges().into_iter().rev() {
+            buffer.replace_range(s..e, utf8_name);
+        }
+        session.notify_multi_cursor_edit(utf8_name.len());
+        assert_eq!(buffer, r#"let αβ = ; println!("{:?}", αβ);"#);
+        for (s, e) in session.active_ranges() {
+            assert_eq!(&buffer[s..e], utf8_name);
+        }
+
+        // Step to $2, insert "42", and step to $0.
+        let s2 = session.next_tabstop_ranges();
+        assert_eq!(s2.len(), 1);
+        assert_eq!(&buffer[..s2[0].0], "let αβ = ");
+        buffer.replace_range(s2[0].0..s2[0].1, "42");
+        session.notify_single_edit(s2[0].0, s2[0].1, 2);
+        assert_eq!(buffer, r#"let αβ = 42; println!("{:?}", αβ);"#);
+
+        let s0 = session.next_tabstop_ranges();
+        assert_eq!(s0, vec![(buffer.len(), buffer.len())]);
+        assert!(!session.is_active());
+    }
+
+    #[test]
+    fn mirrored_latex_environment_snippet_works_end_to_end() {
+        let expanded = expand_snippet(
+            "\\begin{${1:align}}\n  $2\n\\end{$1}$0",
+            &SnippetContext::new(),
+        );
+        assert_eq!(expanded.text, "\\begin{align}\n  \n\\end{align}");
+
+        let mut buffer = expanded.text.clone();
+        let mut session = SnippetSession::from_expanded(0, &expanded);
+        assert!(session.is_active());
+        assert!(session.has_mirrored_active_tabstop());
+        let r1 = session.active_ranges();
+        assert_eq!(r1.len(), 2);
+        assert_eq!(&buffer[r1[0].0..r1[0].1], "align");
+        assert_eq!(&buffer[r1[1].0..r1[1].1], "align");
+
+        // Replace both environment names with "equation*".
+        let edits = session.apply_active_replacement("equation*");
+        apply_ascending_edits(&mut buffer, &edits);
+        assert_eq!(buffer, "\\begin{equation*}\n  \n\\end{equation*}");
+        for (s, e) in session.active_ranges() {
+            assert_eq!(&buffer[s..e], "equation*");
+        }
+
+        // Step to $2 (indented environment body), insert formula, then step to $0.
+        let r2 = session.next_tabstop_ranges();
+        assert_eq!(r2.len(), 1);
+        assert_eq!(&buffer[..r2[0].0], "\\begin{equation*}\n  ");
+        assert_eq!(&buffer[r2[0].1..], "\n\\end{equation*}");
+
+        let formula = "E = mc^2";
+        buffer.replace_range(r2[0].0..r2[0].1, formula);
+        session.notify_single_edit(r2[0].0, r2[0].1, formula.len());
+        assert_eq!(buffer, "\\begin{equation*}\n  E = mc^2\n\\end{equation*}");
+
+        let r0 = session.next_tabstop_ranges();
+        assert_eq!(r0, vec![(buffer.len(), buffer.len())]);
+        assert!(!session.is_active());
+        assert!(session.active_ranges().is_empty());
+    }
+
+    #[test]
+    fn mirrored_defaults_reverse_order_three_mirrors_and_cancelled_session() {
+        // Bare $1 appearing before ${1:div} still receives the default placeholder text.
+        let rev = expand_snippet("<$1>$2</${1:div}>$0", &SnippetContext::new());
+        assert_eq!(rev.text, "<div></div>");
+        let rev_session = SnippetSession::from_expanded(0, &rev);
+        assert_eq!(rev_session.active_ranges(), vec![(1, 4), (7, 10)]);
+
+        // Three linked mirrors update cleanly together.
+        let triple = expand_snippet("$1 + $1 = 2 * ${1:val}$0", &SnippetContext::new());
+        assert_eq!(triple.text, "val + val = 2 * val");
+        let mut buf = format!("// {}", triple.text);
+        let mut sess = SnippetSession::from_expanded(3, &triple);
+        assert_eq!(sess.active_ranges().len(), 3);
+
+        // Single edit before origin_byte shifts origin and all three mirrors.
+        buf.replace_range(0..3, "/* note */ ");
+        sess.notify_single_edit(0, 3, 11);
+        assert_eq!(sess.origin_byte, 11);
+        for (s, e) in sess.active_ranges() {
+            assert_eq!(&buf[s..e], "val");
+        }
+
+        let edits = sess.apply_active_replacement("item");
+        assert_eq!(edits.len(), 3);
+        apply_ascending_edits(&mut buf, &edits);
+        assert_eq!(buf, "/* note */ item + item = 2 * item");
+        for (s, e) in sess.active_ranges() {
+            assert_eq!(&buf[s..e], "item");
+        }
+        assert_eq!(sess.next_tabstop_ranges(), vec![(buf.len(), buf.len())]);
+
+        // Cancelled session returns empty ranges/edits and ignores multi-cursor notifications.
+        let mut cancelled = SnippetSession::from_expanded(0, &triple);
+        cancelled.cancel();
+        assert!(cancelled.active_ranges().is_empty());
+        assert!(!cancelled.has_mirrored_active_tabstop());
+        assert!(cancelled.apply_active_replacement("noop").is_empty());
+        cancelled.notify_multi_cursor_edit(9);
+        assert!(cancelled.next_tabstop_ranges().is_empty());
+        assert!(cancelled.prev_tabstop_ranges().is_empty());
     }
 }

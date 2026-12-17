@@ -1,9 +1,10 @@
 //! Global Notepad++-inspired auto-expanding bounded-length scrollbar for Ecclesia Editor
 //! (`editor()`, all `scroll()` / `list()` views, Settings, Side Panels, Modals, and Popup Windows).
 //!
-//! - **Default Expanded Width & Bounded Thumb Height preserved:** expands to `16 px`
-//!   (`SCROLLBAR_TRACK_WIDTH_PX`) with a grab-friendly **3–4 cm** bounded thumb
-//!   (`104 px..=148 px` at 96 dpi, capped at `45%` of the rail on short popups).
+//! - **Default Expanded Width & Minimum 4 cm Thumb Height:** expands to `16 px`
+//!   (`SCROLLBAR_TRACK_WIDTH_PX`) with a grab-friendly **4.0 to 5.3 cm** bounded thumb
+//!   (`152 px..=200 px` at 96 dpi, capped at `60%` of the rail on tiny popups so even very long
+//!   documents never shrink the scrollbar thumb below 4 cm on standard panes).
 //! - **Idle Visible Slim State:** when inactive (pointer outside the scrollbar edge and not
 //!   dragging), smoothly collapses to a clean, clearly visible `6 px` strip (`4 px` rounded pill)
 //!   flush against the viewport edge so your scroll position stays visible without crowding content.
@@ -30,15 +31,18 @@ pub const SCROLLBAR_IDLE_WIDTH_PX: f32 = 6.0;
 /// Full expanded scrollbar track thickness in logical points (`16 px`, matching `EcclesiaPDF`).
 pub const SCROLLBAR_TRACK_WIDTH_PX: f32 = 16.0;
 
-/// Minimum scrollbar thumb length in logical points (`104 px ≈ 2.75 cm` at 96 dpi).
-pub const SCROLLBAR_MIN_THUMB_PX: f32 = 104.0;
+/// Minimum scrollbar thumb length in logical points (`152 px >= 4.0 cm` at standard 96 dpi,
+/// where `4.0 cm = (4.0 / 2.54) * 96.0 = 151.18 px`), ensuring the thumb never becomes too short
+/// even on 100,000+ px documents.
+pub const SCROLLBAR_MIN_THUMB_PX: f32 = 152.0;
 
-/// Maximum scrollbar thumb length in logical points (`148 px ≈ 3.92 cm` at 96 dpi).
-pub const SCROLLBAR_MAX_THUMB_PX: f32 = 148.0;
+/// Maximum scrollbar thumb length in logical points (`200 px ~= 5.29 cm` at 96 dpi).
+pub const SCROLLBAR_MAX_THUMB_PX: f32 = 200.0;
 
-/// Maximum share of the track rail a thumb may occupy on short panels (`45%`), ensuring there is
-/// always meaningful travel space along the rail.
-const SCROLLBAR_MAX_RAIL_FRACTION: f32 = 0.45;
+/// Maximum share of the track rail a thumb may occupy (`60%`), guaranteeing at least `152 px`
+/// (`>= 4.0 cm`) on any pane `>= 254 px` tall while still leaving `>= 40%` travel space on tiny
+/// popups and inline peek views.
+pub const SCROLLBAR_MAX_RAIL_FRACTION: f32 = 0.60;
 
 /// Duration of the hover expand animation in milliseconds.
 const SCROLLBAR_EXPAND_MS: f32 = 110.0;
@@ -54,16 +58,40 @@ const SCROLLBAR_COLLAPSE_MS: f32 = 150.0;
 /// extent `view`, and scrollable content extent `content`.
 ///
 /// Returns `0.0` when the content fits inside the viewport (`content <= view + 1.0`) or when the
-/// track has not been laid out yet (`rail <= 0.0`). Otherwise returns a thumb length clamped to
-/// approximately **3–4 cm** (`SCROLLBAR_MIN_THUMB_PX..=SCROLLBAR_MAX_THUMB_PX`, scaled down only
-/// if the panel itself is shorter than ~330 px).
+/// track has not been laid out yet (`rail <= 0.0`). Otherwise returns a thumb length of at least
+/// **4 cm** (`SCROLLBAR_MIN_THUMB_PX..=SCROLLBAR_MAX_THUMB_PX`, i.e. `152..=200 px` at 96 dpi),
+/// scaling down gracefully only when the container's entire rail is shorter than `~254 px`.
 #[must_use]
 pub fn compute_bounded_thumb_length(rail: f32, view: f32, content: f32) -> f32 {
-    if rail <= 0.0 || view <= 0.0 || content <= view + 1.0 {
+    compute_bounded_thumb_length_with(
+        rail,
+        view,
+        content,
+        SCROLLBAR_MIN_THUMB_PX,
+        SCROLLBAR_MAX_THUMB_PX,
+    )
+}
+
+#[must_use]
+fn compute_bounded_thumb_length_with(
+    rail: f32,
+    view: f32,
+    content: f32,
+    min_thumb: f32,
+    max_thumb: f32,
+) -> f32 {
+    if !rail.is_finite()
+        || !view.is_finite()
+        || !content.is_finite()
+        || rail <= 0.0
+        || view <= 0.0
+        || content <= view + 1.0
+    {
         return 0.0;
     }
-    let max_cap = SCROLLBAR_MAX_THUMB_PX.min((rail * SCROLLBAR_MAX_RAIL_FRACTION).max(24.0));
-    let min_cap = SCROLLBAR_MIN_THUMB_PX.min(max_cap);
+    let hi_bound = max_thumb.max(min_thumb).max(24.0);
+    let max_cap = hi_bound.min((rail * SCROLLBAR_MAX_RAIL_FRACTION).max(24.0_f32.min(rail)));
+    let min_cap = min_thumb.max(24.0_f32.min(rail)).min(max_cap);
     let proportional = rail * view / content.max(1.0);
     proportional.clamp(min_cap, max_cap)
 }
@@ -248,12 +276,7 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         let Some((view, content, _)) = along() else {
             return 0.0;
         };
-        if r <= 0.0 || view <= 0.0 || content <= view + 1.0 {
-            return 0.0;
-        }
-        let max_cap = max_thumb.min((r * SCROLLBAR_MAX_RAIL_FRACTION).max(24.0));
-        let min_cap = min_thumb.min(max_cap);
-        (r * view / content.max(1.0)).clamp(min_cap, max_cap)
+        compute_bounded_thumb_length_with(r, view, content, min_thumb, max_thumb)
     };
 
     let thumb_pos = move || -> f32 {
@@ -330,6 +353,12 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
             at_pos: pos,
             dragging: true,
         }));
+        // Immediately command the current offset with `animated = false` so NSH interrupts any
+        // in-flight wheel/momentum glide and `editor()` cancels any programmatic glide on grant,
+        // preventing background wheel momentum from drifting under a held thumb.
+        if let Some((_, _, cur_offset)) = untracked(along) {
+            scroll_to_offset(cur_offset, false);
+        }
     };
 
     let press_track = move |at: Point<Points>| {
@@ -340,9 +369,9 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         drag.set(Some(DragState {
             from_pos: pos,
             at_pos: pos,
-            dragging: false,
+            dragging: true,
         }));
-        scroll_to_offset(offset_for_thumb_pos(pos), true);
+        scroll_to_offset(offset_for_thumb_pos(pos), false);
     };
 
     let drag_by = move |delta: f32| {
@@ -432,7 +461,10 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
         .pointer_events(passthrough_pe)
         .on_layout(move |frame: &Bounds<Points>| {
             rail_origin.replace(frame.origin);
-            rail.set(frame.size.along(axis).0);
+            let next_rail = frame.size.along(axis).0;
+            if (next_rail - rail.get_untracked()).abs() > 0.25 {
+                rail.set(next_rail);
+            }
         })
         .child(holder);
 
@@ -517,37 +549,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thumb_length_is_bounded_to_three_to_four_cm_and_never_excessively_long() {
+    fn thumb_length_enforces_four_cm_minimum_and_graceful_short_popup_clamping() {
+        const FOUR_CM_AT_96_DPI_PX: f32 = (4.0 / 2.54) * 96.0;
+        const {
+            assert!(
+                SCROLLBAR_MIN_THUMB_PX >= FOUR_CM_AT_96_DPI_PX,
+                "SCROLLBAR_MIN_THUMB_PX must be at least 4.0 cm at 96 logical DPI"
+            );
+            assert!(
+                SCROLLBAR_MAX_THUMB_PX > SCROLLBAR_MIN_THUMB_PX,
+                "SCROLLBAR_MAX_THUMB_PX must sit harmoniously above SCROLLBAR_MIN_THUMB_PX"
+            );
+        }
+
         // Non-overflowing content: hidden (0 px).
         assert_eq!(compute_bounded_thumb_length(800.0, 800.0, 800.0), 0.0);
         assert_eq!(compute_bounded_thumb_length(800.0, 800.0, 600.0), 0.0);
+        assert_eq!(compute_bounded_thumb_length(f32::NAN, 800.0, 1600.0), 0.0);
 
-        // Short file (1.2x viewport): previously became ~667 px (~18 cm); now capped at 148 px (~3.9 cm)!
+        // Short file (1.2x viewport): capped cleanly at SCROLLBAR_MAX_THUMB_PX (200 px ~= 5.29 cm).
         let short_thumb = compute_bounded_thumb_length(800.0, 800.0, 960.0);
         assert!(
-            (104.0..=148.0).contains(&short_thumb),
-            "short file thumb must stay 3-4 cm (104-148 px), got {short_thumb}"
+            (SCROLLBAR_MIN_THUMB_PX..=SCROLLBAR_MAX_THUMB_PX).contains(&short_thumb),
+            "short file thumb must stay within 152..=200 px, got {short_thumb}"
         );
 
-        // 2-page Typst doc: also capped cleanly at <= 148 px.
+        // 2-page Typst doc: also bounded within 152..=200 px.
         let two_page = compute_bounded_thumb_length(800.0, 760.0, 1500.0);
         assert!(
-            (104.0..=148.0).contains(&two_page),
-            "2-page thumb must stay 3-4 cm (104-148 px), got {two_page}"
+            (SCROLLBAR_MIN_THUMB_PX..=SCROLLBAR_MAX_THUMB_PX).contains(&two_page),
+            "2-page thumb must stay within 152..=200 px, got {two_page}"
         );
 
-        // 147-page Typst doc (~90,000 px): floored at 104 px (~2.75 cm) so always easy to grab!
-        let long_doc = compute_bounded_thumb_length(800.0, 760.0, 90_000.0);
-        assert!(
-            (104.0..=148.0).contains(&long_doc),
-            "147-page thumb must stay >= 104 px, got {long_doc}"
-        );
+        // Huge 147-page Typst doc (~120,000 px) and 1,000,000 px log file: never shrinks below 4 cm (152 px)!
+        for huge_content in [90_000.0, 150_000.0, 1_000_000.0] {
+            for standard_rail in [280.0, 540.0, 800.0, 1080.0] {
+                let thumb =
+                    compute_bounded_thumb_length(standard_rail, standard_rail, huge_content);
+                assert!(
+                    thumb >= FOUR_CM_AT_96_DPI_PX && (thumb - SCROLLBAR_MIN_THUMB_PX).abs() < 1e-4,
+                    "rail={standard_rail}, content={huge_content}: expected >= 4 cm (152 px), got {thumb}"
+                );
+                assert!(
+                    standard_rail - thumb >= standard_rail * 0.39,
+                    "rail={standard_rail}: must preserve meaningful scroll travel room"
+                );
+            }
+        }
 
-        // Very short panel (200 px tall): never exceeds 45% of rail (90 px).
-        let short_panel = compute_bounded_thumb_length(200.0, 200.0, 600.0);
+        // Tiny popups (< 254 px tall, e.g. 200 px or 156 px inline diff peek): scales down gracefully
+        // to 60% of rail so 40% travel room always remains.
+        let short_popup = compute_bounded_thumb_length(200.0, 200.0, 50_000.0);
         assert!(
-            (24.0..=90.0).contains(&short_panel),
-            "short panel thumb must fit <= 45% of rail, got {short_panel}"
+            (119.9..=120.1).contains(&short_popup),
+            "200 px popup thumb must clamp gracefully to 60% (120 px), got {short_popup}"
+        );
+        let inline_peek = compute_bounded_thumb_length(156.0, 156.0, 20_000.0);
+        assert!(
+            (24.0..=94.0).contains(&inline_peek),
+            "156 px inline peek thumb must fit <= 60% of rail, got {inline_peek}"
         );
     }
 

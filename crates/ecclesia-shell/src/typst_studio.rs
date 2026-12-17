@@ -31,9 +31,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ecclesia_typst::{
     BibEntry, DocumentSnapshot, ExportFormat, ExportOptions, OutlineHeading, PdfStandard,
     ReviewComment, SYMBOL_CATEGORIES, SnapshotHistoryStore, TypstDocEntry, TypstSymbol,
-    TypstTemplateSpec, classify_handwritten_strokes, complete_typst_prefix,
-    compute_typst_document_metrics, extract_typst_labels, extract_typst_outline, search_symbols,
-    symbols_by_category, typst_command_catalog, typst_symbol_catalog, typst_template_gallery,
+    TypstTemplateSpec, classify_handwritten_strokes, compact_symbol_tile_label,
+    complete_typst_prefix, compute_typst_document_metrics, extract_typst_labels,
+    extract_typst_outline, format_symbol_tooltip, is_typst_symbol_svg_cache_warm, search_symbols,
+    symbols_by_category, typst_command_catalog, typst_symbol_catalog, typst_symbol_svg_data_uri,
+    typst_template_gallery, warm_typst_symbol_svg_cache,
 };
 use ecclesia_ui::controls::{ButtonVariant, action_button, bar_tooltip, pill_badge, search_input};
 use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized};
@@ -321,6 +323,7 @@ struct SymbolTileItem {
     typst_name: String,
     short_name: String,
     description: String,
+    tooltip: String,
 }
 
 impl SymbolTileItem {
@@ -328,8 +331,9 @@ impl SymbolTileItem {
         Self {
             unicode: s.unicode.to_owned(),
             typst_name: s.typst_name.to_owned(),
-            short_name: truncate_label(s.typst_name, 7),
+            short_name: compact_symbol_tile_label(s.typst_name),
             description: s.description.to_owned(),
+            tooltip: format_symbol_tooltip(s.typst_name, s.description, s.unicode),
         }
     }
 }
@@ -428,6 +432,14 @@ pub(crate) fn typst_studio_view(
     on_jump_to_line: impl Fn(u32, u32) + Copy + 'static,
     on_studio_action: impl Fn(TypstStudioAction) + Copy + 'static,
 ) -> impl IntoElement {
+    let svg_cache_ready = signal(is_typst_symbol_svg_cache_warm());
+    if !svg_cache_ready.get_untracked() {
+        spawn(async move {
+            let _ = blocking(warm_typst_symbol_svg_cache).await;
+            svg_cache_ready.set(true);
+        });
+    }
+
     view()
         .flex_col()
         .gap_2()
@@ -447,7 +459,7 @@ pub(crate) fn typst_studio_view(
         ))
         .child(when(
             move || cx.studio_tab.get() == TypstStudioTab::Symbols,
-            move || symbols_tab_view(cx, on_insert_snippet),
+            move || symbols_tab_view(cx, svg_cache_ready, on_insert_snippet),
         ))
         .child(when(
             move || cx.studio_tab.get() == TypstStudioTab::Outline,
@@ -605,7 +617,7 @@ fn studio_tab_strip(
                         if s.compiling {
                             "Compiling...".to_owned()
                         } else if !s.pages.is_empty() {
-                            format!("{}p · {}ms", s.pages.len(), s.compile_time_ms)
+                            format!("{}p | {}ms", s.pages.len(), s.compile_time_ms)
                         } else if s.detected_typst.is_some() {
                             "Tinymist Ready".to_owned()
                         } else {
@@ -700,9 +712,10 @@ fn quick_action_bar(
         ))
 }
 
-/// Tab 1 — VS Code Tinymist Math & Typst Symbol Icon Grid + Collapsible Offline Detypify Pad.
+/// Tab 1: VS Code Tinymist Math & Typst Symbol Icon Grid + Collapsible Offline Detypify Pad.
 fn symbols_tab_view(
     cx: TypstStudioContext,
+    svg_cache_ready: Signal<bool>,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
 ) -> impl IntoElement {
     let total_catalog = typst_symbol_catalog().len();
@@ -1041,7 +1054,7 @@ fn symbols_tab_view(
                                         .flex_col()
                                         .gap_1()
                                         .child(
-                                            text("RECOGNIZED SYMBOLS — CLICK TO INSERT")
+                                            text("RECOGNIZED SYMBOLS: CLICK TO INSERT")
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(move || theme().muted_foreground),
@@ -1052,6 +1065,19 @@ fn symbols_tab_view(
                                             move |m_sig, _idx| {
                                                 let m = m_sig.get_untracked();
                                                 let click_ident = m.typst_name.clone();
+                                                let svg_ident_cond = m.typst_name.clone();
+                                                let svg_ident_view = m.typst_name.clone();
+                                                let fallback_ident_cond = m.typst_name.clone();
+                                                let fallback_unicode = m.unicode.clone();
+                                                let tip = format!(
+                                                    "{} ({}%)",
+                                                    format_symbol_tooltip(
+                                                        &m.typst_name,
+                                                        &m.description,
+                                                        &m.unicode,
+                                                    ),
+                                                    m.confidence_pct
+                                                );
                                                 let a11y = format!(
                                                     "Insert recognized {} ({}, {}%)",
                                                     m.typst_name, m.description, m.confidence_pct
@@ -1071,6 +1097,7 @@ fn symbols_tab_view(
                                                         );
                                                     })
                                                     .accessibility_label(a11y)
+                                                    .tooltip(bar_tooltip(tip))
                                                     .px(px(7.0))
                                                     .py(px(4.0))
                                                     .rounded(px(6.0))
@@ -1086,12 +1113,53 @@ fn symbols_tab_view(
                                                         s.outline(px(2.0))
                                                             .outline_color(move || theme().ring)
                                                     })
-                                                    .child(
-                                                        text(display_symbol_glyph(&m.unicode))
-                                                            .text_sm()
-                                                            .font_family(DEFAULT_MATH_FONT_STACK)
-                                                            .text_color(move || theme().foreground),
-                                                    )
+                                                    .child(when(
+                                                        move || {
+                                                            svg_cache_ready.get()
+                                                                && typst_symbol_svg_data_uri(
+                                                                    &svg_ident_cond,
+                                                                )
+                                                                .is_some()
+                                                        },
+                                                        move || {
+                                                            let svg_uri =
+                                                                typst_symbol_svg_data_uri(
+                                                                    &svg_ident_view,
+                                                                )
+                                                                .unwrap_or_default();
+                                                            image(svg_uri)
+                                                                .w(px(18.0))
+                                                                .h(px(17.0))
+                                                                .object_fit(ResizeMode::Contain)
+                                                                .tint_color(move || {
+                                                                    theme().foreground
+                                                                })
+                                                        },
+                                                    ))
+                                                    .child(when(
+                                                        move || {
+                                                            !svg_cache_ready.get()
+                                                                || typst_symbol_svg_data_uri(
+                                                                    &fallback_ident_cond,
+                                                                )
+                                                                .is_none()
+                                                        },
+                                                        {
+                                                            let glyph = display_symbol_glyph(
+                                                                &fallback_unicode,
+                                                            );
+                                                            move || {
+                                                                text(glyph.clone())
+                                                                    .text_sm()
+                                                                    .font_family(
+                                                                        DEFAULT_MATH_FONT_STACK,
+                                                                    )
+                                                                    .text_color(move || {
+                                                                        theme().foreground
+                                                                    })
+                                                            }
+                                                        },
+                                                    ))
                                                     .child(
                                                         text(m.typst_name)
                                                             .text_xs()
@@ -1176,6 +1244,10 @@ fn symbols_tab_view(
             move |sym_sig, _idx| {
                 let tile = sym_sig.get_untracked();
                 let a11y = format!("Insert {} ({})", tile.typst_name, tile.description);
+                let tip = tile.tooltip;
+                let svg_ident_cond = tile.typst_name.clone();
+                let svg_ident_view = tile.typst_name.clone();
+                let fallback_ident_cond = tile.typst_name.clone();
                 let ident_for_click = tile.typst_name;
 
                 button()
@@ -1189,9 +1261,10 @@ fn symbols_tab_view(
                         on_insert_snippet(ident, "Inserted Typst symbol");
                     })
                     .accessibility_label(a11y)
-                    .w(move || px((f32::from(cx.icon_size_px.get()) * 2.95).max(48.0)))
-                    .h(move || px((f32::from(cx.icon_size_px.get()) * 2.85).max(46.0)))
-                    .px(px(3.0))
+                    .tooltip(bar_tooltip(tip))
+                    .w(move || px((f32::from(cx.icon_size_px.get()) * 3.15).max(54.0)))
+                    .h(move || px((f32::from(cx.icon_size_px.get()) * 2.90).max(48.0)))
+                    .px(px(2.5))
                     .py(px(3.0))
                     .flex_col()
                     .items_center()
@@ -1211,24 +1284,50 @@ fn symbols_tab_view(
                             .flex_1()
                             .items_center()
                             .justify_center()
-                            .child(
-                                text(move || display_symbol_glyph(&sym_sig.get().unicode))
-                                    .w_full()
-                                    .text_center()
-                                    .font_family(DEFAULT_MATH_FONT_STACK)
-                                    .text_size(move || px(f32::from(cx.icon_size_px.get())))
-                                    .line_height(move || {
-                                        px((f32::from(cx.icon_size_px.get()) * 1.15).ceil())
-                                    })
-                                    .text_color(move || theme().foreground),
-                            ),
+                            .child(when(
+                                move || {
+                                    svg_cache_ready.get()
+                                        && typst_symbol_svg_data_uri(&svg_ident_cond).is_some()
+                                },
+                                move || {
+                                    let svg_uri = typst_symbol_svg_data_uri(&svg_ident_view)
+                                        .unwrap_or_default();
+                                    image(svg_uri)
+                                        .w(move || {
+                                            px((f32::from(cx.icon_size_px.get()) * 1.45).max(24.0))
+                                        })
+                                        .h(move || {
+                                            px((f32::from(cx.icon_size_px.get()) * 1.35).max(22.0))
+                                        })
+                                        .object_fit(ResizeMode::Contain)
+                                        .tint_color(move || theme().foreground)
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    !svg_cache_ready.get()
+                                        || typst_symbol_svg_data_uri(&fallback_ident_cond).is_none()
+                                },
+                                move || {
+                                    text(move || display_symbol_glyph(&sym_sig.get().unicode))
+                                        .w_full()
+                                        .text_center()
+                                        .font_family(DEFAULT_MATH_FONT_STACK)
+                                        .text_size(move || px(f32::from(cx.icon_size_px.get())))
+                                        .line_height(move || {
+                                            px((f32::from(cx.icon_size_px.get()) * 1.15).ceil())
+                                        })
+                                        .text_color(move || theme().foreground)
+                                },
+                            )),
                     )
                     .child(
                         text(move || sym_sig.get().short_name)
                             .w_full()
                             .text_center()
-                            .text_size(px(9.5))
-                            .line_height(px(12.0))
+                            .number_of_lines(1)
+                            .text_size(px(9.0))
+                            .line_height(px(11.5))
                             .text_color(move || theme().muted_foreground),
                     )
             },
@@ -1430,7 +1529,7 @@ fn outline_tab_view(
                     .child(pill_badge(line_badge))
             },
         )))
-        .child(section_label("LABELS (<label>) — CLICK TO INSERT @ref"))
+        .child(section_label("LABELS (<label>): CLICK TO INSERT @ref"))
         .child(when(
             move || labels_index.with(|idx| idx.definitions.is_empty()),
             move || {
@@ -1603,7 +1702,7 @@ fn outline_tab_view(
             },
         )))
         // Clickable Compiler Diagnostics
-        .child(section_label("DIAGNOSTICS — CLICK TO JUMP"))
+        .child(section_label("DIAGNOSTICS: CLICK TO JUMP"))
         .child(
             view()
                 .p_2()
@@ -1650,7 +1749,7 @@ fn outline_tab_view(
                                     } else if s.error_text.is_some() {
                                         "Compilation error".to_owned()
                                     } else {
-                                        "No diagnostics — clean build".to_owned()
+                                        "No diagnostics | clean build".to_owned()
                                     }
                                 })
                             })
@@ -1746,7 +1845,7 @@ fn build_bib_subtitle(entry: &BibEntry) -> String {
     let title = entry.title.as_deref().map(str::trim).unwrap_or("");
     let author = entry.authors.first().map(String::as_str).unwrap_or("");
     match (author.is_empty(), title.is_empty()) {
-        (false, false) => format!("{author} — {}", truncate_label(title, 54)),
+        (false, false) => format!("{author}: {}", truncate_label(title, 54)),
         (true, false) => truncate_label(title, 64),
         (false, true) => author.to_owned(),
         (true, true) => format!("@{}", entry.entry_type),
@@ -2181,7 +2280,7 @@ fn fonts_tab_view(
                 .child(pill_badge(move || {
                     let (_, proj_total) = filtered_project_fonts.get();
                     let (_, sys_total) = filtered_system_fonts.get();
-                    format!("{} proj · {} sys", proj_total, sys_total)
+                    format!("{} proj | {} sys", proj_total, sys_total)
                 })),
         )
         .child(action_button(
@@ -2909,6 +3008,39 @@ mod tests {
         assert_eq!(display_symbol_glyph("\u{20D7}"), "\u{25CC}\u{20D7}");
         assert_eq!(display_symbol_glyph("α"), "α");
         assert_eq!(display_symbol_glyph("∑"), "∑");
+    }
+
+    #[test]
+    fn compact_symbol_tile_labels_are_unique_and_concise_for_all_340_symbols() {
+        let catalog = typst_symbol_catalog();
+        assert_eq!(catalog.len(), 340);
+        let mut seen = HashSet::with_capacity(catalog.len());
+        for entry in catalog {
+            let label = compact_symbol_tile_label(entry.typst_name);
+            if entry.typst_name.len() <= 10 {
+                assert_eq!(label, entry.typst_name);
+            }
+            assert!(
+                label.chars().count() <= 13,
+                "compact label `{label}` for `{}` exceeds 13-char tile budget",
+                entry.typst_name
+            );
+            assert!(
+                seen.insert(label.clone()),
+                "duplicate compact symbol tile label `{label}` for `{}`",
+                entry.typst_name
+            );
+
+            let tip = format_symbol_tooltip(entry.typst_name, entry.description, entry.unicode);
+            assert!(
+                tip.contains(" | ") && tip.contains("U+"),
+                "unexpected tooltip format `{tip}`"
+            );
+            assert!(
+                !tip.contains('\u{00B7}') && !tip.contains('\u{2014}'),
+                "tooltip `{tip}` must not contain centered dots or em dashes"
+            );
+        }
     }
 
     #[test]

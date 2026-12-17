@@ -65,7 +65,7 @@ impl SidePanel {
             Self::Explorer => "EXPLORER",
             Self::Workspaces => "WORKSPACES & WINDOWS",
             Self::BufferNotes => "BUFFER NOTES",
-            Self::Search => "SEARCH & NOTEPAD++ TOOLS",
+            Self::Search => "SEARCH IN FILES",
             Self::SourceControl => "SOURCE CONTROL & FORGES",
             Self::TypstStudio => "TYPST STUDIO (TINYMIST)",
             Self::Outline => "OUTLINE & PROSE",
@@ -82,7 +82,7 @@ impl SidePanel {
             Self::Explorer => "Explorer",
             Self::Workspaces => "Workspaces",
             Self::BufferNotes => "Buffer Notes",
-            Self::Search => "Search & Tools",
+            Self::Search => "Search in Files",
             Self::SourceControl => "Source Control",
             Self::TypstStudio => "Typst Studio",
             Self::Outline => "Outline & Prose",
@@ -340,6 +340,9 @@ pub struct Workspace {
     pub name: String,
     /// Short icon badge text or symbol name.
     pub badge: String,
+    /// Optional custom emoji/symbol icon chosen in Edit Workspace (`None` uses deterministic Phosphor SVG).
+    #[serde(default)]
+    pub custom_icon: Option<String>,
     /// Optional accent color for this workspace.
     pub color: StackColor,
     /// Active tiling layout inside this workspace.
@@ -496,6 +499,7 @@ impl WorkbenchState {
                 id: default_ws,
                 name: "Default Workspace".to_owned(),
                 badge: "CORE".to_owned(),
+                custom_icon: None,
                 color: StackColor::Blue,
                 tile_layout: TileLayout::Single,
                 tiled_tabs: Vec::new(),
@@ -507,6 +511,7 @@ impl WorkbenchState {
                 id: writing_ws,
                 name: "Typst Papers".to_owned(),
                 badge: "TYP".to_owned(),
+                custom_icon: None,
                 color: StackColor::Teal,
                 tile_layout: TileLayout::Vertical,
                 tiled_tabs: vec![typst_tab],
@@ -684,21 +689,12 @@ impl WorkbenchState {
     pub fn create_workspace(&mut self, name: impl Into<String>, color: StackColor) -> WorkspaceId {
         let id = WorkspaceId(self.alloc_id());
         let name = name.into();
-        let badge: String = name
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .take(3)
-            .collect::<String>()
-            .to_ascii_uppercase();
-        let badge = if badge.is_empty() {
-            "WS".to_owned()
-        } else {
-            badge
-        };
+        let badge = workspace_badge_from_name(&name);
         self.workspaces.push(Workspace {
             id,
             name,
             badge,
+            custom_icon: None,
             color,
             tile_layout: TileLayout::Single,
             tiled_tabs: Vec::new(),
@@ -708,6 +704,147 @@ impl WorkbenchState {
         });
         self.active_workspace = id;
         id
+    }
+
+    /// Reorders `self.workspaces` vertically by `steps` slots (clamped to `0..len`),
+    /// returning `true` when workspace `id` actually changed position.
+    pub fn step_workspace_by(&mut self, id: WorkspaceId, steps: isize) -> bool {
+        if steps == 0 || self.workspaces.len() <= 1 {
+            return false;
+        }
+        let Some(from) = self.workspaces.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        let max_idx = (self.workspaces.len() - 1) as isize;
+        let to = (from as isize + steps).clamp(0, max_idx) as usize;
+        if to == from {
+            return false;
+        }
+        let ws = self.workspaces.remove(from);
+        self.workspaces.insert(to, ws);
+        true
+    }
+
+    /// Shifts workspace `id` earlier (`-1`) or later (`+1`) in the workspace list.
+    pub fn shift_workspace(&mut self, id: WorkspaceId, delta: isize) -> bool {
+        self.step_workspace_by(id, delta)
+    }
+
+    /// Updates a workspace's display name, optional custom emoji icon, and accent color.
+    ///
+    /// If `name` is empty or whitespace-only, preserves the existing non-empty name
+    /// (falling back to `"Workspace"`).
+    pub fn restyle_workspace(
+        &mut self,
+        id: WorkspaceId,
+        name: String,
+        custom_icon: Option<String>,
+        color: StackColor,
+    ) {
+        let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        if !name.trim().is_empty() {
+            ws.name = name;
+        } else if ws.name.trim().is_empty() {
+            ws.name = "Workspace".to_owned();
+        }
+        ws.badge = workspace_badge_from_name(&ws.name);
+        ws.custom_icon = custom_icon.filter(|s| !s.trim().is_empty());
+        ws.color = color;
+    }
+
+    /// Returns the workspace adjacent to `id`: the one immediately before `id`, or the one
+    /// immediately after `id` when `id` is first in the list. Returns `None` when fewer than
+    /// two workspaces exist or `id` is not found.
+    #[must_use]
+    pub fn neighbour_workspace(&self, id: WorkspaceId) -> Option<&Workspace> {
+        if self.workspaces.len() <= 1 {
+            return None;
+        }
+        let idx = self.workspaces.iter().position(|w| w.id == id)?;
+        if idx > 0 {
+            self.workspaces.get(idx - 1)
+        } else {
+            self.workspaces.get(1)
+        }
+    }
+
+    /// Deletes workspace `id` (requiring at least two workspaces in the workbench).
+    ///
+    /// When `move_tabs_to_neighbour` is `true`, reassigns all tabs and stacks owned by `id` to
+    /// its neighbour workspace (populating `neighbour.active_tab` if unset). Otherwise, pushes
+    /// closed tabs into [`Self::closed_trash`] (re-homed to the neighbour so later restoration
+    /// lands in a valid workspace) and drops `id`'s tabs and stacks. If `id` was active, switches
+    /// [`Self::active_workspace`] to the neighbour and returns `Some(self.active_workspace)`.
+    pub fn delete_workspace(
+        &mut self,
+        id: WorkspaceId,
+        move_tabs_to_neighbour: bool,
+    ) -> Option<WorkspaceId> {
+        if self.workspaces.len() <= 1 {
+            return None;
+        }
+        let neighbour_id = self.neighbour_workspace(id)?.id;
+        let deleted_active = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .and_then(|w| w.active_tab);
+
+        if move_tabs_to_neighbour {
+            let first_moved = self
+                .tabs
+                .iter()
+                .find(|t| t.workspace_id == id)
+                .map(|t| t.id);
+            let wake = self.active_workspace == id || self.active_workspace == neighbour_id;
+            for tab in &mut self.tabs {
+                if tab.workspace_id == id {
+                    tab.workspace_id = neighbour_id;
+                    if wake {
+                        tab.hibernated = false;
+                    }
+                }
+            }
+            for stack in &mut self.stacks {
+                if stack.workspace_id == id {
+                    stack.workspace_id = neighbour_id;
+                }
+            }
+            let fallback_tab = deleted_active.or(first_moved);
+            if let Some(neighbour) = self.workspaces.iter_mut().find(|w| w.id == neighbour_id)
+                && neighbour.active_tab.is_none()
+            {
+                neighbour.active_tab = fallback_tab;
+            }
+        } else {
+            let mut closed_tabs = Vec::new();
+            self.tabs.retain(|t| {
+                if t.workspace_id == id {
+                    let mut moved_to_trash = t.clone();
+                    moved_to_trash.workspace_id = neighbour_id;
+                    moved_to_trash.stack_id = None;
+                    moved_to_trash.pinned = false;
+                    closed_tabs.push(moved_to_trash);
+                    false
+                } else {
+                    true
+                }
+            });
+            for closed in closed_tabs {
+                self.mru_history.retain(|&tid| tid != closed.id);
+                self.closed_trash.push(ClosedItem::SingleTab(closed));
+            }
+            self.stacks.retain(|s| s.workspace_id != id);
+        }
+
+        self.rules.retain(|r| r.target_workspace != id);
+        self.workspaces.retain(|w| w.id != id);
+        if self.active_workspace == id {
+            self.switch_workspace(neighbour_id);
+        }
+        Some(self.active_workspace)
     }
 
     /// Switches active workspace and wakes it if hibernated.
@@ -1031,9 +1168,104 @@ impl WorkbenchState {
     }
 }
 
+fn workspace_badge_from_name(name: &str) -> String {
+    let badge: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(3)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if badge.is_empty() {
+        "WS".to_owned()
+    } else {
+        badge
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_reordering_restyle_neighbour_and_deletion_work() {
+        let mut wb = WorkbenchState::starter("fn main() {}", "= Title", "print(1)");
+        let ws1 = WorkspaceId(1);
+        let ws2 = WorkspaceId(2);
+        let ws3 = wb.create_workspace("Research", StackColor::Violet);
+        assert_eq!(
+            wb.workspaces.iter().map(|w| w.id).collect::<Vec<_>>(),
+            vec![ws1, ws2, ws3]
+        );
+        assert!(wb.workspaces.iter().all(|w| w.custom_icon.is_none()));
+
+        // Neighbour resolution: index 0 picks index 1, otherwise picks index - 1.
+        assert_eq!(wb.neighbour_workspace(ws1).map(|w| w.id), Some(ws2));
+        assert_eq!(wb.neighbour_workspace(ws2).map(|w| w.id), Some(ws1));
+        assert_eq!(wb.neighbour_workspace(ws3).map(|w| w.id), Some(ws2));
+
+        // Vertical step & shift clamping.
+        assert!(!wb.step_workspace_by(ws1, -2));
+        assert!(wb.step_workspace_by(ws1, 2));
+        assert_eq!(
+            wb.workspaces.iter().map(|w| w.id).collect::<Vec<_>>(),
+            vec![ws2, ws3, ws1]
+        );
+        assert!(wb.shift_workspace(ws1, -1));
+        assert_eq!(
+            wb.workspaces.iter().map(|w| w.id).collect::<Vec<_>>(),
+            vec![ws2, ws1, ws3]
+        );
+
+        // Restyle preserves non-empty name on blank input and updates icon + color.
+        wb.restyle_workspace(
+            ws3,
+            "   ".to_owned(),
+            Some("🔬".to_owned()),
+            StackColor::Emerald,
+        );
+        let styled = wb.workspaces.iter().find(|w| w.id == ws3).expect("ws3");
+        assert_eq!(styled.name, "Research");
+        assert_eq!(styled.custom_icon.as_deref(), Some("🔬"));
+        assert_eq!(styled.color, StackColor::Emerald);
+
+        wb.restyle_workspace(ws3, "Lab Notes".to_owned(), None, StackColor::Amber);
+        let styled = wb.workspaces.iter().find(|w| w.id == ws3).expect("ws3");
+        assert_eq!(styled.name, "Lab Notes");
+        assert_eq!(styled.badge, "LAB");
+        assert_eq!(styled.custom_icon, None);
+        assert_eq!(styled.color, StackColor::Amber);
+
+        // Delete active workspace moving its tab to neighbour.
+        let lab_tab = wb.open_tab(
+            "exp.py",
+            "python",
+            "x = 1",
+            TabKind::File { path: None },
+            false,
+        );
+        assert_eq!(wb.active_workspace, ws3);
+        let next_active = wb.delete_workspace(ws3, true);
+        assert_eq!(next_active, Some(ws1));
+        assert_eq!(wb.active_workspace, ws1);
+        assert_eq!(
+            wb.tabs
+                .iter()
+                .find(|t| t.id == lab_tab)
+                .map(|t| t.workspace_id),
+            Some(ws1)
+        );
+
+        // Delete remaining second workspace closing its tabs into Trash.
+        let trash_before = wb.closed_trash.len();
+        let next_after_close = wb.delete_workspace(ws2, false);
+        assert_eq!(next_after_close, Some(ws1));
+        assert_eq!(wb.workspaces.len(), 1);
+        assert!(wb.closed_trash.len() > trash_before);
+
+        // Cannot delete the last remaining workspace.
+        assert_eq!(wb.delete_workspace(ws1, false), None);
+        assert_eq!(wb.neighbour_workspace(ws1), None);
+    }
 
     #[test]
     fn workspace_routing_and_hibernation_work() {

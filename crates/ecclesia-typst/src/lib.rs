@@ -37,6 +37,7 @@ pub mod preview_sync;
 pub mod project;
 pub mod review;
 pub mod snippets;
+pub mod symbol_svg;
 pub mod synctex;
 pub mod tools;
 pub mod watch;
@@ -113,6 +114,10 @@ pub use snippets::{
     BUILTIN_TYPST_SNIPPETS, OwnedTypstSnippet, SnippetScope, TypstCursorContext, TypstSnippetSpec,
     detect_typst_context, extract_snippet_trigger_at_cursor, find_exact_typst_snippet,
     load_workspace_typst_snippets, match_typst_snippets, parse_vscode_code_snippets_json,
+};
+pub use symbol_svg::{
+    compact_symbol_tile_label, format_symbol_tooltip, is_typst_symbol_svg_cache_warm,
+    typst_symbol_svg, typst_symbol_svg_data_uri, warm_typst_symbol_svg_cache,
 };
 pub use synctex::{EditorJumpTarget, PreviewJumpTarget, TinymistSyncSession};
 pub use tools::{

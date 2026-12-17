@@ -4,7 +4,9 @@
 //! app-owned look across Windows, macOS, and Linux via semantic OKLCH theme tokens, unified
 //! monochrome SVG icons, and reusable controls.
 
+pub mod app_icons;
 pub mod controls;
 pub mod icons;
+pub mod rail_icons;
 pub mod scrollbar;
 pub mod theme;

@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 pub use crate::scrollbar::{
-    SCROLLBAR_IDLE_WIDTH_PX, SCROLLBAR_MAX_THUMB_PX, SCROLLBAR_MIN_THUMB_PX,
-    SCROLLBAR_TRACK_WIDTH_PX, compute_bounded_thumb_length, compute_scrollbar_display_width,
-    install_global_scrollbar,
+    SCROLLBAR_IDLE_WIDTH_PX, SCROLLBAR_MAX_RAIL_FRACTION, SCROLLBAR_MAX_THUMB_PX,
+    SCROLLBAR_MIN_THUMB_PX, SCROLLBAR_TRACK_WIDTH_PX, compute_bounded_thumb_length,
+    compute_scrollbar_display_width, install_global_scrollbar,
 };
 
 /// Default monospace code font stack with bundled hinted `Maple Mono NF` first.
@@ -1095,8 +1095,8 @@ pub fn tokens_for(choice: ThemeChoice) -> Tokens {
     theme.into_tokens()
 }
 
-/// Builds the global [`ScrollbarTheme`] matching `EcclesiaPDF`'s wide (`16px`) and tall
-/// (`96px` minimum thumb) grab-friendly scrollbars for both the main editor and live preview.
+/// Builds the global [`ScrollbarTheme`] with wide (`16 px`) tracks and a minimum `4 cm`
+/// (`152 px` at 96 dpi) grab-friendly thumb across both the main editor and live preview.
 #[must_use]
 pub fn ecclesia_scrollbar_theme() -> ScrollbarTheme {
     let mut vertical = ScrollbarLook::default();
@@ -1126,9 +1126,10 @@ pub fn ecclesia_scrollbar_theme() -> ScrollbarTheme {
 }
 
 /// Applies `choice` immediately across the live NSH reactive tree without restarting, and installs
-/// Ecclesia's bounded-length (`16 px` wide, `104–148 px` / ~3–4 cm thumb) global scrollbar across
-/// both the main editor and preview scroll viewports.
+/// Ecclesia's bounded-length (`16 px` wide, `152..=200 px` / `>= 4 cm` thumb) global scrollbar
+/// across both the main editor and preview scroll viewports.
 pub fn apply(choice: ThemeChoice) {
+    crate::rail_icons::set_active_theme_family_id(choice.family_id);
     set_tokens(tokens_for(choice));
     set_color_scheme(choice.appearance);
     install_global_scrollbar();

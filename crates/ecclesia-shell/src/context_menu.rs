@@ -13,7 +13,7 @@
 //!   SHA-256 Encoders, Search on Web (respecting Air-Gapped Offline Mode), Word & Selection Count.
 //! - **Plus:** Live Offline Spell-Check Quick Fixes & Native Typst Authoring Formatting.
 
-use ecclesia_search::WordSpanAtCursor;
+use ecclesia_search::{SpellIssue, WordSpanAtCursor};
 use ecclesia_ui::controls::keycap;
 use nsh_base::{EditorCommand, button, theme};
 use nsh_core::prelude::*;
@@ -127,24 +127,24 @@ pub(crate) fn editor_context_menu_view(
     let scope_badge = if snap.is_typst {
         if has_sel {
             format!(
-                "Typst · Selection · {}w / {}ch",
+                "Typst | Selection | {}w / {}ch",
                 snap.selection_words, snap.selection_chars
             )
         } else {
-            "Typst · Document / Caret".to_owned()
+            "Typst | Document / Caret".to_owned()
         }
     } else if snap.is_markdown {
         if has_sel {
             format!(
-                "Markdown · Selection · {}w / {}ch",
+                "Markdown | Selection | {}w / {}ch",
                 snap.selection_words, snap.selection_chars
             )
         } else {
-            "Markdown · Document / Caret".to_owned()
+            "Markdown | Document / Caret".to_owned()
         }
     } else if has_sel {
         format!(
-            "Selection · {}w / {}ch",
+            "Selection | {}w / {}ch",
             snap.selection_words, snap.selection_chars
         )
     } else {
@@ -394,11 +394,37 @@ pub(crate) fn editor_context_menu_view(
                                     CommandId::TypstGoToDefinition,
                                 ));
                             }))
+                            .child(menu_item("Peek Definition", "Alt+F12", move || {
+                                on_action(ContextMenuAction::ShellCmd(CommandId::PeekDefinition));
+                            }))
                             .child(menu_item("Find All References", "Shift+F12", move || {
                                 on_action(ContextMenuAction::ShellCmd(
                                     CommandId::TypstFindReferences,
                                 ));
                             }))
+                            .child(menu_item("Peek Inline Diff Hunk", "Alt+F3", move || {
+                                on_action(ContextMenuAction::ShellCmd(
+                                    CommandId::ToggleInlineDiffHunk,
+                                ));
+                            }))
+                            .child(menu_item(
+                                "Side-by-Side Split Diff...",
+                                "Ctrl+Alt+V",
+                                move || {
+                                    on_action(ContextMenuAction::ShellCmd(
+                                        CommandId::OpenSplitDiff,
+                                    ));
+                                },
+                            ))
+                            .child(menu_item(
+                                "Local History & Timeline...",
+                                "Alt+Shift+Y",
+                                move || {
+                                    on_action(ContextMenuAction::ShellCmd(
+                                        CommandId::OpenFileTimeline,
+                                    ));
+                                },
+                            ))
                             .child(menu_item("Rename Symbol", "Shift+F2", move || {
                                 on_action(ContextMenuAction::ShellCmd(
                                     CommandId::TypstRenameSymbol,
@@ -1152,6 +1178,177 @@ fn menu_item_dynamic(
         )
         .child(view().flex_1())
         .child(when(move || !badge.is_empty(), move || keycap(badge)))
+}
+
+/// Reactive state for the VS Code-style click / `Ctrl+.` Spell Quick-Fix popover.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct SpellQuickFixState {
+    /// Whether the quick-fix popover is visible.
+    pub open: bool,
+    /// Anchor X coordinate in root window points.
+    pub x: f32,
+    /// Anchor Y coordinate in root window points.
+    pub y: f32,
+    /// Active misspelled word and ranked replacement suggestions.
+    pub issue: Option<SpellIssue>,
+}
+
+/// Action emitted by [`spell_quick_fix_popover_view`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpellQuickFixAction {
+    /// Replace the misspelled word in-place with a chosen correction.
+    Replace {
+        /// Exact misspelled issue span to replace.
+        issue: SpellIssue,
+        /// Replacement text.
+        replacement: String,
+    },
+    /// Permanently add the word to `.ecclesia/dictionary.txt`.
+    AddToDictionary(String),
+    /// Ignore the word for the remainder of this session.
+    IgnoreForSession(String),
+    /// Jump to the next misspelled word (`Shift+F7`).
+    NextIssue,
+    /// Dismiss the popover without editing.
+    Close,
+}
+
+/// Renders the compact VS Code-style Spell Quick-Fix popover when the user clicks a misspelled
+/// word or presses `Ctrl+.` on one.
+pub(crate) fn spell_quick_fix_popover_view(
+    state: Signal<SpellQuickFixState>,
+    on_action: impl Fn(SpellQuickFixAction) + Copy + 'static,
+) -> impl IntoElement {
+    let snap = state.get_untracked();
+    let Some(issue) = snap.issue else {
+        return view().w(px(0.0)).h(px(0.0));
+    };
+    let left_x = snap.x.clamp(12.0, 1480.0);
+    let top_y = snap.y.clamp(42.0, 560.0);
+    let word = issue.word.clone();
+    let word_for_add = word.clone();
+    let word_for_ignore = word.clone();
+    let suggestions = issue.suggestions.clone();
+
+    let mut content = view()
+        .flex_col()
+        .p(px(6.0))
+        .gap(px(2.0))
+        .child(menu_heading("SPELLING CORRECTIONS"));
+
+    if suggestions.is_empty() {
+        content = content.child(
+            text("No dictionary suggestions available")
+                .px(px(8.0))
+                .py(px(4.0))
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        );
+    } else {
+        for cand in suggestions {
+            let iss = issue.clone();
+            let repl = cand.clone();
+            let label = format!("Replace with \"{cand}\"");
+            content = content.child(menu_item_dynamic(label, "Fix", move || {
+                on_action(SpellQuickFixAction::Replace {
+                    issue: iss.clone(),
+                    replacement: repl.clone(),
+                });
+            }));
+        }
+    }
+
+    let add_label = format!("Add \"{word_for_add}\" to Dictionary");
+    let ignore_label = format!("Ignore \"{word_for_ignore}\" for Session");
+    content = content
+        .child(menu_divider())
+        .child(menu_heading("DICTIONARY & NAVIGATION"))
+        .child(menu_item_dynamic(add_label, "Dict", move || {
+            on_action(SpellQuickFixAction::AddToDictionary(word_for_add.clone()));
+        }))
+        .child(menu_item_dynamic(ignore_label, "Skip", move || {
+            on_action(SpellQuickFixAction::IgnoreForSession(
+                word_for_ignore.clone(),
+            ));
+        }))
+        .child(menu_item(
+            "Jump to Next Misspelling",
+            "Shift+F7",
+            move || on_action(SpellQuickFixAction::NextIssue),
+        ));
+
+    view()
+        .test_id("spell-quick-fix-backdrop")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .child(
+            button()
+                .accessibility_label("Dismiss Spell Quick Fix")
+                .on_press(move || on_action(SpellQuickFixAction::Close))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right_0(),
+        )
+        .child(
+            view()
+                .test_id("spell-quick-fix-popover")
+                .absolute()
+                .left(px(left_x))
+                .top(px(top_y))
+                .w(px(304.0))
+                .max_h(px(340.0))
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(10.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .child(
+                    view()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .bg(move || theme().sidebar)
+                        .border_b_1()
+                        .border_color(move || theme().border)
+                        .child(
+                            text(format!("Quick Fix: \"{word}\""))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .child(view().flex_1())
+                        .child(
+                            button()
+                                .accessibility_label("Close Spell Quick Fix")
+                                .cursor(Cursor::Pointer)
+                                .on_press(move || on_action(SpellQuickFixAction::Close))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(
+                                    text("Esc")
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        ),
+                )
+                .child(
+                    scroll()
+                        .smooth_wheel(true)
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(content),
+                ),
+        )
 }
 
 #[cfg(test)]

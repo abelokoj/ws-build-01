@@ -2,6 +2,7 @@
 //! `ANSI Shadow` block-art hero banner (`ECCLESIA EDITOR`), quick-action shortcut list,
 //! Ecclesia Workspaces speed-dial cards, and built-in engine highlights.
 
+use ecclesia_ui::app_icons::AppIconStyle;
 use ecclesia_ui::controls::{ButtonVariant, action_button, keycap, pill_badge};
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
@@ -10,6 +11,7 @@ use nsh_core::prelude::*;
 
 use crate::commands::CommandId;
 use crate::workbench::{WorkbenchState, WorkspaceId};
+use crate::workspace_dropdown::workspace_icon_view;
 
 /// LazyVim-style `ANSI Shadow` block-art hero banner for **ECCLESIA EDITOR** (every row is
 /// exactly 107 Unicode columns so solid `█` strokes and `╗ ╝ ╚ ╔ ═ ║` 3D shadows align cleanly).
@@ -25,6 +27,7 @@ const ECCLESIA_ASCII_BANNER: [&str; 6] = [
 /// Renders the calm, clean Unified Start Page / Speed-Dial Dashboard when the Home tab is active.
 pub(crate) fn start_page_view(
     wb: Signal<WorkbenchState>,
+    app_icon_style: Signal<AppIconStyle>,
     on_switch_ws: impl Fn(WorkspaceId) + Copy + 'static,
     on_command: impl Fn(CommandId) + Copy + 'static,
     on_close_home: impl Fn() + Copy + 'static,
@@ -52,7 +55,12 @@ pub(crate) fn start_page_view(
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(icon_view(Icon::Home, 16.0))
+                    .child(
+                        image(move || app_icon_style.get().data_uri())
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .object_fit(ResizeMode::Contain),
+                    )
                     .child(
                         text("Ecclesia Editor")
                             .text_sm()
@@ -60,7 +68,7 @@ pub(crate) fn start_page_view(
                             .text_color(move || theme().foreground),
                     )
                     .child(
-                        text("· Local-First · 597 Languages · Native Typst · Buffer Notes")
+                        text("| Local-First | 597 Languages | Native Typst | Buffer Notes")
                             .text_xs()
                             .text_color(move || theme().muted_foreground)
                             .min_w(px(0.0))
@@ -90,7 +98,7 @@ pub(crate) fn start_page_view(
                     .gap_4()
                     .child(banner_col)
                     .child(
-                        text("⚡ Pure Rust · Native GPU Chrome · VS Code + LazyVim + Tinymist Studio")
+                        text("⚡ Pure Rust | Native GPU Chrome | VS Code + LazyVim + Tinymist Studio")
                             .text_xs()
                             .text_color(move || theme().muted_foreground),
                     )
@@ -201,6 +209,12 @@ pub(crate) fn start_page_view(
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
+                                        .child(dynamic(move || {
+                                            let custom = ws_sig.with(|w| w.custom_icon.clone());
+                                            workspace_icon_view(ws_id, custom, 16.0, move || {
+                                                theme().foreground
+                                            })
+                                        }))
                                         .child(pill_badge(move || ws_sig.get().badge))
                                         .child(
                                             text(move || ws_sig.get().name)
@@ -213,7 +227,7 @@ pub(crate) fn start_page_view(
                                     text(move || {
                                         let count = wb.with(|s| s.workspace_tab_count(ws_id));
                                         let layout = ws_sig.get().tile_layout.label();
-                                        format!("{count} tab(s) · {layout}")
+                                        format!("{count} tab(s) | {layout}")
                                     })
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),

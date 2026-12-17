@@ -57,7 +57,7 @@ impl DocumentMetrics {
     #[must_use]
     pub fn status_label(&self) -> String {
         if let Some(sel) = self.selection {
-            format!("Sel: {}w · {} words", sel.words, self.words)
+            format!("Sel: {}w | {} words", sel.words, self.words)
         } else if self.words == 1 {
             "1 word".to_owned()
         } else {

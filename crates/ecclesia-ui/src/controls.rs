@@ -531,13 +531,39 @@ pub fn keycap(keys: impl IntoReactive<SharedString>) -> impl IntoElement {
         )
 }
 
-/// Single-line search field styled for passive side panel filters (`auto_focus = false`).
+/// Single-line bordered input field styled for sidebars, settings, and forms (`auto_focus = false`).
 pub fn search_input(
     placeholder: &'static str,
     value: Signal<String>,
     on_submit: impl Fn(&str) + 'static,
 ) -> impl IntoElement {
-    search_input_with_focus(placeholder, value, false, on_submit)
+    view()
+        .w_full()
+        .h(px(32.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .bg(move || theme().background)
+        .border_1()
+        .border_color(move || theme().input)
+        .focus_within(|s| s.border_color(move || theme().primary))
+        .flex_row()
+        .items_center()
+        .child(
+            input()
+                .value(move || value.get())
+                .on_change(move |next: &str| value.set(next.to_owned()))
+                .on_submit(on_submit)
+                .placeholder(placeholder)
+                .placeholder_color(|| color(theme().muted_foreground))
+                .caret_color(|| color(theme().primary))
+                .auto_focus(false)
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(30.0))
+                .px(px(2.0))
+                .text_xs()
+                .text_color(move || theme().foreground),
+        )
 }
 
 /// Single-line search field styled for Quick Commands and modals with explicit `auto_focus`.

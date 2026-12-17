@@ -134,6 +134,8 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "mod+f9",
     "mod+f",
     "alt+mod+f",
+    "f3",
+    "shift+f3",
     "ctrl+g",
     "alt+z",
     "mod+alt+w",
@@ -229,6 +231,15 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "mod+alt+a",
     "alt+shift+d",
     "mod+shift+alt+d",
+    "alt+f12",
+    "alt+f3",
+    "mod+alt+v",
+    "alt+shift+y",
+    "alt+shift+n",
+    "alt+shift+g",
+    "alt+shift+v",
+    "mod+alt+g",
+    "mod+alt+r",
     "mod+k",
     "escape",
 ];
@@ -258,11 +269,12 @@ pub(crate) fn register_shell_shortcuts(
         });
     };
 
-    // --- 1. Standard VS Code Command Palette, Quick Open, Sidebar, Settings & Terminal ---
+    // --- 1. Standard VS Code Command Palette, Quick Open File Picker, Sidebar, Settings & Terminal ---
     bind("f1", CommandId::ToggleQuickCommands);
     bind("f2", CommandId::ToggleQuickCommands);
     bind("mod+shift+p", CommandId::ToggleQuickCommands);
-    bind("mod+p", CommandId::ToggleQuickCommands);
+    // Standard VS Code / Zed `Ctrl+P`: Quick Open File Picker (`Ctrl+Shift+P` / `F1` / `F2` = Command Palette).
+    bind("mod+p", CommandId::OpenFuzzyPickerFiles);
     // Document-aware `Ctrl+B`: Bold while typing inside Markdown/Typst, Sidebar toggle otherwise
     // (`F4` and `Ctrl+K B` always toggle the Sidebar everywhere).
     on_key_with("mod+b", ALWAYS_OVERRIDE, move |_| {
@@ -320,12 +332,15 @@ pub(crate) fn register_shell_shortcuts(
     bind("mod+shift+alt+u", CommandId::TransformUppercase);
     bind("mod+shift+alt+l", CommandId::TransformLowercase);
 
-    // Standard VS Code Find (`Ctrl+F`) & Find/Replace (`Ctrl+H` on Windows/Linux, `Alt+Cmd+F` on macOS),
-    // plus Windows/Linux Navigate Back/Forward (`Alt+Left` / `Alt+Right`).
-    bind("mod+f", CommandId::FocusSearch);
-    bind("alt+mod+f", CommandId::FocusSearch);
+    // Standard VS Code / Zed / Notepad++ inline Find (`Ctrl+F`), Find & Replace (`Ctrl+H` on
+    // Windows/Linux, `Alt+Cmd+F` on macOS), and Find Next/Previous (`F3` / `Shift+F3`), plus
+    // Windows/Linux Navigate Back/Forward (`Alt+Left` / `Alt+Right`).
+    bind("mod+f", CommandId::OpenFindInFile);
+    bind("alt+mod+f", CommandId::OpenReplaceInFile);
+    bind("f3", CommandId::FindNextMatch);
+    bind("shift+f3", CommandId::FindPrevMatch);
     if !apple_keys() {
-        bind("ctrl+h", CommandId::FocusSearch);
+        bind("ctrl+h", CommandId::OpenReplaceInFile);
         bind("alt+left", CommandId::NavigateBack);
         bind("alt+right", CommandId::NavigateForward);
     }
@@ -428,11 +443,23 @@ pub(crate) fn register_shell_shortcuts(
     bind("alt+shift+d", CommandId::OpenInsertDateTimeModal);
     bind("mod+shift+alt+d", CommandId::QuickInsertDateTime);
 
+    // --- 5c. VS Code, Atom & Zed Power Features (Peek, Inline/Split Diff, Timeline, Minimap,
+    // Sticky Scroll, Project Color Palette, Editable Multibuffer & Workspace Tasks) ---
+    bind("alt+f12", CommandId::PeekDefinition);
+    bind("alt+f3", CommandId::ToggleInlineDiffHunk);
+    bind("mod+alt+v", CommandId::OpenSplitDiff);
+    bind("alt+shift+y", CommandId::OpenFileTimeline);
+    bind("alt+shift+n", CommandId::ToggleMinimap);
+    bind("alt+shift+g", CommandId::ToggleStickyScroll);
+    bind("alt+shift+v", CommandId::OpenProjectColorPalette);
+    bind("mod+alt+g", CommandId::OpenMultibuffer);
+    bind("mod+alt+r", CommandId::OpenTasksRunner);
+
     // --- 6. Standard VS Code Two-Key Chord Prefix (`Ctrl+K ...`) ---
     on_key_with("mod+k", ALWAYS_OVERRIDE, move |_| {
         handles.chord_pending.set(true);
         handles.toast_status.set(SharedString::from(
-            "(Ctrl+K) waiting: O Folder · F Close · 0/J Fold/Unfold · X Trim · M Lang · L Path · A SaveAll · V Preview · T Theme · Z Zen",
+            "(Ctrl+K) waiting: O Folder | F Close | 0/J Fold/Unfold | X Trim | M Lang | L Path | A SaveAll | V Preview | T Theme | Z Zen",
         ));
     });
 

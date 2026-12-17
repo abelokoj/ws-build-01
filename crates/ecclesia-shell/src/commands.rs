@@ -36,6 +36,12 @@ pub enum CommandId {
     OpenFileFromDisk,
     /// Open a folder in the Explorer sidebar via the native OS folder picker (`Ctrl+K O`).
     OpenFolderFromDisk,
+    /// Open the configured Scratch / Home folder in the Explorer sidebar.
+    OpenScratchHomeFolder,
+    /// Pick a custom Scratch / Home directory via the native OS folder picker.
+    ChooseScratchHomeFolder,
+    /// Create a new scratch file directly inside the configured Scratch / Home directory.
+    NewScratchFile,
     /// Switch to the next tab in the active Workspace (`Ctrl+PageDown`).
     NextTab,
     /// Switch to the previous tab in the active Workspace (`Ctrl+PageUp` / `Ctrl+Shift+Tab`).
@@ -302,7 +308,15 @@ pub enum CommandId {
     NavigateForward,
     /// Focus Explorer panel (`Ctrl+Shift+E`).
     FocusExplorer,
-    /// Focus Search & Notepad++ Tools panel (`Ctrl+Shift+F`).
+    /// Open inline Find in File bar (`Ctrl+F`).
+    OpenFindInFile,
+    /// Open inline Find & Replace in File bar (`Ctrl+H` / `Alt+Cmd+F`).
+    OpenReplaceInFile,
+    /// Jump to the next match of the active Find query (`F3`).
+    FindNextMatch,
+    /// Jump to the previous match of the active Find query (`Shift+F3`).
+    FindPrevMatch,
+    /// Focus Workspace Search in Files sidebar (`Ctrl+Shift+F`).
     FocusSearch,
     /// Focus Outline & Prose panel (`Ctrl+Shift+O`).
     FocusOutline,
@@ -378,6 +392,30 @@ pub enum CommandId {
     DocHeading5,
     /// Set or toggle Heading Level 6 (`###### ` / `====== `, `Ctrl+Alt+6`).
     DocHeading6,
+    /// Toggle Sticky Scroll pinned scope/heading headers (`Alt+Shift+G`).
+    ToggleStickyScroll,
+    /// Toggle automatic highlight of matching word/selection under cursor (`highlight-selected`).
+    ToggleAutoHighlightWord,
+    /// Toggle Rainbow Bracket Pair Colorization & active pair glow.
+    ToggleRainbowBrackets,
+    /// Toggle Inline Expandable Git Diff Hunk peek (`Alt+F3`).
+    ToggleInlineDiffHunk,
+    /// Open Interactive Side-by-Side Split Diff (`Ctrl+Alt+V`).
+    OpenSplitDiff,
+    /// Open Automatic Local History & Unified Git File Timeline (`Alt+Shift+Y`).
+    OpenFileTimeline,
+    /// Toggle GPU Minimap & Overview Ruler (`Alt+Shift+N`).
+    ToggleMinimap,
+    /// Toggle Universal Inline Color Swatches (`atom-pigments`).
+    TogglePigments,
+    /// Open Workspace Project Color Palette modal (`Alt+Shift+V`).
+    OpenProjectColorPalette,
+    /// Open Zed-style Editable Multibuffer across search, Git diffs & diagnostics (`Ctrl+Alt+G`).
+    OpenMultibuffer,
+    /// Open VS Code-style Inline Peek Definition overlay (`Alt+F12`).
+    PeekDefinition,
+    /// Open Workspace Tasks (`tasks.json`) & Auto-Detected Runnables modal (`Ctrl+Alt+R`).
+    OpenTasksRunner,
 }
 
 /// Static descriptor for a Quick Command entry.
@@ -466,6 +504,24 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Open Folder in Sidebar...",
         category: "File",
         shortcut: "Ctrl+K O",
+    },
+    CommandSpec {
+        id: CommandId::OpenScratchHomeFolder,
+        title: "Open Scratch / Home Folder in Explorer",
+        category: "File",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ChooseScratchHomeFolder,
+        title: "Set Scratch / Home Directory...",
+        category: "Settings",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::NewScratchFile,
+        title: "New Scratch File in Home Folder",
+        category: "Notes",
+        shortcut: "",
     },
     CommandSpec {
         id: CommandId::NextTab,
@@ -924,9 +980,33 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: "Ctrl+Shift+E",
     },
     CommandSpec {
+        id: CommandId::OpenFindInFile,
+        title: "Find in File",
+        category: "Search",
+        shortcut: "Ctrl+F",
+    },
+    CommandSpec {
+        id: CommandId::OpenReplaceInFile,
+        title: "Find and Replace in File",
+        category: "Search",
+        shortcut: "Ctrl+H",
+    },
+    CommandSpec {
+        id: CommandId::FindNextMatch,
+        title: "Find Next Match",
+        category: "Search",
+        shortcut: "F3",
+    },
+    CommandSpec {
+        id: CommandId::FindPrevMatch,
+        title: "Find Previous Match",
+        category: "Search",
+        shortcut: "Shift+F3",
+    },
+    CommandSpec {
         id: CommandId::FocusSearch,
-        title: "Focus Search & Tools Panel",
-        category: "Panels",
+        title: "Search in Files (Workspace Sidebar)",
+        category: "Search",
         shortcut: "Ctrl+Shift+F",
     },
     CommandSpec {
@@ -1516,6 +1596,78 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Format: Toggle Heading 6 (###### / ======)",
         category: "Format",
         shortcut: "Ctrl+Alt+6",
+    },
+    CommandSpec {
+        id: CommandId::ToggleStickyScroll,
+        title: "View: Toggle Sticky Scroll (Code Scopes & Headings)",
+        category: "View",
+        shortcut: "Alt+Shift+G",
+    },
+    CommandSpec {
+        id: CommandId::ToggleAutoHighlightWord,
+        title: "Editor: Toggle Auto-Highlight Matching Word",
+        category: "Editor",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleRainbowBrackets,
+        title: "Editor: Toggle Rainbow Bracket Pair Colorization",
+        category: "Editor",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::ToggleInlineDiffHunk,
+        title: "Git: Peek Inline Diff Hunk (Stage / Revert)",
+        category: "Git",
+        shortcut: "Alt+F3",
+    },
+    CommandSpec {
+        id: CommandId::OpenSplitDiff,
+        title: "Diff: Open Side-by-Side Split Diff (Git / Disk / Tabs / Clipboard)",
+        category: "Diff",
+        shortcut: "Ctrl+Alt+V",
+    },
+    CommandSpec {
+        id: CommandId::OpenFileTimeline,
+        title: "Timeline: Open Local History & Git File Timeline",
+        category: "Timeline",
+        shortcut: "Alt+Shift+Y",
+    },
+    CommandSpec {
+        id: CommandId::ToggleMinimap,
+        title: "View: Toggle GPU Minimap & Overview Ruler",
+        category: "View",
+        shortcut: "Alt+Shift+N",
+    },
+    CommandSpec {
+        id: CommandId::TogglePigments,
+        title: "Editor: Toggle Universal Inline Color Swatches (Pigments)",
+        category: "Editor",
+        shortcut: "",
+    },
+    CommandSpec {
+        id: CommandId::OpenProjectColorPalette,
+        title: "Colors: Show Project Color Palette (Pigments)",
+        category: "Colors",
+        shortcut: "Alt+Shift+V",
+    },
+    CommandSpec {
+        id: CommandId::OpenMultibuffer,
+        title: "Multibuffer: Open Editable Multi-File View (Search / Git / Diagnostics)",
+        category: "Navigation",
+        shortcut: "Ctrl+Alt+G",
+    },
+    CommandSpec {
+        id: CommandId::PeekDefinition,
+        title: "Peek: Inline Peek Definition",
+        category: "Navigation",
+        shortcut: "Alt+F12",
+    },
+    CommandSpec {
+        id: CommandId::OpenTasksRunner,
+        title: "Tasks: Run Workspace Task or Cursor Runnable (tasks.json)",
+        category: "Tasks",
+        shortcut: "Ctrl+Alt+R",
     },
 ];
 

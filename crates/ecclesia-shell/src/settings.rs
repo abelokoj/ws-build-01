@@ -6,6 +6,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ecclesia_ui::app_icons::AppIconStyle;
+use ecclesia_ui::rail_icons::RailIconPack;
 use serde::{Deserialize, Serialize};
 
 use crate::datetime_insert::{DEFAULT_DATETIME_FORMAT, SavedDateTimePreset};
@@ -51,11 +53,11 @@ pub struct UserSettings {
     pub word_wrap: bool,
     /// Enable offline live spell checking with editor squiggles (`F7`).
     pub spell_check_enabled: bool,
-    /// Render visible whitespace glyphs (`·` and `→`).
+    /// Render visible whitespace glyphs (dots and arrows).
     pub show_whitespaces: bool,
     /// Show gutter line numbers.
     pub show_line_numbers: bool,
-    /// Preferred editor code font family (default `"Maple Mono NF"` — bundled with Regular, Bold,
+    /// Preferred editor code font family (default `"Maple Mono NF"`: bundled with Regular, Bold,
     /// true cursive Italic, and Bold Italic).
     pub editor_font_family: String,
     /// Editor font size in tenths of a point (`90..=280`, default `130` = `13.0pt`).
@@ -105,6 +107,32 @@ pub struct UserSettings {
     pub datetime_use_utc: bool,
     /// User-saved custom Date & Time format presets.
     pub datetime_custom_presets: Vec<SavedDateTimePreset>,
+    /// Pin enclosing code scopes and Markdown/Typst headings at the top of the editor (`Alt+Shift+G`).
+    pub sticky_scroll_enabled: bool,
+    /// Automatically highlight all occurrences of the word or selection under cursor (`highlight-selected`).
+    pub auto_highlight_word_enabled: bool,
+    /// Color-code nested `()`, `[]`, `{}` bracket pairs by depth and glow the active enclosing pair.
+    pub rainbow_brackets_enabled: bool,
+    /// Render the GPU bird's-eye minimap & overview ruler beside the editor (`Alt+Shift+N`).
+    pub minimap_enabled: bool,
+    /// Paint universal inline color swatches (`#hex`, `rgb()`, `hsl()`, `oklch()`, `luma()`) directly in code.
+    pub pigments_enabled: bool,
+    /// Automatically save rolling Local History snapshots on every disk save for the File Timeline.
+    pub local_history_enabled: bool,
+    /// User-configurable Scratch / Home directory where scratch files and persistent Buffer Notes
+    /// are saved (empty string uses `<Documents>/Ecclesia` or `<Home>/Ecclesia`).
+    pub scratch_home_dir: String,
+    /// Hide compiled executables, installer files, and OS junk (`.exe`, `.dll`, `.dat`, `.pdb`,
+    /// `unins000.*`, `Thumbs.db`) in the Explorer sidebar by default.
+    pub explorer_hide_binaries: bool,
+    /// Selected flagship Main Application Icon edition (`"01"` through `"12"`, default `"01"`).
+    pub app_icon_style: String,
+    /// Selected Left Activity Rail SVG icon pack (`"studio_duotone"`, `"precision_blueprint"`,
+    /// or `"sculpted_glyphs"`, default `"studio_duotone"`).
+    pub rail_icon_pack: String,
+    /// When `true`, dynamically recolors left-sidebar, toolbar, and workspace icons whenever the
+    /// active theme preset (`Dracula`, `Material`, `Tokyo Night`, `Catppuccin`, etc.) changes.
+    pub sync_icons_with_theme: bool,
 }
 
 impl Default for UserSettings {
@@ -148,6 +176,17 @@ impl Default for UserSettings {
             datetime_default_format: DEFAULT_DATETIME_FORMAT.to_owned(),
             datetime_use_utc: false,
             datetime_custom_presets: Vec::new(),
+            sticky_scroll_enabled: true,
+            auto_highlight_word_enabled: true,
+            rainbow_brackets_enabled: true,
+            minimap_enabled: true,
+            pigments_enabled: true,
+            local_history_enabled: true,
+            scratch_home_dir: String::new(),
+            explorer_hide_binaries: true,
+            app_icon_style: "01".to_owned(),
+            rail_icon_pack: "studio_duotone".to_owned(),
+            sync_icons_with_theme: false,
         }
     }
 }
@@ -211,6 +250,28 @@ impl UserSettings {
         Self::default()
     }
 
+    /// Loads OS-global user settings, falling back to [`UserSettings::default`].
+    #[must_use]
+    pub fn load_global() -> Self {
+        Self::global_file_path()
+            .and_then(|p| Self::load_from_path(&p))
+            .unwrap_or_default()
+    }
+
+    /// Resolves the user's configured Scratch / Home directory (expanding leading `~/`),
+    /// falling back to [`default_scratch_home_dir`] when unset or pointing at an app install dir.
+    #[must_use]
+    pub fn resolved_scratch_home_dir(&self) -> PathBuf {
+        let trimmed = self.scratch_home_dir.trim();
+        if !trimmed.is_empty() {
+            let expanded = expand_tilde_path(trimmed);
+            if !is_app_install_directory(&expanded) {
+                return expanded;
+            }
+        }
+        default_scratch_home_dir()
+    }
+
     /// Atomically saves user settings to `workspace_root/.ecclesia/settings.json`.
     pub fn save(&self, workspace_root: &Path) -> std::io::Result<()> {
         self.save_to_path(&Self::file_path(workspace_root))
@@ -257,6 +318,18 @@ impl UserSettings {
     pub fn clamped_typst_icon_size(&self) -> u16 {
         self.typst_icon_size_px
             .clamp(TYPST_ICON_SIZE_MIN, TYPST_ICON_SIZE_MAX)
+    }
+
+    /// Parses [`Self::app_icon_style`] into a flagship [`AppIconStyle`], defaulting to `#01`.
+    #[must_use]
+    pub fn parsed_app_icon_style(&self) -> AppIconStyle {
+        AppIconStyle::from_id(&self.app_icon_style).unwrap_or_default()
+    }
+
+    /// Parses [`Self::rail_icon_pack`] into a [`RailIconPack`], defaulting to [`RailIconPack::StudioDuotone`].
+    #[must_use]
+    pub fn parsed_rail_icon_pack(&self) -> RailIconPack {
+        RailIconPack::from_id(&self.rail_icon_pack).unwrap_or_default()
     }
 
     /// Builds an [`ecclesia_typst::MathConcealConfig`] from the user's persisted Typst math
@@ -318,14 +391,93 @@ pub struct SavedSessionTab {
     pub preview_open: bool,
 }
 
+/// Returns the default OS user Scratch / Home directory (`<Documents>/Ecclesia`, falling back to
+/// `<Home>/Ecclesia` or `<Temp>/Ecclesia`) where scratch files and persistent Buffer Notes live.
+#[must_use]
+pub fn default_scratch_home_dir() -> PathBuf {
+    if let Some(docs) = dirs::document_dir() {
+        return docs.join("Ecclesia");
+    }
+    if let Some(home) = dirs::home_dir() {
+        return home.join("Ecclesia");
+    }
+    std::env::temp_dir().join("Ecclesia")
+}
+
+/// Expands a leading `~` or `~/` / `~\` against [`dirs::home_dir`].
+#[must_use]
+pub fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Returns `true` when `dir` is Ecclesia Editor's own application installation directory (such as
+/// `AppData\Local\Programs\Ecclesia Editor` or `Program Files\Ecclesia Editor`) or a protected OS
+/// binary directory (`Windows\System32`), so startup never accidentally opens `ecclesia-editor.exe`
+/// and `unins000.exe` as the user's workspace.
+#[must_use]
+pub fn is_app_install_directory(dir: &Path) -> bool {
+    if dir.join("Cargo.toml").is_file() || dir.join(".git").exists() {
+        return false;
+    }
+
+    if dir.join("unins000.exe").is_file()
+        || dir.join("unins000.dat").is_file()
+        || dir.join("ecclesia-editor.exe").is_file()
+    {
+        return true;
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let norm = |p: &Path| {
+            let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let s = c.to_string_lossy().replace('\\', "/");
+            let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_owned()
+            }
+        };
+        if norm(dir) == norm(exe_dir) {
+            return true;
+        }
+    }
+
+    let lower = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    lower.ends_with("/windows/system32")
+        || lower.ends_with("/windows/syswow64")
+        || lower.ends_with("/program files")
+        || lower.ends_with("/program files (x86)")
+        || lower.ends_with("/programs/ecclesia editor")
+}
+
 /// Global last-session state stored in the user's OS configuration directory
 /// (`%APPDATA%\EcclesiaEditor\last_session.json` on Windows,
 /// `~/.config/EcclesiaEditor/last_session.json` on Linux,
 /// `~/Library/Application Support/EcclesiaEditor/last_session.json` on macOS).
 ///
-/// Captures the full workbench state before the app is closed — open workspace folder, all open
+/// Captures the full workbench state before the app is closed: open workspace folder, all open
 /// disk-backed document tabs, active tab, caret positions, sidebar panel, preview open/zoom/dark
-/// mode, editor font size, and panel toggles — so Ecclesia Editor resumes right where you left off.
+/// mode, editor font size, and panel toggles so Ecclesia Editor resumes right where you left off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LastSessionState {
@@ -428,7 +580,7 @@ impl LastSessionState {
         }
         self.last_workspace_root
             .as_ref()
-            .filter(|dir| dir.is_dir())
+            .filter(|dir| dir.is_dir() && !is_app_install_directory(dir))
             .cloned()
     }
 
@@ -475,7 +627,7 @@ impl LastSessionState {
     #[must_use]
     pub fn summary_label(&self) -> String {
         if !self.remember_last_session {
-            return "Disabled — Ecclesia will start fresh on next launch".to_owned();
+            return "Disabled: Ecclesia will start fresh on next launch".to_owned();
         }
         let ws_name = self.last_workspace_root.as_ref().map(|p| {
             p.file_name()
@@ -498,11 +650,11 @@ impl LastSessionState {
             }
         });
         match (ws_name, doc_name) {
-            (Some(ws), Some(doc)) => format!("Saved state: {ws} · {doc}"),
+            (Some(ws), Some(doc)) => format!("Saved state: {ws} | {doc}"),
             (Some(ws), None) => format!("Saved workspace: {ws}"),
             (None, Some(doc)) => format!("Saved state: {doc}"),
             (None, None) => {
-                "Enabled — your workspace, open tabs, and layout will be restored on next launch"
+                "Enabled: your workspace, open tabs, and layout will be restored on next launch"
                     .to_owned()
             }
         }
@@ -560,12 +712,28 @@ mod tests {
             datetime_use_utc: true,
             datetime_custom_presets: vec![SavedDateTimePreset {
                 label: "Weekly Standup".to_owned(),
-                pattern: "[Week] WW · YYYY-MM-DD".to_owned(),
+                pattern: "[Week] WW | YYYY-MM-DD".to_owned(),
             }],
+            sticky_scroll_enabled: false,
+            auto_highlight_word_enabled: false,
+            rainbow_brackets_enabled: false,
+            minimap_enabled: false,
+            pigments_enabled: false,
+            local_history_enabled: false,
+            scratch_home_dir: r"C:\Users\demo\Documents\MyScratch".to_owned(),
+            explorer_hide_binaries: false,
+            app_icon_style: "08".to_owned(),
+            rail_icon_pack: "precision_blueprint".to_owned(),
+            sync_icons_with_theme: true,
         };
         settings.save(&dir).expect("save settings");
         let loaded = UserSettings::load(&dir);
         assert_eq!(loaded, settings);
+        assert_eq!(loaded.parsed_app_icon_style(), AppIconStyle::Icon08);
+        assert_eq!(
+            loaded.parsed_rail_icon_pack(),
+            RailIconPack::PrecisionBlueprint
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -588,6 +756,10 @@ mod tests {
         assert!(parsed.typst_smooth_scrolling);
         assert_eq!(parsed.typst_on_paste_dir, "$root/assets");
         assert!(parsed.remember_last_session);
+        assert_eq!(parsed.app_icon_style, "01");
+        assert_eq!(parsed.rail_icon_pack, "studio_duotone");
+        assert_eq!(parsed.parsed_app_icon_style(), AppIconStyle::Icon01);
+        assert_eq!(parsed.parsed_rail_icon_pack(), RailIconPack::StudioDuotone);
     }
 
     #[test]
@@ -699,5 +871,52 @@ mod tests {
         assert_eq!(defaults.editor_font_size_x10, 130);
         assert!((defaults.clamped_editor_font_size_pt() - 13.0).abs() < 0.01);
         assert_eq!(defaults.input_profile, "vscode");
+        assert!(defaults.explorer_hide_binaries);
+        assert!(defaults.scratch_home_dir.is_empty());
+        assert_eq!(defaults.app_icon_style, "01");
+        assert_eq!(defaults.rail_icon_pack, "studio_duotone");
+
+        let invalid = UserSettings {
+            app_icon_style: "unknown".to_owned(),
+            rail_icon_pack: "unknown".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(invalid.parsed_app_icon_style(), AppIconStyle::Icon01);
+        assert_eq!(invalid.parsed_rail_icon_pack(), RailIconPack::StudioDuotone);
+    }
+
+    #[test]
+    fn install_directory_guard_rejects_app_binaries_and_allows_user_workspaces() {
+        let base = std::env::temp_dir().join(format!(
+            "ecclesia_install_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let fake_install = base.join("Ecclesia Editor");
+        fs::create_dir_all(&fake_install).expect("create fake install dir");
+        fs::write(fake_install.join("ecclesia-editor.exe"), b"MZ").expect("write exe");
+        fs::write(fake_install.join("unins000.exe"), b"MZ").expect("write unins");
+        assert!(
+            is_app_install_directory(&fake_install),
+            "installed app dir with ecclesia-editor.exe & unins000.exe must be detected"
+        );
+
+        let user_ws = base.join("MyNotes");
+        fs::create_dir_all(&user_ws).expect("create user dir");
+        fs::write(user_ws.join("paper.typ"), "= Notes").expect("write note");
+        assert!(
+            !is_app_install_directory(&user_ws),
+            "normal user workspace must never be treated as install dir"
+        );
+
+        let mut s = UserSettings {
+            scratch_home_dir: fake_install.display().to_string(),
+            ..Default::default()
+        };
+        assert_ne!(s.resolved_scratch_home_dir(), fake_install);
+        s.scratch_home_dir = user_ws.display().to_string();
+        assert_eq!(s.resolved_scratch_home_dir(), user_ws);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

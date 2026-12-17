@@ -268,24 +268,114 @@ impl SpellChecker {
             .collect()
     }
 
-    /// Scans `text` and returns up to `max_issues` misspelled words with exact UTF-16 ranges and
-    /// ranked replacement suggestions.
+    /// Returns `true` when `word` is valid English, in the user/session dictionary, OR a known
+    /// keyword/builtin/unit for the active document `language` (e.g. `python`, `rust`, `typst`,
+    /// `javascript`, `typescript`, `css`, `html`, `c`, `cpp`, `go`, `java`, `bash`, `sql`, `latex`).
     #[must_use]
-    pub fn check_text(&self, text: &str, max_issues: usize) -> Vec<SpellIssue> {
+    pub fn is_correct_for_language(&self, word: &str, language: &str) -> bool {
+        if self.is_correct(word) {
+            return true;
+        }
+        let lower = normalize_word(word);
+        if lower.is_empty() {
+            return true;
+        }
+        is_language_keyword_or_builtin(language, &lower)
+    }
+
+    /// Scans `text` using language- and syntax-aware rules so filetype keywords, builtins,
+    /// shebangs, file paths, numeric/CSS/Typst units (`0.6em`, `9pt`, `4mm`), Typst commands &
+    /// labels (`#let`, `@cite`, `<label>`), Markdown code fences/spans, and short code identifiers
+    /// are never falsely flagged as misspellings — while genuine typos in prose, comments, and
+    /// docstrings are caught with ranked suggestions.
+    #[must_use]
+    pub fn check_text_for_language(
+        &self,
+        text: &str,
+        language: &str,
+        max_issues: usize,
+    ) -> Vec<SpellIssue> {
         if max_issues == 0 || text.is_empty() {
             return Vec::new();
         }
+        let lang = language.trim().to_ascii_lowercase();
+        let is_code = is_source_code_language(&lang);
+        let is_typst = matches!(lang.as_str(), "typst" | "typ");
+        let is_markdown = matches!(lang.as_str(), "markdown" | "md" | "mdx" | "gfm");
+        let is_python = matches!(lang.as_str(), "python" | "py" | "pyi" | "pyw");
+
         let mut issues = Vec::new();
         let mut suggestion_cache: HashMap<String, Vec<String>> = HashMap::new();
+        let mut in_code_fence = false;
+        let mut fence_char = '`';
+        let mut in_py_triple_quote: Option<&'static str> = None;
+        let mut in_block_comment = false;
 
         let mut line_start_byte = 0_usize;
         for (line_idx, raw_line) in text.split('\n').enumerate() {
             let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            for tok in tokenize_prose_words(line_str) {
+            let trimmed = line_str.trim_start();
+
+            // 1. Always skip shebang lines (`#!/usr/bin/env python3`, `#!/bin/bash`).
+            if line_idx == 0 && trimmed.starts_with("#!") {
+                line_start_byte = line_start_byte.saturating_add(raw_line.len() + 1);
+                continue;
+            }
+
+            // 2. Skip fenced code blocks in Markdown & Typst (` ``` ` or `~~~`).
+            if (is_markdown || is_typst)
+                && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))
+            {
+                let fc = trimmed.chars().next().unwrap_or('`');
+                if !in_code_fence {
+                    in_code_fence = true;
+                    fence_char = fc;
+                } else if fc == fence_char {
+                    in_code_fence = false;
+                }
+                line_start_byte = line_start_byte.saturating_add(raw_line.len() + 1);
+                continue;
+            }
+            if in_code_fence {
+                line_start_byte = line_start_byte.saturating_add(raw_line.len() + 1);
+                continue;
+            }
+
+            // 3. Compute prose-vs-code context spans on this line for source code files so we
+            //    accurately distinguish comments/docstrings from raw code identifiers.
+            let line_prose_ranges = if is_code {
+                extract_code_comment_and_docstring_ranges(
+                    line_str,
+                    is_python,
+                    &mut in_py_triple_quote,
+                    &mut in_block_comment,
+                )
+            } else {
+                Vec::new()
+            };
+
+            for tok in tokenize_prose_words_syntax_aware(line_str, is_typst, is_markdown) {
                 if issues.len() >= max_issues {
                     return issues;
                 }
-                if self.is_correct(tok.text) {
+                let in_prose_region = !is_code
+                    || line_prose_ranges
+                        .iter()
+                        .any(|r| tok.byte_start >= r.start && tok.byte_end <= r.end);
+
+                // In source code files, only spell-check prose regions (comments & docstrings)
+                // so arbitrary function/variable/module identifiers (`def calc`, `seq`, `int`,
+                // `fn my_helper`) never trigger noisy false-positive squiggles.
+                if is_code && !in_prose_region {
+                    continue;
+                }
+                // In Typst code/markup lines (`#let img_linkedin1 = ...`), skip underscore/digit
+                // bound identifier tokens so variable names never trigger prose squiggles.
+                if is_typst && tok.attached_to_ident_punct {
+                    continue;
+                }
+
+                if self.is_correct_for_language(tok.text, &lang) {
                     continue;
                 }
                 let lower = normalize_word(tok.text);
@@ -309,6 +399,13 @@ impl SpellChecker {
         }
 
         issues
+    }
+
+    /// Scans `text` and returns up to `max_issues` misspelled words with exact UTF-16 ranges and
+    /// ranked replacement suggestions.
+    #[must_use]
+    pub fn check_text(&self, text: &str, max_issues: usize) -> Vec<SpellIssue> {
+        self.check_text_for_language(text, "plaintext", max_issues)
     }
 
     /// Finds the word under `(line, col_utf16)` in `text` (used for right-click context menus).
@@ -344,11 +441,21 @@ struct LineWord<'a> {
     byte_end: usize,
     start_col_utf16: u32,
     end_col_utf16: u32,
+    attached_to_ident_punct: bool,
+}
+
+fn tokenize_prose_words(line: &str) -> Vec<LineWord<'_>> {
+    tokenize_prose_words_syntax_aware(line, false, false)
 }
 
 /// Extracts spell-checkable English/prose tokens from a single line, skipping URLs, emails,
-/// hex color codes, and splitting `camelCase` / `snake_case` identifiers cleanly.
-fn tokenize_prose_words(line: &str) -> Vec<LineWord<'_>> {
+/// file paths, hex color codes, numeric-unit suffixes (`0.6em`, `9pt`, `4mm`), inline backtick
+/// code spans, Typst `#commands`/`@citations`/`<labels>`, and splitting `camelCase` cleanly.
+fn tokenize_prose_words_syntax_aware(
+    line: &str,
+    is_typst: bool,
+    is_markdown: bool,
+) -> Vec<LineWord<'_>> {
     let mut out = Vec::new();
     let bytes = line.as_bytes();
     let mut i = 0_usize;
@@ -360,14 +467,87 @@ fn tokenize_prose_words(line: &str) -> Vec<LineWord<'_>> {
             break;
         };
 
-        // Skip URLs (`http://...`, `https://...`, `file://...`) and email addresses.
+        // Skip inline backtick code spans (`` `foo_bar` ``) in Markdown and Typst.
+        if (is_markdown || is_typst) && ch == '`' {
+            let tick_count = rest.bytes().take_while(|&b| b == b'`').count();
+            utf16_col = utf16_col.saturating_add(tick_count as u32);
+            i += tick_count;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let close_ticks = line[i..].bytes().take_while(|&b| b == b'`').count();
+                    utf16_col = utf16_col.saturating_add(close_ticks as u32);
+                    i += close_ticks;
+                    if close_ticks == tick_count {
+                        closed = true;
+                        break;
+                    }
+                    continue;
+                }
+                let c = line[i..].chars().next().unwrap_or(' ');
+                utf16_col = utf16_col.saturating_add(c.len_utf16() as u32);
+                i += c.len_utf8();
+            }
+            if !closed {
+                break;
+            }
+            continue;
+        }
+
+        // Skip Typst `#command` / `@citation` / `<label>` tokens so markup syntax is never flagged.
+        if is_typst && matches!(ch, '#' | '@' | '<') {
+            if ch == '<' {
+                if let Some(close_rel) = rest[1..].find('>') {
+                    let inner = &rest[1..1 + close_rel];
+                    if !inner.is_empty()
+                        && inner.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.')
+                        })
+                    {
+                        let span_len = close_rel + 2;
+                        utf16_col = utf16_col.saturating_add(span_len as u32);
+                        i += span_len;
+                        continue;
+                    }
+                }
+            } else {
+                let mut advance = 1_usize;
+                while i + advance < bytes.len()
+                    && (bytes[i + advance].is_ascii_alphanumeric()
+                        || matches!(bytes[i + advance], b'-' | b'_' | b'.'))
+                {
+                    advance += 1;
+                }
+                if advance > 1 {
+                    utf16_col = utf16_col.saturating_add(advance as u32);
+                    i += advance;
+                    continue;
+                }
+            }
+        }
+
+        // Skip URLs (`http://...`, `https://...`, `file://...`) and filesystem paths (`/usr/bin/...`, `image_files/icon.svg`).
         if rest.starts_with("http://")
             || rest.starts_with("https://")
             || rest.starts_with("file://")
+            || (ch == '/' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric())
         {
             while i < bytes.len() {
                 let c = line[i..].chars().next().unwrap_or(' ');
-                if c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'') {
+                if c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | ',' | ';') {
+                    break;
+                }
+                utf16_col = utf16_col.saturating_add(c.len_utf16() as u32);
+                i += c.len_utf8();
+            }
+            continue;
+        }
+
+        // Skip relative file paths containing `/` or `\` followed by an extension (e.g. `image_files/linked_in3.svg`).
+        if (ch.is_ascii_alphanumeric() || ch == '.') && looks_like_file_path_token(rest) {
+            while i < bytes.len() {
+                let c = line[i..].chars().next().unwrap_or(' ');
+                if c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | ',' | ';') {
                     break;
                 }
                 utf16_col = utf16_col.saturating_add(c.len_utf16() as u32);
@@ -377,7 +557,9 @@ fn tokenize_prose_words(line: &str) -> Vec<LineWord<'_>> {
         }
 
         // Skip hex literals like `#282A36` or `0xFF00AA`.
-        if (ch == '#' && rest[1..].chars().take(6).all(|c| c.is_ascii_hexdigit()))
+        if (ch == '#'
+            && rest.len() >= 4
+            && rest[1..].chars().take(6).all(|c| c.is_ascii_hexdigit()))
             || rest.starts_with("0x")
             || rest.starts_with("0X")
         {
@@ -423,16 +605,26 @@ fn tokenize_prose_words(line: &str) -> Vec<LineWord<'_>> {
                 }
             }
 
+            // Skip numeric/unit suffixes immediately following a digit (`0pt`, `0.6em`, `9pt`, `4mm`, `10u32`, `12px`).
+            let preceded_by_digit = start_byte > 0 && bytes[start_byte - 1].is_ascii_digit();
+            // Skip tokens attached to digits or underscores (`img_linkedin1`, `linked_in3`).
+            let attached_to_ident_punct = (start_byte > 0
+                && matches!(bytes[start_byte - 1], b'_' | b'0'..=b'9'))
+                || bytes
+                    .get(i)
+                    .copied()
+                    .is_some_and(|b| matches!(b, b'_' | b'0'..=b'9'));
             // Skip email local/domain parts (preceded or followed by `@`).
             let followed_by_at = bytes.get(i).copied() == Some(b'@');
             let preceded_by_at = start_byte > 0 && bytes[start_byte - 1] == b'@';
-            if !followed_by_at && !preceded_by_at {
+            if !preceded_by_digit && !followed_by_at && !preceded_by_at {
                 out.push(LineWord {
                     text: &line[start_byte..i],
                     byte_start: start_byte,
                     byte_end: i,
                     start_col_utf16: start_col,
                     end_col_utf16: utf16_col,
+                    attached_to_ident_punct,
                 });
             }
             continue;
@@ -444,6 +636,1114 @@ fn tokenize_prose_words(line: &str) -> Vec<LineWord<'_>> {
 
     out
 }
+
+fn looks_like_file_path_token(rest: &str) -> bool {
+    let mut end = 0_usize;
+    let bytes = rest.as_bytes();
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_whitespace() || matches!(b, b')' | b']' | b'>' | b'"' | b'\'' | b',' | b';') {
+            break;
+        }
+        end += 1;
+    }
+    let tok = &rest[..end];
+    if tok.len() < 4 {
+        return false;
+    }
+    let has_sep = tok.contains('/') || tok.contains('\\');
+    let has_ext = tok.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "svg"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "pdf"
+                    | "typ"
+                    | "md"
+                    | "rs"
+                    | "py"
+                    | "js"
+                    | "ts"
+                    | "tsx"
+                    | "jsx"
+                    | "css"
+                    | "scss"
+                    | "html"
+                    | "json"
+                    | "toml"
+                    | "yaml"
+                    | "yml"
+                    | "txt"
+                    | "bib"
+                    | "csl"
+                    | "ttf"
+                    | "otf"
+                    | "woff2"
+                    | "exe"
+                    | "dll"
+            )
+    });
+    has_sep && (has_ext || tok.starts_with("./") || tok.starts_with("../") || tok.contains(":\\"))
+        || (has_ext && (tok.contains('_') || tok.contains('-')))
+}
+
+fn is_source_code_language(lang: &str) -> bool {
+    !matches!(
+        lang,
+        "" | "plaintext"
+            | "text"
+            | "txt"
+            | "markdown"
+            | "md"
+            | "mdx"
+            | "gfm"
+            | "typst"
+            | "typ"
+            | "latex"
+            | "tex"
+    )
+}
+
+fn extract_code_comment_and_docstring_ranges(
+    line: &str,
+    is_python: bool,
+    in_py_triple_quote: &mut Option<&'static str>,
+    in_block_comment: &mut bool,
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+
+    if let Some(delim) = *in_py_triple_quote {
+        if let Some(close_pos) = line.find(delim) {
+            ranges.push(0..close_pos);
+            *in_py_triple_quote = None;
+            i = close_pos + 3;
+        } else {
+            ranges.push(0..len);
+            return ranges;
+        }
+    }
+
+    if *in_block_comment {
+        if let Some(close_pos) = line.find("*/") {
+            ranges.push(0..close_pos);
+            *in_block_comment = false;
+            i = close_pos + 2;
+        } else {
+            ranges.push(0..len);
+            return ranges;
+        }
+    }
+
+    while i < len {
+        let rest = &line[i..];
+        if is_python {
+            if rest.starts_with("\"\"\"") || rest.starts_with("'''") {
+                let delim: &'static str = if rest.starts_with("\"\"\"") {
+                    "\"\"\""
+                } else {
+                    "'''"
+                };
+                let body_start = i + 3;
+                if let Some(rel_end) = line[body_start..].find(delim) {
+                    ranges.push(body_start..body_start + rel_end);
+                    i = body_start + rel_end + 3;
+                    continue;
+                }
+                ranges.push(body_start..len);
+                *in_py_triple_quote = Some(delim);
+                break;
+            }
+            if bytes[i] == b'#' {
+                ranges.push(i + 1..len);
+                break;
+            }
+        } else {
+            if rest.starts_with("//") {
+                ranges.push(i + 2..len);
+                break;
+            }
+            if rest.starts_with("/*") {
+                let body_start = i + 2;
+                if let Some(rel_end) = line[body_start..].find("*/") {
+                    ranges.push(body_start..body_start + rel_end);
+                    i = body_start + rel_end + 2;
+                    continue;
+                }
+                ranges.push(body_start..len);
+                *in_block_comment = true;
+                break;
+            }
+        }
+
+        // Skip single-line string literals so `//` or `#` inside strings does not start a comment.
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    ranges
+}
+
+/// Returns `true` when `lower` is a recognized keyword, builtin type, standard library module,
+/// unit, or technical identifier for `language` (plus universal programming/markup keywords).
+#[must_use]
+pub fn is_language_keyword_or_builtin(language: &str, lower: &str) -> bool {
+    if UNIVERSAL_CODE_KEYWORDS.contains(lower) {
+        return true;
+    }
+    match language.trim().to_ascii_lowercase().as_str() {
+        "python" | "py" | "pyi" | "pyw" => PYTHON_KEYWORDS.contains(lower),
+        "rust" | "rs" => RUST_KEYWORDS.contains(lower),
+        "javascript" | "js" | "typescript" | "ts" | "jsx" | "tsx" | "mjs" | "cjs" => {
+            JS_TS_KEYWORDS.contains(lower)
+        }
+        "typst" | "typ" => TYPST_KEYWORDS.contains(lower),
+        "css" | "scss" | "sass" | "less" | "html" | "htm" | "xml" | "svg" => {
+            WEB_KEYWORDS.contains(lower)
+        }
+        "c" | "cpp" | "c++" | "cxx" | "cc" | "h" | "hpp" | "go" | "golang" | "java" | "csharp"
+        | "cs" | "kotlin" | "kt" | "swift" | "zig" | "bash" | "sh" | "zsh" | "powershell"
+        | "ps1" | "sql" | "toml" | "yaml" | "yml" | "json" | "latex" | "tex" => {
+            SYSTEMS_AND_SCRIPT_KEYWORDS.contains(lower)
+        }
+        _ => false,
+    }
+}
+
+static UNIVERSAL_CODE_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        // Common cross-language keywords, types, units & CS terms
+        "def",
+        "elif",
+        "del",
+        "fn",
+        "pub",
+        "mut",
+        "impl",
+        "struct",
+        "enum",
+        "trait",
+        "mod",
+        "crate",
+        "dyn",
+        "async",
+        "await",
+        "const",
+        "var",
+        "let",
+        "val",
+        "int",
+        "uint",
+        "str",
+        "bool",
+        "char",
+        "usize",
+        "isize",
+        "float",
+        "vec",
+        "dict",
+        "tuple",
+        "ptr",
+        "ref",
+        "cls",
+        "args",
+        "kwargs",
+        "argc",
+        "argv",
+        "nil",
+        "null",
+        "nan",
+        "inf",
+        "eof",
+        "eol",
+        "crlf",
+        "lf",
+        "stdin",
+        "stdout",
+        "stderr",
+        "println",
+        "eprintln",
+        "printf",
+        "sprintf",
+        "fprintf",
+        "fmt",
+        "dbg",
+        "todo",
+        "fixme",
+        "hack",
+        "xxx",
+        "iter",
+        "idx",
+        "len",
+        "seq",
+        "num",
+        "cnt",
+        "cfg",
+        "ctx",
+        "buf",
+        "src",
+        "dst",
+        "tmp",
+        "usr",
+        "env",
+        "bin",
+        "etc",
+        "opt",
+        "lib",
+        "err",
+        "res",
+        "ret",
+        "req",
+        "resp",
+        "mem",
+        "cpu",
+        "gpu",
+        "ram",
+        "rom",
+        "api",
+        "sdk",
+        "cli",
+        "gui",
+        "tui",
+        "ide",
+        "lsp",
+        "dap",
+        "ast",
+        "jit",
+        "aot",
+        "wasm",
+        "ffi",
+        "abi",
+        "ipc",
+        "rpc",
+        "tcp",
+        "udp",
+        "dns",
+        "tls",
+        "ssl",
+        "ssh",
+        "http",
+        "https",
+        "url",
+        "uri",
+        "json",
+        "yaml",
+        "toml",
+        "xml",
+        "html",
+        "css",
+        "scss",
+        "svg",
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "webp",
+        "pdf",
+        "ttf",
+        "otf",
+        "utf",
+        "ascii",
+        "posix",
+        "ansi",
+        "regex",
+        "glob",
+        "cron",
+        "semver",
+        "uuid",
+        "ulid",
+        "sha",
+        "crc",
+        "hmac",
+        "aes",
+        "rsa",
+        "jwt",
+        "oauth",
+        "cors",
+        "sql",
+        "sqlite",
+        "fts",
+        "wal",
+        "mvcc",
+        "rgb",
+        "rgba",
+        "hsl",
+        "hsla",
+        "oklch",
+        "oklab",
+        "cmyk",
+        "luma",
+        "px",
+        "em",
+        "rem",
+        "pt",
+        "mm",
+        "cm",
+        "vh",
+        "vw",
+        "ch",
+        "fr",
+        "deg",
+        "rad",
+        "dpi",
+        "ppi",
+        "ms",
+        "fibonacci",
+        "pygments",
+        "typst",
+        "tinymist",
+        "bibtex",
+        "hayagriva",
+        "katex",
+        "latex",
+        "tikz",
+        "beamer",
+        "ecclesia",
+        "neovim",
+        "nvim",
+        "vim",
+        "vscode",
+        "zed",
+        "git",
+        "github",
+        "gitlab",
+        "cargo",
+        "rustc",
+        "rustfmt",
+        "clippy",
+        "serde",
+        "tokio",
+        "rayon",
+        "chrono",
+        "numpy",
+        "scipy",
+        "pandas",
+        "pytest",
+        "matplotlib",
+        "sklearn",
+        "pytorch",
+        "tensorflow",
+        "fastapi",
+        "pydantic",
+        "webpack",
+        "vite",
+        "eslint",
+        "prettier",
+        "biome",
+        "tsconfig",
+        "dockerfile",
+        "makefile",
+        "cmake",
+        "gradle",
+        "winget",
+        "powershell",
+        "pwsh",
+        "bashrc",
+        "zshrc",
+        "dotfiles",
+    ]
+    .into_iter()
+    .collect()
+});
+
+static PYTHON_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "def",
+        "elif",
+        "del",
+        "lambda",
+        "nonlocal",
+        "pass",
+        "yield",
+        "isinstance",
+        "issubclass",
+        "getattr",
+        "setattr",
+        "hasattr",
+        "delattr",
+        "staticmethod",
+        "classmethod",
+        "dataclass",
+        "dataclasses",
+        "frozenset",
+        "bytearray",
+        "memoryview",
+        "enumerate",
+        "itertools",
+        "functools",
+        "collections",
+        "pathlib",
+        "typing",
+        "asyncio",
+        "aiohttp",
+        "repr",
+        "chr",
+        "ord",
+        "divmod",
+        "pow",
+        "callable",
+        "vars",
+        "dir",
+        "hex",
+        "oct",
+        "bin",
+        "sys",
+        "os",
+        "subprocess",
+        "shutil",
+        "tempfile",
+        "argparse",
+        "logging",
+        "unittest",
+        "venv",
+        "pip",
+        "pyproject",
+        "setuptools",
+        "cython",
+        "mypy",
+        "ruff",
+        "pylint",
+        "flake",
+        "ipython",
+        "jupyter",
+        "notebook",
+        "ndarray",
+        "dataframe",
+        "pyplot",
+        "tqdm",
+        "uvicorn",
+        "gunicorn",
+        "flask",
+        "django",
+        "sqlalchemy",
+        "alembic",
+        "celery",
+        "redis",
+        "pyyaml",
+        "orjson",
+    ]
+    .into_iter()
+    .collect()
+});
+
+static RUST_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "fn",
+        "pub",
+        "mut",
+        "impl",
+        "struct",
+        "enum",
+        "trait",
+        "mod",
+        "crate",
+        "dyn",
+        "unsafe",
+        "extern",
+        "ref",
+        "usize",
+        "isize",
+        "str",
+        "vec",
+        "arc",
+        "rc",
+        "cow",
+        "pin",
+        "box",
+        "fmt",
+        "dbg",
+        "println",
+        "eprintln",
+        "eprint",
+        "writeln",
+        "panic",
+        "unimplemented",
+        "unreachable",
+        "cfg",
+        "derive",
+        "allow",
+        "deny",
+        "warn",
+        "forbid",
+        "deref",
+        "ord",
+        "cmp",
+        "std",
+        "core",
+        "alloc",
+        "fs",
+        "io",
+        "sync",
+        "ops",
+        "net",
+        "cstr",
+        "osstr",
+        "pathbuf",
+        "hashmap",
+        "hashset",
+        "btreemap",
+        "btreeset",
+        "vecdeque",
+        "refcell",
+        "rwlock",
+        "mutex",
+        "mpsc",
+        "oncecell",
+        "lazylock",
+        "phantomdata",
+        "unwrap",
+        "ok",
+        "some",
+        "none",
+        "repr",
+        "inline",
+        "cold",
+        "bench",
+        "proptest",
+        "criterion",
+        "thiserror",
+        "anyhow",
+        "clap",
+        "tracing",
+        "axum",
+        "actix",
+        "hyper",
+        "reqwest",
+        "tonic",
+        "prost",
+        "sqlx",
+        "diesel",
+        "rusqlite",
+        "wgpu",
+        "winit",
+        "egui",
+        "gpui",
+        "nsh",
+        "ropey",
+        "skia",
+        "vello",
+        "taffy",
+        "parley",
+    ]
+    .into_iter()
+    .collect()
+});
+
+static JS_TS_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "typeof",
+        "instanceof",
+        "readonly",
+        "keyof",
+        "infer",
+        "never",
+        "unknown",
+        "bigint",
+        "undefined",
+        "console",
+        "jsx",
+        "tsx",
+        "dom",
+        "xhr",
+        "npm",
+        "npx",
+        "pnpm",
+        "yarn",
+        "bun",
+        "deno",
+        "dist",
+        "props",
+        "memo",
+        "usestate",
+        "useeffect",
+        "usememo",
+        "usecallback",
+        "useref",
+        "usecontext",
+        "reducer",
+        "arraybuffer",
+        "regexp",
+        "stringify",
+        "parseint",
+        "parsefloat",
+        "isnan",
+        "isfinite",
+        "settimeout",
+        "setinterval",
+        "cleartimeout",
+        "clearinterval",
+        "addeventlistener",
+        "queryselector",
+        "innerhtml",
+        "classname",
+        "href",
+        "aria",
+        "div",
+        "span",
+        "nav",
+        "ul",
+        "ol",
+        "li",
+        "tr",
+        "td",
+        "th",
+        "tbody",
+        "thead",
+        "img",
+        "iframe",
+        "textarea",
+        "fieldset",
+        "figcaption",
+        "blockquote",
+        "pre",
+        "kbd",
+        "abbr",
+        "nextjs",
+        "nuxt",
+        "svelte",
+        "sveltekit",
+        "remix",
+        "astro",
+        "tailwind",
+        "tailwindcss",
+        "prisma",
+        "drizzle",
+        "trpc",
+        "zod",
+        "vitest",
+        "jest",
+        "playwright",
+        "cypress",
+        "storybook",
+    ]
+    .into_iter()
+    .collect()
+});
+
+static TYPST_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "set",
+        "show",
+        "let",
+        "import",
+        "include",
+        "none",
+        "auto",
+        "rgb",
+        "luma",
+        "cmyk",
+        "oklab",
+        "oklch",
+        "hsl",
+        "hsv",
+        "inset",
+        "outset",
+        "radius",
+        "baseline",
+        "spacing",
+        "leading",
+        "tracking",
+        "kerning",
+        "ligatures",
+        "hyphens",
+        "hyphenate",
+        "linebreak",
+        "pagebreak",
+        "colbreak",
+        "parbreak",
+        "par",
+        "hline",
+        "vline",
+        "pad",
+        "rect",
+        "ellipse",
+        "polygon",
+        "footnote",
+        "cite",
+        "bibliography",
+        "emph",
+        "smallcaps",
+        "numbering",
+        "selector",
+        "repr",
+        "eval",
+        "datetime",
+        "duration",
+        "sys",
+        "inputs",
+        "std",
+        "calc",
+        "sym",
+        "lorem",
+        "mat",
+        "frac",
+        "sqrt",
+        "lim",
+        "sin",
+        "cos",
+        "tan",
+        "log",
+        "ln",
+        "exp",
+        "dif",
+        "infty",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "epsilon",
+        "zeta",
+        "eta",
+        "theta",
+        "iota",
+        "kappa",
+        "lambda",
+        "mu",
+        "nu",
+        "xi",
+        "omicron",
+        "pi",
+        "rho",
+        "sigma",
+        "tau",
+        "upsilon",
+        "phi",
+        "chi",
+        "psi",
+        "omega",
+        "nabla",
+        "partial",
+        "forall",
+        "exists",
+        "approx",
+        "equiv",
+        "neq",
+        "leq",
+        "geq",
+        "pm",
+        "mp",
+        "cdot",
+        "ldots",
+        "cdots",
+        "vdots",
+        "ddots",
+        "upright",
+        "serif",
+        "sans",
+        "mono",
+        "cal",
+        "frak",
+        "bb",
+        "scr",
+        "lr",
+        "abs",
+        "norm",
+        "binom",
+        "op",
+        "gutter",
+        "supplement",
+        "outlined",
+        "bookmarked",
+        "clearance",
+        "indent",
+        "ascent",
+        "descent",
+        "dasharray",
+        "transparentize",
+        "opacify",
+        "srgb",
+        "breakable",
+        "cjk",
+        "rtl",
+        "ltr",
+        "ttb",
+        "btt",
+        "libertinus",
+        "newcm",
+        "stix",
+        "garamond",
+        "palatino",
+        "fira",
+        "maple",
+        "jetbrains",
+        "cascadia",
+        "consolas",
+        "arxiv",
+        "doi",
+        "isbn",
+        "issn",
+        "orcid",
+        "pdfa",
+        "pdfua",
+        "csl",
+        "bib",
+        "svgrepo",
+        "linkedin",
+        "whatsapp",
+        "gmail",
+        "github",
+        "gitlab",
+        "linux",
+    ]
+    .into_iter()
+    .collect()
+});
+
+static WEB_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "px",
+        "em",
+        "rem",
+        "vh",
+        "vw",
+        "vmin",
+        "vmax",
+        "ch",
+        "ex",
+        "fr",
+        "pt",
+        "pc",
+        "cm",
+        "mm",
+        "deg",
+        "rad",
+        "grad",
+        "turn",
+        "dpi",
+        "dpcm",
+        "dppx",
+        "rgb",
+        "rgba",
+        "hsl",
+        "hsla",
+        "oklch",
+        "oklab",
+        "lch",
+        "lab",
+        "hwb",
+        "calc",
+        "minmax",
+        "clamp",
+        "attr",
+        "flex",
+        "nowrap",
+        "unset",
+        "keyframes",
+        "charset",
+        "namespace",
+        "webkit",
+        "moz",
+        "zindex",
+        "bgcolor",
+        "colspan",
+        "rowspan",
+        "cellpadding",
+        "cellspacing",
+        "xmlns",
+        "xlink",
+        "viewbox",
+        "dasharray",
+        "dashoffset",
+        "linecap",
+        "linejoin",
+        "miterlimit",
+        "evenodd",
+        "nonzero",
+        "tspan",
+        "defs",
+        "lineargradient",
+        "radialgradient",
+        "clippath",
+        "foreignobject",
+        "polyline",
+        "rect",
+        "div",
+        "span",
+        "nav",
+        "ul",
+        "ol",
+        "li",
+        "tr",
+        "td",
+        "th",
+        "tbody",
+        "thead",
+        "tfoot",
+        "img",
+        "href",
+        "rel",
+        "doctype",
+        "meta",
+        "viewport",
+        "br",
+        "hr",
+        "pre",
+        "kbd",
+        "blockquote",
+        "figcaption",
+        "textarea",
+        "optgroup",
+        "datalist",
+        "fieldset",
+    ]
+    .into_iter()
+    .collect()
+});
+
+static SYSTEMS_AND_SCRIPT_KEYWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "typedef",
+        "sizeof",
+        "union",
+        "extern",
+        "volatile",
+        "inline",
+        "nullptr",
+        "constexpr",
+        "noexcept",
+        "decltype",
+        "typename",
+        "namespace",
+        "template",
+        "std",
+        "printf",
+        "fprintf",
+        "sprintf",
+        "snprintf",
+        "malloc",
+        "calloc",
+        "realloc",
+        "memcpy",
+        "memmove",
+        "memset",
+        "strlen",
+        "strcmp",
+        "strncmp",
+        "strcpy",
+        "strncpy",
+        "uintptr",
+        "intptr",
+        "func",
+        "chan",
+        "defer",
+        "fallthrough",
+        "elif",
+        "fi",
+        "esac",
+        "readonly",
+        "unset",
+        "eval",
+        "exec",
+        "chmod",
+        "chown",
+        "mkdir",
+        "rmdir",
+        "mv",
+        "cp",
+        "rm",
+        "ls",
+        "cd",
+        "pwd",
+        "cat",
+        "sed",
+        "awk",
+        "grep",
+        "xargs",
+        "curl",
+        "wget",
+        "sudo",
+        "apt",
+        "brew",
+        "pacman",
+        "dnf",
+        "yum",
+        "choco",
+        "scoop",
+        "varchar",
+        "nvarchar",
+        "bigint",
+        "smallint",
+        "tinyint",
+        "datetime",
+        "timestamp",
+        "coalesce",
+        "isnull",
+        "notnull",
+        "autoincrement",
+        "documentclass",
+        "usepackage",
+        "newcommand",
+        "renewcommand",
+        "maketitle",
+        "textbf",
+        "textit",
+        "texttt",
+        "emph",
+        "eqref",
+        "pageref",
+        "includegraphics",
+        "multicolumn",
+        "multirow",
+        "toprule",
+        "midrule",
+        "bottomrule",
+        "hline",
+        "cline",
+        "vspace",
+        "hspace",
+        "noindent",
+        "centering",
+        "raggedright",
+        "raggedleft",
+        "textwidth",
+        "linewidth",
+        "baselineskip",
+        "bibitem",
+        "thebibliography",
+        "amsmath",
+        "amssymb",
+        "amsthm",
+        "graphicx",
+        "hyperref",
+        "geometry",
+        "xcolor",
+        "pgfplots",
+        "siunitx",
+        "booktabs",
+        "biblatex",
+        "natbib",
+        "lstlisting",
+        "verbatim",
+        "itemize",
+        "enumerate",
+        "tabular",
+        "minipage",
+    ]
+    .into_iter()
+    .collect()
+});
 
 fn normalize_word(word: &str) -> String {
     word.trim_matches('\'').to_ascii_lowercase()
@@ -24588,5 +25888,68 @@ mod tests {
         assert_eq!(span.word, "wrold");
         assert_eq!(span.start_col, 6);
         assert_eq!(span.end_col, 11);
+    }
+
+    #[test]
+    fn skips_filetype_keywords_shebangs_paths_and_units_while_catching_comment_typos() {
+        let checker = SpellChecker::new();
+
+        // Exact Python sample from screenshot must produce ZERO false positives.
+        let py = concat!(
+            "#!/usr/bin/env python3\n",
+            "\"\"\"Quick sample showing live Pygments highlighting & O(log N) word count.\"\"\"\n",
+            "\n",
+            "def fibonacci(n: int) -> list[int]:\n",
+            "    seq = [0, 1]\n",
+            "    for _ in range(max(0, n - 2)):\n",
+            "        seq.append(seq[-1] + seq[-2])\n",
+            "    return seq[:n]\n",
+            "\n",
+            "print(fibonacci(10))\n",
+        );
+        let py_issues = checker.check_text_for_language(py, "python", 50);
+        assert!(
+            py_issues.is_empty(),
+            "expected zero false positives in Python code, got: {:?}",
+            py_issues.iter().map(|i| &i.word).collect::<Vec<_>>()
+        );
+
+        // Real typos inside Python docstrings and comments ARE still caught!
+        let py_with_typo = concat!(
+            "def calc(val: int) -> int:\n",
+            "    \"\"\"Compute teh documnet score.\"\"\"\n",
+            "    # recieve updated value\n",
+            "    return val\n",
+        );
+        let py_typo_words: Vec<String> = checker
+            .check_text_for_language(py_with_typo, "python", 50)
+            .into_iter()
+            .map(|i| i.word)
+            .collect();
+        assert_eq!(py_typo_words, vec!["teh", "documnet", "recieve"]);
+
+        // Typst units (`0.6em`, `9pt`, `4mm`), commands (`#let`, `#image`), and asset paths
+        // produce ZERO false positives, while real prose typos are still caught.
+        let typ = concat!(
+            "#set footnote.entry(indent: 0pt, clearance: 0.6em)\n",
+            "#show footnote.entry : set text(size: 7pt)\n",
+            "#let img_linkedin1 = box(baseline: 1.0mm)[#image(\"image_files/linked_in3.svg\", width: 4mm)]\n",
+            "Please review teh documnet carefully.\n",
+        );
+        let typ_typo_words: Vec<String> = checker
+            .check_text_for_language(typ, "typst", 50)
+            .into_iter()
+            .map(|i| i.word)
+            .collect();
+        assert_eq!(typ_typo_words, vec!["teh", "documnet"]);
+
+        // Rust keywords & standard types produce ZERO false positives.
+        let rs = "pub fn compute_sum(vals: &[usize]) -> Vec<u32> { println!(\"{:?}\", vals); Vec::new() }";
+        let rs_issues = checker.check_text_for_language(rs, "rust", 50);
+        assert!(
+            rs_issues.is_empty(),
+            "expected zero false positives in Rust code, got: {:?}",
+            rs_issues.iter().map(|i| &i.word).collect::<Vec<_>>()
+        );
     }
 }

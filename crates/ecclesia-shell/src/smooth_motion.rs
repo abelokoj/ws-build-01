@@ -4,11 +4,24 @@
 //! "Rewind-and-Ease" wheel glide algorithm around `nsh_base::editor()`) and the live
 //! Typst preview pane, plus viewport-centered scroll anchoring during zoom transitions.
 
-/// Default per-60Hz-frame exponential ease factor for smooth scrolling (`≈ 0.24`).
+/// Default per-60Hz-frame exponential ease factor for smooth scrolling (`0.24`).
 pub const DEFAULT_SCROLL_EASE_FACTOR: f32 = 0.24;
 
 /// Distance in logical pixels below which smooth scrolling snaps cleanly to `target_y`.
-pub const SCROLL_SNAP_THRESHOLD_PX: f32 = 0.35;
+pub const SCROLL_SNAP_THRESHOLD_PX: f32 = 0.25;
+
+/// Precision touchpad micro-step threshold in logical pixels: when idle, tiny OS-smoothed
+/// trackpad deltas at or below this magnitude pass straight through 1:1 without a frame-0 rewind.
+pub const MICRO_WHEEL_PASSTHROUGH_PX: f32 = 6.0;
+
+/// Tolerance in logical pixels when matching an observed `on_scroll` callback against our most
+/// recently commanded programmatic scroll offset (accounting for sub-pixel/DPI rounding).
+const COMMANDED_ECHO_TOLERANCE_PX: f32 = 1.75;
+
+/// Upper cap on pending programmatic `on_scroll` echo suppressions. NSH coalesces platform scroll
+/// reports to at most one per rendered frame (plus at most one synchronous `Editor` state report),
+/// so bounding this prevents counter drift when intermediate `scroll_to` calls are coalesced.
+const MAX_PENDING_ECHO_SUPPRESSIONS: u32 = 2;
 
 /// Default code editor font size in points.
 pub const DEFAULT_EDITOR_FONT_PT: f32 = 13.0;
@@ -52,6 +65,9 @@ pub struct SmoothScrollState {
     /// Count of upcoming `on_scroll` callbacks caused by our own programmatic `scroll_to`
     /// calls that should be ignored rather than treated as external scrollbar drags.
     pub suppress_next_scroll_events: u32,
+    /// Most recent vertical offset commanded programmatically (`set_scroll_offset` / `scroll_to`),
+    /// used to distinguish genuine external user scrolls from coalesced or delayed echoes.
+    pub last_commanded_y: Option<f32>,
     /// Whether a non-Ctrl mouse wheel impulse was recently observed and awaits absorption
     /// from the platform editor's discrete scroll jump.
     pub wheel_pending: bool,
@@ -73,6 +89,7 @@ impl SmoothScrollState {
             max_y: 0.0,
             animating: false,
             suppress_next_scroll_events: 0,
+            last_commanded_y: None,
             wheel_pending: false,
         }
     }
@@ -92,9 +109,67 @@ impl SmoothScrollState {
     pub fn consume_suppressed_scroll_event(&mut self) -> bool {
         if self.suppress_next_scroll_events > 0 {
             self.suppress_next_scroll_events -= 1;
+            if !self.animating && self.suppress_next_scroll_events == 0 {
+                self.last_commanded_y = None;
+            }
             true
         } else {
             false
+        }
+    }
+
+    /// Records an explicit programmatic `set_scroll_offset` / `scroll_to` command (such as
+    /// zoom-anchor adjustment or frame-0 hold before a smooth jump) so its echo is absorbed
+    /// without drifting `suppress_next_scroll_events` on no-op or coalesced updates.
+    pub fn record_programmatic_scroll(&mut self, commanded_y: f32, max_y: f32) {
+        let clamped_max = sanitize_max_y(max_y);
+        let clamped_y = sanitize_offset(commanded_y, clamped_max);
+        self.max_y = clamped_max;
+        self.queue_commanded_echo(clamped_y);
+    }
+
+    /// Processes an `on_scroll` callback observed from the platform scroll container when no
+    /// discrete wheel rewind is pending.
+    ///
+    /// Returns `true` if `observed_y` matched our pending programmatic `last_commanded_y` echo
+    /// (leaving any active glide untouched). Returns `false` and immediately cancels any active
+    /// programmatic glide if `observed_y` came from external user input (wheel, touchpad,
+    /// scrollbar thumb drag, or keyboard navigation), even if stale echo suppressions remained.
+    pub fn on_observed_scroll(&mut self, observed_y: f32, max_y: f32) -> bool {
+        let clamped_max = sanitize_max_y(max_y);
+        let safe_observed = sanitize_offset(observed_y, clamped_max);
+        self.max_y = clamped_max;
+
+        if self.suppress_next_scroll_events > 0
+            && self.matches_commanded_echo(safe_observed, clamped_max)
+        {
+            let _ = self.consume_suppressed_scroll_event();
+            return true;
+        }
+
+        self.cancel_on_external_scroll(safe_observed, clamped_max);
+        false
+    }
+
+    fn queue_commanded_echo(&mut self, commanded_y: f32) {
+        let distinct = self
+            .last_commanded_y
+            .is_none_or(|prev| (prev - commanded_y).abs() > 1e-3);
+        self.last_commanded_y = Some(commanded_y);
+        if distinct || self.suppress_next_scroll_events == 0 {
+            self.suppress_next_scroll_events =
+                (self.suppress_next_scroll_events + 1).min(MAX_PENDING_ECHO_SUPPRESSIONS);
+        }
+    }
+
+    fn matches_commanded_echo(&self, observed_y: f32, clamped_max: f32) -> bool {
+        match self.last_commanded_y {
+            Some(cmd_y) => {
+                let clamped_cmd = cmd_y.clamp(0.0, clamped_max);
+                (observed_y - cmd_y).abs() <= COMMANDED_ECHO_TOLERANCE_PX
+                    || (observed_y - clamped_cmd).abs() <= COMMANDED_ECHO_TOLERANCE_PX
+            }
+            None => true,
         }
     }
 
@@ -121,10 +196,7 @@ impl SmoothScrollState {
         self.max_y = clamped_max;
 
         if !self.wheel_pending {
-            if self.consume_suppressed_scroll_event() {
-                return None;
-            }
-            self.cancel_on_external_scroll(jumped_y, clamped_max);
+            let _ = self.on_observed_scroll(jumped_y, clamped_max);
             return None;
         }
 
@@ -139,6 +211,16 @@ impl SmoothScrollState {
                 self.visual_y = safe_prev;
                 self.target_y = safe_prev;
             }
+            return None;
+        }
+
+        // Precision OS-smoothed trackpad micro-deltas when idle: apply 1:1 directly without
+        // rewinding back to `safe_prev`, eliminating high-frequency touchpad rewind jitter.
+        if !self.animating && step.abs() <= MICRO_WHEEL_PASSTHROUGH_PX {
+            self.visual_y = safe_jumped;
+            self.target_y = safe_jumped;
+            self.suppress_next_scroll_events = 0;
+            self.last_commanded_y = None;
             return None;
         }
 
@@ -168,7 +250,7 @@ impl SmoothScrollState {
         }
 
         self.animating = true;
-        self.suppress_next_scroll_events = self.suppress_next_scroll_events.saturating_add(1);
+        self.queue_commanded_echo(self.visual_y);
         Some(self.visual_y)
     }
 
@@ -219,12 +301,15 @@ impl SmoothScrollState {
         self.max_y = clamped_max;
         self.target_y = self.target_y.clamp(0.0, clamped_max);
         self.visual_y = self.visual_y.clamp(0.0, clamped_max);
+        let prev_y = self.visual_y;
 
         let diff = self.target_y - self.visual_y;
         if diff.abs() < SCROLL_SNAP_THRESHOLD_PX {
             self.visual_y = self.target_y;
             self.animating = false;
-            self.suppress_next_scroll_events = self.suppress_next_scroll_events.saturating_add(1);
+            if (self.visual_y - prev_y).abs() > 1e-4 {
+                self.queue_commanded_echo(self.visual_y);
+            }
             return Some(self.visual_y);
         }
 
@@ -243,7 +328,9 @@ impl SmoothScrollState {
             self.visual_y = next_y;
         }
 
-        self.suppress_next_scroll_events = self.suppress_next_scroll_events.saturating_add(1);
+        if (self.visual_y - prev_y).abs() > 1e-4 {
+            self.queue_commanded_echo(self.visual_y);
+        }
         Some(self.visual_y)
     }
 
@@ -259,6 +346,7 @@ impl SmoothScrollState {
         self.animating = false;
         self.wheel_pending = false;
         self.suppress_next_scroll_events = 0;
+        self.last_commanded_y = None;
     }
 
     /// Initiates a smooth glide to a programmatic destination offset (Go to Line,
@@ -388,16 +476,30 @@ impl SmoothZoomState {
     /// which `self.animating` becomes `false`) and `false` once completely idle.
     #[must_use]
     pub fn step_frame(&mut self) -> (bool, f32, f32) {
+        self.step_frame_dt(1.0)
+    }
+
+    /// Frame-rate-independent variant of [`Self::step_frame`] normalized to a 60 Hz frame
+    /// (`dt_factor == 1.0` at 60 Hz, `0.5` at 120 Hz).
+    #[must_use]
+    pub fn step_frame_dt(&mut self, dt_factor: f32) -> (bool, f32, f32) {
         if !self.animating {
             return (false, self.current_font_pt, self.current_preview_pct);
         }
+
+        let dt = if dt_factor.is_finite() && dt_factor > 0.0 {
+            dt_factor.clamp(0.05, 4.0)
+        } else {
+            1.0
+        };
+        let ease = 1.0 - (1.0 - ZOOM_EASE_FACTOR).powf(dt);
 
         let font_diff = self.target_font_pt - self.current_font_pt;
         let font_active = if font_diff.abs() < EDITOR_ZOOM_SNAP_PT {
             self.current_font_pt = self.target_font_pt;
             false
         } else {
-            let next = clamp_font_pt(self.current_font_pt + font_diff * ZOOM_EASE_FACTOR);
+            let next = clamp_font_pt(self.current_font_pt + font_diff * ease);
             if (self.target_font_pt - next).abs() < EDITOR_ZOOM_SNAP_PT {
                 self.current_font_pt = self.target_font_pt;
                 false
@@ -412,8 +514,7 @@ impl SmoothZoomState {
             self.current_preview_pct = self.target_preview_pct;
             false
         } else {
-            let next =
-                clamp_preview_pct(self.current_preview_pct + preview_diff * ZOOM_EASE_FACTOR);
+            let next = clamp_preview_pct(self.current_preview_pct + preview_diff * ease);
             if (self.target_preview_pct - next).abs() < PREVIEW_ZOOM_SNAP_PCT {
                 self.current_preview_pct = self.target_preview_pct;
                 false
@@ -751,8 +852,130 @@ mod tests {
         // Global Ctrl++ nudges both editor font size and preview zoom together.
         z.nudge_editor_zoom(1.5);
         z.nudge_preview_zoom(15.0);
-        while z.step_frame().0 {}
+        while z.step_frame_dt(0.5).0 {}
         assert!((z.current_font_pt - 16.5).abs() < 1e-4);
         assert!((z.current_preview_pct - 165.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn precision_trackpad_micro_deltas_pass_through_without_rewind_jitter() {
+        let mut s = SmoothScrollState::new();
+        let max_y = 4_000.0;
+
+        // Simulate 20 frames of 120 Hz OS-smoothed trackpad panning (+3.5 px per frame).
+        let mut pos = 0.0_f32;
+        for _ in 0..20 {
+            let next_pos = pos + 3.5;
+            s.on_wheel_impulse(3.5);
+            let rewind = s.absorb_platform_step(pos, next_pos, max_y);
+            assert_eq!(
+                rewind, None,
+                "idle precision trackpad micro-deltas must pass through 1:1 without rewinding"
+            );
+            assert!(!s.animating);
+            assert_eq!(s.suppress_next_scroll_events, 0);
+            assert!((s.visual_y - next_pos).abs() < 1e-4);
+            assert!((s.target_y - next_pos).abs() < 1e-4);
+            pos = next_pos;
+        }
+    }
+
+    #[test]
+    fn missing_or_coalesced_echoes_never_drift_counter_or_swallow_external_drags() {
+        let mut s = SmoothScrollState::new();
+        let max_y = 5_000.0;
+
+        // Start a smooth programmatic jump to 1_200 px, advancing 10 frames WITHOUT receiving
+        // intermediate `on_scroll` echoes (simulating frame-coalesced platform reports).
+        s.scroll_smoothly_to(1_200.0, max_y);
+        let mut prev_y = s.visual_y;
+        for _ in 0..10 {
+            let next_y = s.step_frame(1.0).expect("glide frame");
+            assert!(next_y > prev_y, "glide must remain strictly monotonic");
+            prev_y = next_y;
+        }
+        assert!(
+            s.suppress_next_scroll_events <= MAX_PENDING_ECHO_SUPPRESSIONS,
+            "suppression counter must stay bounded even when echoes are coalesced, got {}",
+            s.suppress_next_scroll_events
+        );
+
+        // User suddenly grabs the scrollbar thumb and drags to 3_400 px while `animating == true`
+        // AND `suppress_next_scroll_events > 0`! Because 3_400 != last_commanded_y, it must NOT
+        // be swallowed as a programmatic echo and must NEVER bounce back to `prev_y`.
+        let was_echo = s.on_observed_scroll(3_400.0, max_y);
+        assert!(
+            !was_echo,
+            "divergent user scrollbar drag must not be mistaken for a programmatic echo"
+        );
+        assert!(!s.animating);
+        assert_eq!(s.suppress_next_scroll_events, 0);
+        assert_eq!(s.last_commanded_y, None);
+        assert_eq!(s.visual_y, 3_400.0);
+        assert_eq!(s.target_y, 3_400.0);
+        assert_eq!(s.step_frame(1.0), None);
+    }
+
+    #[test]
+    fn rapid_wheel_bursts_and_boundary_clamping_converge_monotonically_with_zero_overshoot() {
+        let mut s = SmoothScrollState::new();
+        let max_y = 600.0;
+
+        // Rapid downward wheel burst pushing past max_y (10 notches * 96 px = 960 px > 600 px).
+        let mut history = Vec::new();
+        for _ in 0..10 {
+            s.on_wheel_impulse(120.0);
+            let jumped = (s.visual_y + 96.0).min(max_y);
+            if let Some(rewind_y) = s.absorb_platform_step(s.visual_y, jumped, max_y) {
+                let _ = s.on_observed_scroll(rewind_y, max_y);
+            }
+            if let Some(step_y) = s.step_frame(0.5) {
+                history.push(step_y);
+                let _ = s.on_observed_scroll(step_y, max_y);
+            }
+        }
+        while let Some(step_y) = s.step_frame(0.5) {
+            history.push(step_y);
+            let _ = s.on_observed_scroll(step_y, max_y);
+        }
+
+        for pair in history.windows(2) {
+            assert!(
+                pair[1] >= pair[0] && pair[1] <= max_y,
+                "downward burst must advance monotonically within [0, {max_y}]: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!((s.visual_y - max_y).abs() < 1e-4);
+        assert_eq!(s.suppress_next_scroll_events, 0);
+
+        // Rapid upward burst back to 0.0 must also be strictly monotonic and clamp cleanly at 0.0.
+        let mut up_history = Vec::new();
+        for _ in 0..10 {
+            s.on_wheel_impulse(-120.0);
+            let jumped = (s.visual_y - 96.0).max(0.0);
+            if let Some(rewind_y) = s.absorb_platform_step(s.visual_y, jumped, max_y) {
+                let _ = s.on_observed_scroll(rewind_y, max_y);
+            }
+            if let Some(step_y) = s.step_frame(0.5) {
+                up_history.push(step_y);
+                let _ = s.on_observed_scroll(step_y, max_y);
+            }
+        }
+        while let Some(step_y) = s.step_frame(0.5) {
+            up_history.push(step_y);
+            let _ = s.on_observed_scroll(step_y, max_y);
+        }
+        for pair in up_history.windows(2) {
+            assert!(
+                pair[1] <= pair[0] && pair[1] >= 0.0,
+                "upward burst must retreat monotonically within [0, {max_y}]: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(s.visual_y, 0.0);
+        assert_eq!(s.suppress_next_scroll_events, 0);
     }
 }

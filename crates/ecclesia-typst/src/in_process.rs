@@ -80,7 +80,7 @@ pub const INITIAL_EAGER_PAGES: usize = 4;
 const TYPST_COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Process-wide lazily initialized Typst font store (embedded + system fonts loaded once).
-fn shared_font_store() -> &'static Arc<FontStore> {
+pub(crate) fn shared_font_store() -> &'static Arc<FontStore> {
     static STORE: OnceLock<Arc<FontStore>> = OnceLock::new();
     STORE.get_or_init(|| {
         let mut store = FontStore::new();
@@ -91,7 +91,7 @@ fn shared_font_store() -> &'static Arc<FontStore> {
 }
 
 /// Process-wide lazily initialized Typst standard library with HTML + A11y features enabled.
-fn shared_library() -> &'static Arc<LazyHash<Library>> {
+pub(crate) fn shared_library() -> &'static Arc<LazyHash<Library>> {
     static LIB: OnceLock<Arc<LazyHash<Library>>> = OnceLock::new();
     LIB.get_or_init(|| {
         let features = [Feature::Html, Feature::A11yExtras].into_iter().collect();
@@ -1457,7 +1457,7 @@ fn strip_windows_unc_prefix(path: PathBuf) -> PathBuf {
 /// Runs `f` on a persistent reusable 8 MiB stack worker thread wrapped in `catch_unwind` so
 /// complex Typst packages/templates never overflow Windows' 1–2 MiB default stack and live
 /// incremental compiles avoid per-keystroke OS thread creation overhead (< 0.05 ms dispatch).
-fn run_on_large_stack<R: Send + 'static>(
+pub(crate) fn run_on_large_stack<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, String> {
     type Job = Box<dyn FnOnce() + Send + 'static>;

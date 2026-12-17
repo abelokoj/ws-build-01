@@ -3,13 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use ecclesia_git::GitFileBadge;
+use ecclesia_git::{GitFileBadge, head_file_content};
 use ecclesia_modal::InputProfile;
 use ecclesia_search::{
-    HashAlgo, SearchMode, SearchOptions, SpellIssue, compute_hash, find_matches,
+    HashAlgo, SpellIssue, WorkspaceReplaceQuery, compute_hash, preview_workspace_replace,
 };
 use ecclesia_syntax::{
-    WordGoal, analyze_prose, compute_fold_ranges, extract_outline, find_rainbow_brackets,
+    SymbolKind, WordGoal, analyze_prose, compute_fold_ranges, extract_outline,
+    find_rainbow_brackets,
 };
 use ecclesia_text::Rope;
 use ecclesia_typst::TinymistLockDatabase;
@@ -22,13 +23,14 @@ use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 use crate::commands::CommandId;
-use crate::services::{FolderTreeRow, NoteSummaryItem, ServiceHandle};
+use crate::services::{FolderTreeRow, NoteSummaryItem, ServiceHandle, is_binary_file_path};
 use crate::typst_modals::{AssetPreviewInfo, is_previewable_asset_path};
 use crate::typst_studio::{
     TypstExportAction, TypstStudioAction, TypstStudioContext, typst_studio_view,
 };
 use crate::workbench::{
-    PanelBehavior, SidePanel, StackColor, TabId, TabKind, TileLayout, WorkbenchState, WorkspaceId,
+    PanelBehavior, SidePanel, StackColor, StackDisplayMode, TabId, TabKind, TileLayout,
+    WorkbenchState, WorkspaceId,
 };
 
 /// Shared reactive handles passed into the active Side Panel drawer.
@@ -58,6 +60,9 @@ pub(crate) struct PanelContext {
     pub spell_rev: Signal<u64>,
     pub active_asset_preview: Signal<Option<AssetPreviewInfo>>,
     pub git_file_badges: Signal<HashMap<PathBuf, GitFileBadge>>,
+    pub current_cursor_line: Signal<u32>,
+    pub scratch_home_dir: Signal<String>,
+    pub explorer_hide_binaries: Signal<bool>,
     pub typst_studio: TypstStudioContext,
 }
 
@@ -104,16 +109,36 @@ pub(crate) fn side_panel_drawer(
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(view().flex_1())
-                .child(action_button(
-                    move || {
-                        if cx.wb.with(|w| w.panel_behavior == PanelBehavior::Floating) {
-                            "Float"
-                        } else {
-                            "Dock"
-                        }
-                    },
-                    ButtonVariant::Ghost,
-                    move || dispatch(CommandId::TogglePanelFloating),
+                .child(
+                    button()
+                        .on_press(move || dispatch(CommandId::TogglePanelFloating))
+                        .accessibility_label("Toggle Docked or Floating Sidebar")
+                        .tooltip(bar_tooltip("Toggle Docked vs Floating Sidebar"))
+                        .cursor(Cursor::Pointer)
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(move || theme().accent))
+                        .child(
+                            text(move || {
+                                if cx.wb.with(|w| w.panel_behavior == PanelBehavior::Floating) {
+                                    "Floating"
+                                } else {
+                                    "Docked"
+                                }
+                            })
+                            .text_size(px(10.5))
+                            .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(close_x_button(
+                    "Hide Sidebar (F4)",
+                    22.0,
+                    11.0,
+                    4.0,
+                    move || dispatch(CommandId::ToggleSidePanel),
                 )),
         )
         // Scrollable Drawer Body
@@ -149,7 +174,13 @@ pub(crate) fn side_panel_drawer(
                         {
                             let cx = cx_body;
                             move || {
-                                search_tools_panel(cx, dispatch, on_fix_spelling, on_add_dict_word)
+                                search_tools_panel(
+                                    cx,
+                                    dispatch,
+                                    on_fix_spelling,
+                                    on_add_dict_word,
+                                    on_jump_to_line,
+                                )
                             }
                         },
                     ))
@@ -157,7 +188,7 @@ pub(crate) fn side_panel_drawer(
                         move || cx_body.active_panel.get() == Some(SidePanel::SourceControl),
                         {
                             let cx = cx_body;
-                            move || source_control_panel(cx)
+                            move || source_control_panel(cx, dispatch)
                         },
                     ))
                     .child(when(
@@ -190,14 +221,14 @@ pub(crate) fn side_panel_drawer(
                         move || cx_body.active_panel.get() == Some(SidePanel::Outline),
                         {
                             let cx = cx_body;
-                            move || outline_prose_panel(cx)
+                            move || outline_prose_panel(cx, on_jump_to_line)
                         },
                     ))
                     .child(when(
                         move || cx_body.active_panel.get() == Some(SidePanel::Diagnostics),
                         {
                             let cx = cx_body;
-                            move || lsp_dap_panel(cx)
+                            move || lsp_dap_panel(cx, dispatch)
                         },
                     ))
                     .child(when(
@@ -255,11 +286,49 @@ fn explorer_panel(
 
     let new_file_open = signal(false);
     let new_file_name = signal(String::new());
+    let new_folder_open = signal(false);
+    let new_folder_name = signal(String::new());
+    let samples_expanded = signal(false);
     let rename_target: Signal<Option<PathBuf>> = signal(None);
     let rename_input: Signal<String> = signal(String::new());
     let delete_confirm_target: Signal<Option<PathBuf>> = signal(None);
 
     let active_main_typst = computed(move || resolve_explorer_main_typst_path(&cx_main));
+
+    let submit_new_folder = move || {
+        let raw = new_folder_name.get_untracked();
+        let trimmed = raw.trim();
+        let candidate = if trimmed.is_empty() {
+            "new_folder"
+        } else {
+            trimmed
+        };
+        let Some(rel_path) = sanitize_new_workspace_rel_path(candidate) else {
+            cx_create.toast_status.set(SharedString::from(
+                "Invalid folder name (use a relative path inside the workspace)",
+            ));
+            return;
+        };
+        let full_path = cx_create
+            .services
+            .with(|s| s.workspace_root.join(&rel_path));
+        if let Err(err) = std::fs::create_dir_all(&full_path) {
+            cx_create.toast_status.set(SharedString::from(format!(
+                "Failed to create folder: {err}"
+            )));
+            return;
+        }
+        cx_create.expanded_dirs.update(|exp| {
+            exp.insert(full_path.clone());
+        });
+        cx_create.workspace_root_rev.update(|rev| *rev += 1);
+        new_folder_open.set(false);
+        new_folder_name.set(String::new());
+        cx_create.toast_status.set(SharedString::from(format!(
+            "Created folder {}",
+            rel_path.display()
+        )));
+    };
 
     let submit_new_file = move || {
         let raw = new_file_name.get_untracked();
@@ -326,6 +395,31 @@ fn explorer_panel(
         }
     };
 
+    let compact_hdr_btn = |label: &'static str, tip: &'static str, on_press: Box<dyn Fn()>| {
+        button()
+            .on_press(on_press)
+            .accessibility_label(tip)
+            .tooltip(bar_tooltip(tip))
+            .cursor(Cursor::Pointer)
+            .h(px(22.0))
+            .px(px(5.0))
+            .rounded(px(4.0))
+            .items_center()
+            .justify_center()
+            .bg(move || theme().secondary)
+            .border_1()
+            .border_color(move || theme().border)
+            .hover(|s| s.bg(move || theme().accent))
+            .active(|s| s.opacity(0.84))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+            .child(
+                text(label)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().secondary_foreground),
+            )
+    };
+
     view()
         .flex_col()
         .gap_2()
@@ -346,36 +440,96 @@ fn explorer_panel(
                     .min_w(px(0.0))
                     .flex_1(),
                 )
+                .child(compact_hdr_btn(
+                    "+File",
+                    "New File in Workspace",
+                    Box::new(move || {
+                        new_folder_open.set(false);
+                        let opening = !new_file_open.get_untracked();
+                        new_file_open.set(opening);
+                        if opening && new_file_name.with_untracked(String::is_empty) {
+                            new_file_name.set("untitled.typ".to_owned());
+                        }
+                    }),
+                ))
+                .child(compact_hdr_btn(
+                    "+Dir",
+                    "New Folder in Workspace",
+                    Box::new(move || {
+                        new_file_open.set(false);
+                        let opening = !new_folder_open.get_untracked();
+                        new_folder_open.set(opening);
+                        if opening && new_folder_name.with_untracked(String::is_empty) {
+                            new_folder_name.set("notes".to_owned());
+                        }
+                    }),
+                ))
+                .child(compact_hdr_btn(
+                    "↻",
+                    "Refresh Explorer",
+                    Box::new(move || {
+                        cx_header.workspace_root_rev.update(|r| *r += 1);
+                    }),
+                ))
+                .child(compact_hdr_btn(
+                    "⊟",
+                    "Collapse All Folders",
+                    Box::new(move || {
+                        cx_header.expanded_dirs.update(HashSet::clear);
+                    }),
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
                 .child(
                     button()
-                        .on_press(move || {
-                            let opening = !new_file_open.get_untracked();
-                            new_file_open.set(opening);
-                            if opening && new_file_name.with_untracked(String::is_empty) {
-                                new_file_name.set("untitled.typ".to_owned());
-                            }
-                        })
-                        .accessibility_label("New File in Workspace")
-                        .tooltip(bar_tooltip("Create a new file in the workspace"))
-                        .selected(move || new_file_open.get())
-                        .px(px(6.0))
-                        .py(px(3.0))
+                        .on_press(move || dispatch(CommandId::OpenFolderFromDisk))
+                        .accessibility_label("Open Folder (Ctrl+K O)")
+                        .tooltip(bar_tooltip("Open Folder from Disk (Ctrl+K O)"))
+                        .cursor(Cursor::Pointer)
+                        .flex_1()
+                        .h(px(26.0))
+                        .px(px(7.0))
                         .rounded(px(5.0))
                         .flex_row()
                         .items_center()
+                        .justify_center()
                         .gap_1()
                         .bg(move || theme().secondary)
                         .border_1()
                         .border_color(move || theme().border)
                         .hover(|s| s.bg(move || theme().accent))
-                        .selected_style(|s| s.bg(move || theme().accent))
-                        .active(|s| s.opacity(0.84))
-                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                        .child(icon_view(Icon::Plus, 11.0))
+                        .child(icon_view(Icon::Folder, 11.0))
                         .child(
-                            text("New File")
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
+                            text("Open Folder")
+                                .text_size(px(11.0))
+                                .text_color(move || theme().secondary_foreground),
+                        ),
+                )
+                .child(
+                    button()
+                        .on_press(move || dispatch(CommandId::OpenScratchHomeFolder))
+                        .accessibility_label("Open Scratch Home Folder")
+                        .tooltip(bar_tooltip("Switch Explorer to your Scratch / Home Folder"))
+                        .cursor(Cursor::Pointer)
+                        .h(px(26.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .child(icon_view(Icon::Home, 11.0))
+                        .child(
+                            text("Scratch")
+                                .text_size(px(11.0))
                                 .text_color(move || theme().secondary_foreground),
                         ),
                 ),
@@ -424,14 +578,84 @@ fn explorer_panel(
                     ))
             },
         ))
-        .child(sidebar_button(
-            "Open Folder... (Ctrl+K O)",
-            ButtonVariant::Secondary,
-            move || dispatch(CommandId::OpenFolderFromDisk),
+        .child(when(
+            move || new_folder_open.get(),
+            move || {
+                view()
+                    .p(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(move || theme().background)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        input()
+                            .value(move || new_folder_name.get())
+                            .on_change(move |val: &str| new_folder_name.set(val.to_owned()))
+                            .on_submit(move |_: &str| submit_new_folder())
+                            .placeholder("folder name (e.g. drafts)")
+                            .placeholder_color(|| color(theme().muted_foreground))
+                            .caret_color(|| color(theme().primary))
+                            .auto_focus(true)
+                            .flex_1()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .text_xs()
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(action_button(
+                        "Add",
+                        ButtonVariant::Primary,
+                        submit_new_folder,
+                    ))
+                    .child(close_x_button(
+                        "Cancel New Folder",
+                        20.0,
+                        11.0,
+                        4.0,
+                        move || {
+                            new_folder_open.set(false);
+                            new_folder_name.set(String::new());
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || {
+                let _rev = cx_tree.workspace_root_rev.get();
+                let _hide = cx_tree.explorer_hide_binaries.get();
+                cx_tree
+                    .expanded_dirs
+                    .with(|exp| cx_tree.services.with(|s| s.list_workspace_tree(exp).is_empty()))
+            },
+            move || {
+                view()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(move || theme().background)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        text("No visible files in this folder")
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text("Create a new file above or open a project folder (Ctrl+K O).")
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                    )
+            },
         ))
         .child(view().flex_col().gap_1().child(each(
             move || {
                 let _rev = cx_tree.workspace_root_rev.get();
+                let _hide = cx_tree.explorer_hide_binaries.get();
                 cx_tree
                     .expanded_dirs
                     .with(|exp| cx_tree.services.with(|s| s.list_workspace_tree(exp)))
@@ -480,6 +704,7 @@ fn explorer_panel(
                                 .is_some_and(|mp| paths_match_typst_entry(&path_for_main_badge, mp))
                         })
                 };
+                let is_main_typst_for_pin = is_main_typst.clone();
 
                 let main_row_btn = button()
                     .on_press(move || {
@@ -595,6 +820,17 @@ fn explorer_panel(
                         },
                     ));
 
+                let row_hovered = signal(false);
+                let path_for_ren_vis = path_for_rename_check.clone();
+                let path_for_del_vis = path_for_del_check.clone();
+                let show_row_actions = move || {
+                    row_hovered.get()
+                        || rename_target.with(|t| t.as_ref() == Some(&path_for_ren_vis))
+                        || delete_confirm_target.with(|t| t.as_ref() == Some(&path_for_del_vis))
+                };
+
+                let show_row_actions_for_pin = show_row_actions.clone();
+
                 view()
                     .w_full()
                     .flex_col()
@@ -604,122 +840,156 @@ fn explorer_panel(
                             .flex_row()
                             .items_center()
                             .gap(px(2.0))
+                            .on_mouse_enter(move |_: &MouseEvent| row_hovered.set(true))
+                            .on_mouse_leave(move |_: &MouseEvent| row_hovered.set(false))
                             .child(main_row_btn)
                             .child(when(
-                        move || is_typst_file,
-                        move || {
-                            let path_for_pin = path_for_pin_click.clone();
-                            let path_for_sel = path_for_pin_selected.clone();
-                            let pin_a11y =
-                                format!("Pin {name_for_pin_a11y} as Main Typst entry file");
-                            button()
-                                .on_press(move || {
-                                    let pin_result = cx_pin.services.with_mut(|mut s| {
-                                        let already_pinned =
-                                            s.pinned_main.as_deref().is_some_and(|existing| {
-                                                paths_match_typst_entry(&path_for_pin, existing)
+                                move || {
+                                    is_typst_file
+                                        && (show_row_actions_for_pin() || is_main_typst_for_pin())
+                                },
+                                move || {
+                                    let path_for_pin = path_for_pin_click.clone();
+                                    let path_for_sel = path_for_pin_selected.clone();
+                                    let pin_a11y =
+                                        format!("Pin {name_for_pin_a11y} as Main Typst entry file");
+                                    button()
+                                        .on_press(move || {
+                                            let pin_result = cx_pin.services.with_mut(|mut s| {
+                                                let already_pinned = s
+                                                    .pinned_main
+                                                    .as_deref()
+                                                    .is_some_and(|existing| {
+                                                        paths_match_typst_entry(
+                                                            &path_for_pin,
+                                                            existing,
+                                                        )
+                                                    });
+                                                if already_pinned {
+                                                    s.pinned_main = None;
+                                                    if let Some(lsp) = s.tinymist_lsp.as_ref() {
+                                                        let _ = lsp.pin_main(None);
+                                                    }
+                                                    None
+                                                } else {
+                                                    let rel =
+                                                        s.relative_display_path(&path_for_pin);
+                                                    s.pinned_main = Some(path_for_pin.clone());
+                                                    if let Some(lsp) = s.tinymist_lsp.as_ref() {
+                                                        let _ = lsp.pin_main(Some(&path_for_pin));
+                                                    }
+                                                    Some(rel)
+                                                }
                                             });
-                                        if already_pinned {
-                                            s.pinned_main = None;
-                                            if let Some(lsp) = s.tinymist_lsp.as_ref() {
-                                                let _ = lsp.pin_main(None);
+                                            cx_pin
+                                                .typst_studio
+                                                .pinned_main
+                                                .set(pin_result.clone());
+                                            match pin_result {
+                                                Some(rel) => {
+                                                    cx_pin.toast_status.set(SharedString::from(
+                                                        format!("Pinned Main Typst file: {rel}"),
+                                                    ))
+                                                }
+                                                None => cx_pin.toast_status.set(
+                                                    SharedString::from("Unpinned Main Typst file"),
+                                                ),
                                             }
-                                            None
-                                        } else {
-                                            let rel = s.relative_display_path(&path_for_pin);
-                                            s.pinned_main = Some(path_for_pin.clone());
-                                            if let Some(lsp) = s.tinymist_lsp.as_ref() {
-                                                let _ = lsp.pin_main(Some(&path_for_pin));
-                                            }
-                                            Some(rel)
-                                        }
-                                    });
-                                    cx_pin.typst_studio.pinned_main.set(pin_result.clone());
-                                    match pin_result {
-                                        Some(rel) => cx_pin.toast_status.set(SharedString::from(
-                                            format!("Pinned Main Typst file: {rel}"),
-                                        )),
-                                        None => cx_pin
-                                            .toast_status
-                                            .set(SharedString::from("Unpinned Main Typst file")),
-                                    }
-                                })
-                                .accessibility_label(pin_a11y.clone())
-                                .tooltip(bar_tooltip(pin_a11y))
-                                .selected(move || {
-                                    let _pin_sig = cx_pin.typst_studio.pinned_main.get();
-                                    cx_pin.services.with(|s| {
-                                        s.pinned_main.as_deref().is_some_and(|existing| {
-                                            paths_match_typst_entry(&path_for_sel, existing)
                                         })
-                                    })
-                                })
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .flex_shrink(0.0)
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.0))
-                                .hover(|s| s.bg(move || theme().accent))
-                                .selected_style(|s| {
-                                    s.bg(move || theme().secondary)
-                                        .border_1()
-                                        .border_color(move || theme().primary)
-                                })
-                                .active(|s| s.opacity(0.82))
-                                .focus_visible(|s| {
-                                    s.outline(px(2.0)).outline_color(move || theme().ring)
-                                })
-                                .child(icon_view(Icon::Pin, 11.0))
-                        },
-                    ))
-                    .child(
-                        button()
-                            .accessibility_label(format!("Rename {name_for_ren_a11y}"))
-                            .tooltip(bar_tooltip(format!("Rename {name_for_ren_a11y}")))
-                            .on_press(move || {
-                                delete_confirm_target.set(None);
-                                let already = rename_target
-                                    .with_untracked(|t| t.as_ref() == Some(&path_for_rename_btn));
-                                if already {
-                                    rename_target.set(None);
-                                } else {
-                                    rename_input.set(name_for_rename_init.clone());
-                                    rename_target.set(Some(path_for_rename_btn.clone()));
-                                }
-                            })
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .flex_shrink(0.0)
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(move || theme().accent))
-                            .child(icon_view(Icon::Type, 10.5)),
-                    )
-                    .child(
-                        button()
-                            .accessibility_label(format!("Delete {name_for_del_a11y}"))
-                            .tooltip(bar_tooltip(format!("Delete {name_for_del_a11y}")))
-                            .on_press(move || {
-                                rename_target.set(None);
-                                let already = delete_confirm_target
-                                    .with_untracked(|t| t.as_ref() == Some(&path_for_del_btn));
-                                if already {
-                                    delete_confirm_target.set(None);
-                                } else {
-                                    delete_confirm_target.set(Some(path_for_del_btn.clone()));
-                                }
-                            })
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .flex_shrink(0.0)
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(close_hover_red))
-                            .child(icon_view(Icon::Trash, 10.5)),
-                    )
+                                        .accessibility_label(pin_a11y.clone())
+                                        .tooltip(bar_tooltip(pin_a11y))
+                                        .selected(move || {
+                                            let _pin_sig = cx_pin.typst_studio.pinned_main.get();
+                                            cx_pin.services.with(|s| {
+                                                s.pinned_main.as_deref().is_some_and(|existing| {
+                                                    paths_match_typst_entry(&path_for_sel, existing)
+                                                })
+                                            })
+                                        })
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .flex_shrink(0.0)
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.0))
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .selected_style(|s| {
+                                            s.bg(move || theme().secondary)
+                                                .border_1()
+                                                .border_color(move || theme().primary)
+                                        })
+                                        .active(|s| s.opacity(0.82))
+                                        .focus_visible(|s| {
+                                            s.outline(px(2.0)).outline_color(move || theme().ring)
+                                        })
+                                        .child(icon_view(Icon::Pin, 11.0))
+                                },
+                            ))
+                            .child(when(show_row_actions, move || {
+                                let ren_a11y = format!("Rename {name_for_ren_a11y}");
+                                let del_a11y = format!("Delete {name_for_del_a11y}");
+                                let ren_path = path_for_rename_btn.clone();
+                                let ren_init = name_for_rename_init.clone();
+                                let del_path = path_for_del_btn.clone();
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .flex_shrink(0.0)
+                                    .child(
+                                        button()
+                                            .accessibility_label(ren_a11y.clone())
+                                            .tooltip(bar_tooltip(ren_a11y))
+                                            .cursor(Cursor::Pointer)
+                                            .on_press(move || {
+                                                delete_confirm_target.set(None);
+                                                let already = rename_target
+                                                    .with_untracked(|t| t.as_ref() == Some(&ren_path));
+                                                if already {
+                                                    rename_target.set(None);
+                                                } else {
+                                                    rename_input.set(ren_init.clone());
+                                                    rename_target.set(Some(ren_path.clone()));
+                                                }
+                                            })
+                                            .h(px(20.0))
+                                            .px(px(4.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(move || theme().accent))
+                                            .child(
+                                                text("Ren")
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().muted_foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        button()
+                                            .accessibility_label(del_a11y.clone())
+                                            .tooltip(bar_tooltip(del_a11y))
+                                            .cursor(Cursor::Pointer)
+                                            .on_press(move || {
+                                                rename_target.set(None);
+                                                let already = delete_confirm_target
+                                                    .with_untracked(|t| t.as_ref() == Some(&del_path));
+                                                if already {
+                                                    delete_confirm_target.set(None);
+                                                } else {
+                                                    delete_confirm_target
+                                                        .set(Some(del_path.clone()));
+                                                }
+                                            })
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(close_hover_red))
+                                            .child(icon_view(Icon::Trash, 10.5)),
+                                    )
+                            })),
                     )
                     .child(when(
                         move || {
@@ -912,40 +1182,76 @@ fn explorer_panel(
                     ))
             },
         )))
-        .child(section_label("QUICK SAMPLES"))
-        .child(sidebar_button(
-            "main.rs (Rust)",
-            ButtonVariant::Ghost,
+        // Collapsible Sample Files & Tools disclosure (collapsed by default so real workspace
+        // files take center stage without demo clutter).
+        .child(
+            button()
+                .on_press(move || samples_expanded.update(|v| *v = !*v))
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .mt(px(4.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .justify_start()
+                .gap_1()
+                .bg(move || theme().secondary)
+                .border_1()
+                .border_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent))
+                .child(
+                    text(move || {
+                        if samples_expanded.get() {
+                            "▾ Sample Files & Tools"
+                        } else {
+                            "▸ Sample Files & Tools"
+                        }
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().secondary_foreground),
+                ),
+        )
+        .child(when(
+            move || samples_expanded.get(),
             move || {
-                dispatch(CommandId::OpenRustSample);
+                view()
+                    .flex_col()
+                    .gap_1()
+                    .pt(px(2.0))
+                    .child(sidebar_button(
+                        "main.rs (Rust)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::OpenRustSample),
+                    ))
+                    .child(sidebar_button(
+                        "paper.typ (Typst + Live Preview)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::OpenTypstSample),
+                    ))
+                    .child(sidebar_button(
+                        "guide.md (Markdown + NSH Preview)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::OpenMarkdownSample),
+                    ))
+                    .child(sidebar_button(
+                        "script.py (Python)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::OpenPythonSample),
+                    ))
+                    .child(sidebar_button(
+                        "Edit Directory as Buffer (oil.nvim)",
+                        ButtonVariant::Secondary,
+                        move || dispatch(CommandId::OpenOilDirectory),
+                    ))
+                    .child(sidebar_button(
+                        "Set Scratch / Home Folder...",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::ChooseScratchHomeFolder),
+                    ))
             },
-        ))
-        .child(sidebar_button(
-            "paper.typ (Typst + Live Preview)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::OpenTypstSample),
-        ))
-        .child(sidebar_button(
-            "guide.md (Markdown + NSH Preview)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::OpenMarkdownSample),
-        ))
-        .child(sidebar_button(
-            "script.py (Python)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::OpenPythonSample),
-        ))
-        .child(sidebar_button(
-            "Edit Directory as Buffer (oil.nvim)",
-            ButtonVariant::Secondary,
-            move || dispatch(CommandId::OpenOilDirectory),
-        ))
-        .child(kv_row(
-            "Bundled Highlighters",
-            format!(
-                "{} Pygments",
-                ecclesia_editor::bundled_pygments_lexer_count()
-            ),
         ))
 }
 
@@ -1024,7 +1330,14 @@ fn workspaces_panel(
             move || dispatch(CommandId::AutoStackByLanguage),
         ))
         .child(sidebar_button(
-            move || format!("Stack Mode: {:?}", wb.with(|w| w.stack_display_mode)),
+            move || {
+                let label = match wb.with(|w| w.stack_display_mode) {
+                    StackDisplayMode::TwoLevel => "Two-Level",
+                    StackDisplayMode::Accordion => "Accordion",
+                    StackDisplayMode::Compact => "Compact",
+                };
+                format!("Stack Mode: {label}")
+            },
             ButtonVariant::Ghost,
             move || dispatch(CommandId::CycleStackDisplayMode),
         ))
@@ -1062,6 +1375,7 @@ fn buffer_notes_panel(
     let services = cx.services;
     let note_q = cx.note_search_query;
     let rev = cx.notes_revision;
+    let scratch_dir_sig = cx.scratch_home_dir;
 
     view()
         .flex_col()
@@ -1071,6 +1385,43 @@ fn buffer_notes_panel(
             ButtonVariant::Primary,
             move || dispatch(CommandId::NewBufferNote),
         ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(action_button(
+                    "+ Scratch File",
+                    ButtonVariant::Secondary,
+                    move || dispatch(CommandId::NewScratchFile),
+                ))
+                .child(action_button(
+                    "Set Home Dir...",
+                    ButtonVariant::Ghost,
+                    move || dispatch(CommandId::ChooseScratchHomeFolder),
+                )),
+        )
+        .child(
+            view()
+                .p(px(6.0))
+                .rounded(px(6.0))
+                .bg(move || theme().background)
+                .border_1()
+                .border_color(move || theme().border)
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text("SCRATCH / HOME DIRECTORY")
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(move || scratch_dir_sig.get())
+                        .text_size(px(10.5))
+                        .text_color(move || theme().foreground),
+                ),
+        )
         .child(search_input(
             "FTS5 search buffer notes...",
             note_q,
@@ -1138,43 +1489,201 @@ fn search_tools_panel(
     dispatch: impl Fn(CommandId) + Copy + 'static,
     on_fix_spelling: impl Fn(SpellIssue, String) + Copy + 'static,
     on_add_dict_word: impl Fn(String) + Copy + 'static,
+    on_jump_to_line: impl Fn(u32, u32) + Copy + 'static,
 ) -> impl IntoElement {
     let find_q = cx.find_query;
     let buf = cx.buffer_text;
+    let lang_sig = cx.active_lang;
     let services = cx.services;
     let spell_enabled = cx.spell_check_enabled;
     let spell_rev = cx.spell_rev;
+    let ws_rev = cx.workspace_root_rev;
+
+    let case_sensitive = signal(false);
+    let use_regex = signal(false);
+    let include_glob = signal(String::new());
+    let text_tools_expanded = signal(false);
+
+    let ws_matches = computed(move || {
+        let _rev = ws_rev.get();
+        let q = find_q.get();
+        if q.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = services.with(|s| s.workspace_root.clone());
+        let query = WorkspaceReplaceQuery {
+            pattern: q,
+            replacement: String::new(),
+            case_sensitive: case_sensitive.get(),
+            use_regex: use_regex.get(),
+            include_glob: include_glob.get(),
+            exclude_glob: String::new(),
+        };
+        preview_workspace_replace(&root, &query, 40)
+    });
+
+    let toggle_pill = |label: &'static str, tip: &'static str, sig: Signal<bool>| {
+        button()
+            .on_press(move || sig.update(|v| *v = !*v))
+            .accessibility_label(tip)
+            .tooltip(bar_tooltip(tip))
+            .cursor(Cursor::Pointer)
+            .selected(move || sig.get())
+            .h(px(24.0))
+            .px(px(7.0))
+            .rounded(px(4.0))
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(move || {
+                if sig.get() {
+                    theme().primary
+                } else {
+                    theme().border
+                }
+            })
+            .bg(move || {
+                if sig.get() {
+                    theme().primary
+                } else {
+                    theme().secondary
+                }
+            })
+            .hover(|s| s.bg(move || theme().accent))
+            .child(
+                text(label)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        if sig.get() {
+                            theme().primary_foreground
+                        } else {
+                            theme().secondary_foreground
+                        }
+                    }),
+            )
+    };
 
     view()
         .flex_col()
         .gap_2()
-        .child(section_label("FIND IN ACTIVE BUFFER"))
-        .child(search_input("Search text or regex...", find_q, move |_| {}))
-        .child(kv_row("Matches", move || {
-            let q = find_q.get();
-            if q.is_empty() {
-                return "0".to_owned();
-            }
-            let text_now = buf.get();
-            find_matches(&text_now, &q, SearchOptions::default()).map_or_else(
-                |_| "Invalid regex".to_owned(),
-                |m| format!("{} hit(s)", m.len()),
-            )
-        }))
-        .child(kv_row("Regex Mode", move || {
-            let q = find_q.get();
-            if q.is_empty() {
-                return "Ready".to_owned();
-            }
-            let opts = SearchOptions {
-                mode: SearchMode::Regex,
-                ..Default::default()
-            };
-            find_matches(&buf.get(), &q, opts).map_or_else(
-                |_| "Pattern error".to_owned(),
-                |m| format!("{} regex hit(s)", m.len()),
-            )
-        }))
+        .child(section_label("SEARCH IN WORKSPACE FILES"))
+        .child(search_input(
+            "Search across workspace files...",
+            find_q,
+            move |_| {},
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(toggle_pill("Aa", "Match Case", case_sensitive))
+                .child(toggle_pill(".*", "Use Regular Expression", use_regex))
+                .child(view().flex_1())
+                .child(action_button("In File", ButtonVariant::Ghost, move || {
+                    dispatch(CommandId::OpenFindInFile);
+                }))
+                .child(action_button(
+                    "Replace…",
+                    ButtonVariant::Secondary,
+                    move || {
+                        dispatch(CommandId::OpenWorkspaceReplace);
+                    },
+                )),
+        )
+        .child(search_input(
+            "Files to include (e.g. *.typ, *.rs)...",
+            include_glob,
+            move |_| {},
+        ))
+        .child(
+            text(move || {
+                let q = find_q.get();
+                if q.trim().is_empty() {
+                    return "Type to search files | Press Ctrl+F to find in the active file"
+                        .to_owned();
+                }
+                ws_matches.with(|res| match res {
+                    Ok(files) if files.is_empty() => "No matches found in workspace".to_owned(),
+                    Ok(files) => {
+                        let total_hits: usize = files.iter().map(|f| f.total_matches).sum();
+                        format!("{total_hits} match(es) in {} file(s)", files.len())
+                    }
+                    Err(err) => format!("Regex error: {err}"),
+                })
+            })
+            .text_xs()
+            .text_color(move || {
+                ws_matches.with(|res| {
+                    if res.is_err() {
+                        theme().destructive
+                    } else {
+                        theme().muted_foreground
+                    }
+                })
+            }),
+        )
+        .child(view().flex_col().gap_1().child(each(
+            move || {
+                ws_matches.with(|res| {
+                    let Ok(files) = res else {
+                        return Vec::new();
+                    };
+                    let mut rows: Vec<(PathBuf, String, u32, String)> = Vec::new();
+                    for file in files.iter().take(20) {
+                        for line in file.lines.iter().take(4) {
+                            rows.push((
+                                file.abs_path.clone(),
+                                file.rel_path.clone(),
+                                u32::try_from(line.line_number).unwrap_or(1),
+                                line.before.trim().chars().take(72).collect(),
+                            ));
+                        }
+                    }
+                    rows
+                })
+            },
+            |(path, _, line_num, _)| format!("{}:{line_num}", path.display()),
+            move |row_sig, _idx| {
+                let (abs_path, rel_path, line_num, excerpt) = row_sig.get_untracked();
+                let open_path = abs_path.clone();
+                let open_name = abs_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&rel_path)
+                    .to_owned();
+                let header = format!("{rel_path}:{line_num}");
+                button()
+                    .on_press(move || {
+                        open_file_path_in_explorer(&cx, &open_path, &open_name, dispatch);
+                        on_jump_to_line(line_num, 0);
+                    })
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .flex_col()
+                    .items_start()
+                    .gap(px(2.0))
+                    .bg(move || theme().background)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .hover(|s| s.bg(move || theme().accent))
+                    .child(
+                        text(header)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().primary),
+                    )
+                    .child(
+                        text(excerpt)
+                            .text_xs()
+                            .text_left()
+                            .text_color(move || theme().foreground),
+                    )
+            },
+        )))
         .child(section_label("OFFLINE SPELL CHECK (F7)"))
         .child(sidebar_button(
             move || {
@@ -1194,17 +1703,23 @@ fn search_tools_panel(
                     move || {
                         let _ = spell_rev.get();
                         let txt = buf.get();
+                        let lang = lang_sig.get();
                         if txt.len() > 250_000 {
                             return Vec::new();
                         }
-                        services.with(|s| s.spell_checker.check_text(&txt, 16))
+                        services.with(|s| {
+                            s.spell_checker
+                                .check_text_for_language(&txt, lang.as_str(), 16)
+                        })
                     },
                     |iss| format!("{}:{}:{}", iss.line, iss.start_col, iss.word),
                     move |iss_sig, _idx| {
                         let iss = iss_sig.get_untracked();
                         let top_suggestion = iss.suggestions.first().cloned();
                         let word_for_add = iss.word.clone();
-                        let header = format!("L{}: \"{}\"", iss.line + 1, iss.word);
+                        let jump_line = iss.line.saturating_add(1);
+                        let jump_col = iss.start_col;
+                        let header = format!("L{jump_line}: \"{}\"", iss.word);
                         let mut row = view()
                             .flex_col()
                             .gap_1()
@@ -1214,10 +1729,18 @@ fn search_tools_panel(
                             .border_1()
                             .border_color(move || theme().border)
                             .child(
-                                text(header)
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
+                                button()
+                                    .on_press(move || on_jump_to_line(jump_line, jump_col))
+                                    .w_full()
+                                    .justify_start()
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(
+                                        text(header)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
+                                    ),
                             );
                         let mut actions = view().flex_row().gap_1().items_center();
                         if let Some(sug) = top_suggestion {
@@ -1240,111 +1763,153 @@ fn search_tools_panel(
                 ))
             },
         ))
-        .child(section_label("CONVERT CASE (SELECTION OR BUFFER)"))
-        .child(sidebar_button(
-            "Title Case (Smart AP/Chicago)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::TransformTitleCase),
+        // Collapsible Text Tools & Transforms drawer (collapsed by default so Search stays clean!)
+        .child(
+            button()
+                .on_press(move || text_tools_expanded.update(|v| *v = !*v))
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .mt(px(4.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .justify_start()
+                .gap_1()
+                .bg(move || theme().secondary)
+                .border_1()
+                .border_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent))
+                .child(
+                    text(move || {
+                        if text_tools_expanded.get() {
+                            "▾ Text Tools & Transforms"
+                        } else {
+                            "▸ Text Tools & Transforms"
+                        }
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().secondary_foreground),
+                ),
+        )
+        .child(when(
+            move || text_tools_expanded.get(),
+            move || {
+                view()
+                    .flex_col()
+                    .gap_1()
+                    .pt(px(2.0))
+                    .child(section_label("CONVERT CASE (SELECTION OR BUFFER)"))
+                    .child(sidebar_button(
+                        "Title Case (Smart AP/Chicago)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::TransformTitleCase),
+                    ))
+                    .child(sidebar_button(
+                        "UPPERCASE",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::TransformUppercase),
+                    ))
+                    .child(sidebar_button(
+                        "lowercase",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::TransformLowercase),
+                    ))
+                    .child(sidebar_button(
+                        "Sentence case",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::TransformSentenceCase),
+                    ))
+                    .child(sidebar_button(
+                        "camelCase / snake_case / kebab-case",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::TransformSnakeCase),
+                    ))
+                    .child(section_label("WRITING & LINE OPERATIONS"))
+                    .child(sidebar_button(
+                        "Sort Lines Ascending (A → Z)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::SortLinesAscending),
+                    ))
+                    .child(sidebar_button(
+                        "Remove Duplicate Lines",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::DeduplicateLines),
+                    ))
+                    .child(sidebar_button(
+                        "Remove Empty Lines",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::RemoveEmptyLines),
+                    ))
+                    .child(sidebar_button(
+                        "Join Lines (Ctrl+Alt+J)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::JoinLines),
+                    ))
+                    .child(sidebar_button(
+                        "Wrap Lines at 80 Columns",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::WrapLines80),
+                    ))
+                    .child(sidebar_button(
+                        "Trim Trailing Whitespace (Ctrl+K X)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::TrimTrailingWhitespace),
+                    ))
+                    .child(sidebar_button(
+                        "Smart Curly Quotes (“ ”)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::SmartQuotes),
+                    ))
+                    .child(sidebar_button(
+                        "Number Lines (1. 2. 3.)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::NumberLines),
+                    ))
+                    .child(sidebar_button(
+                        "Toggle Bullet List (- )",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::ToggleBulletLines),
+                    ))
+                    .child(sidebar_button(
+                        "Slugify (url-friendly)",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::SlugifyText),
+                    ))
+                    .child(section_label("ENCODE, FORMAT & HEX"))
+                    .child(sidebar_button(
+                        "Pretty Format JSON",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::FormatJsonBuffer),
+                    ))
+                    .child(sidebar_button(
+                        "Base64 Encode",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::Base64EncodeText),
+                    ))
+                    .child(sidebar_button(
+                        "URL Encode",
+                        ButtonVariant::Ghost,
+                        move || dispatch(CommandId::UrlEncodeText),
+                    ))
+                    .child(sidebar_button(
+                        "Open Hex Data Inspector",
+                        ButtonVariant::Secondary,
+                        move || dispatch(CommandId::ToggleHexView),
+                    ))
+                    .child(kv_row("BLAKE3 Hash", move || {
+                        let h = compute_hash(buf.get().as_bytes(), HashAlgo::Blake3);
+                        h.chars().take(12).collect::<String>()
+                    }))
+            },
         ))
-        .child(sidebar_button(
-            "UPPERCASE",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::TransformUppercase),
-        ))
-        .child(sidebar_button(
-            "lowercase",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::TransformLowercase),
-        ))
-        .child(sidebar_button(
-            "Sentence case",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::TransformSentenceCase),
-        ))
-        .child(sidebar_button(
-            "camelCase / snake_case / kebab-case",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::TransformSnakeCase),
-        ))
-        .child(section_label("WRITING & LINE OPERATIONS"))
-        .child(sidebar_button(
-            "Sort Lines Ascending (A → Z)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::SortLinesAscending),
-        ))
-        .child(sidebar_button(
-            "Remove Duplicate Lines",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::DeduplicateLines),
-        ))
-        .child(sidebar_button(
-            "Remove Empty Lines",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::RemoveEmptyLines),
-        ))
-        .child(sidebar_button(
-            "Join Lines (Ctrl+Alt+J)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::JoinLines),
-        ))
-        .child(sidebar_button(
-            "Wrap Lines at 80 Columns",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::WrapLines80),
-        ))
-        .child(sidebar_button(
-            "Trim Trailing Whitespace (Ctrl+K X)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::TrimTrailingWhitespace),
-        ))
-        .child(sidebar_button(
-            "Smart Curly Quotes (“ ”)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::SmartQuotes),
-        ))
-        .child(sidebar_button(
-            "Number Lines (1. 2. 3.)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::NumberLines),
-        ))
-        .child(sidebar_button(
-            "Toggle Bullet List (- )",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::ToggleBulletLines),
-        ))
-        .child(sidebar_button(
-            "Slugify (url-friendly)",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::SlugifyText),
-        ))
-        .child(section_label("ENCODE, FORMAT & HEX"))
-        .child(sidebar_button(
-            "Pretty Format JSON",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::FormatJsonBuffer),
-        ))
-        .child(sidebar_button(
-            "Base64 Encode",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::Base64EncodeText),
-        ))
-        .child(sidebar_button(
-            "URL Encode",
-            ButtonVariant::Ghost,
-            move || dispatch(CommandId::UrlEncodeText),
-        ))
-        .child(sidebar_button(
-            "Open Hex Data Inspector",
-            ButtonVariant::Secondary,
-            move || dispatch(CommandId::ToggleHexView),
-        ))
-        .child(kv_row("BLAKE3 Hash", move || {
-            let h = compute_hash(buf.get().as_bytes(), HashAlgo::Blake3);
-            h.chars().take(12).collect::<String>()
-        }))
 }
 
-fn source_control_panel(cx: PanelContext) -> impl IntoElement {
+fn source_control_panel(
+    cx: PanelContext,
+    dispatch: impl Fn(CommandId) + Copy + 'static,
+) -> impl IntoElement {
     let services = cx.services;
     let commit_msg = cx.commit_msg;
     let buf = cx.buffer_text;
@@ -1371,26 +1936,131 @@ fn source_control_panel(cx: PanelContext) -> impl IntoElement {
             .text_xs()
             .text_color(move || theme().muted_foreground),
         )
-        .child(section_label("LOCAL GIT & COMMIT GRAPH"))
-        .child(kv_row("Gutter Hunks", move || {
+        .child(section_label("DIFF & HISTORY TOOLS"))
+        .child(sidebar_button(
+            "Side-by-Side Split Diff (Ctrl+Alt+V)",
+            ButtonVariant::Secondary,
+            move || dispatch(CommandId::OpenSplitDiff),
+        ))
+        .child(sidebar_button(
+            "Inline Diff Hunk at Cursor (Alt+F3)",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::ToggleInlineDiffHunk),
+        ))
+        .child(sidebar_button(
+            "File Timeline & Local History (Alt+Shift+Y)",
+            ButtonVariant::Ghost,
+            move || dispatch(CommandId::OpenFileTimeline),
+        ))
+        .child(section_label("CHANGED FILES"))
+        .child(kv_row("Active File vs HEAD", move || {
             let cur = buf.get();
-            format!(
-                "{} hunk(s) vs empty",
-                services.with(|s| s.count_diff_hunks("", &cur))
-            )
+            let active_path = cx.wb.with(|w| {
+                w.active_tab().and_then(|t| match &t.kind {
+                    TabKind::File { path: Some(p) } => Some(PathBuf::from(p)),
+                    _ => None,
+                })
+            });
+            let Some(file_path) = active_path else {
+                return "Unsaved buffer".to_owned();
+            };
+            let root = services.with(|s| s.workspace_root.clone());
+            match head_file_content(&root, &file_path) {
+                Some(head_txt) => {
+                    let n = services.with(|s| s.count_diff_hunks(&head_txt, &cur));
+                    if n == 0 {
+                        "Clean (matches HEAD)".to_owned()
+                    } else {
+                        format!("{n} hunk(s) modified")
+                    }
+                }
+                None => "Untracked / outside Git".to_owned(),
+            }
         }))
-        .child(kv_row("Commit Graph", move || {
-            services.with(|s| s.sample_graph_lane_summary())
-        }))
-        .child(section_label("MULTI-FORGE & IDENTITY GUARD"))
+        .child(when(
+            move || cx.git_file_badges.with(HashMap::is_empty),
+            move || {
+                text("Working tree clean (or not a Git repository).")
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(view().flex_col().gap_1().child(each(
+            move || {
+                let root = services.with(|s| s.workspace_root.clone());
+                let mut rows: Vec<(PathBuf, String, GitFileBadge)> = cx.git_file_badges.with(|m| {
+                    m.iter()
+                        .map(|(p, &badge)| {
+                            let rel = p
+                                .strip_prefix(&root)
+                                .unwrap_or(p.as_path())
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            (p.clone(), rel, badge)
+                        })
+                        .collect()
+                });
+                rows.sort_by(|a, b| a.1.cmp(&b.1));
+                rows.truncate(40);
+                rows
+            },
+            |(p, _, b)| format!("{}|{}", p.display(), b.code()),
+            move |row_sig, _idx| {
+                let (abs_path, rel_path, badge) = row_sig.get_untracked();
+                let open_path = abs_path.clone();
+                let open_name = abs_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&rel_path)
+                    .to_owned();
+                button()
+                    .on_press(move || {
+                        open_file_path_in_explorer(&cx, &open_path, &open_name, dispatch);
+                    })
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .bg(move || theme().background)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .hover(|s| s.bg(move || theme().accent))
+                    .child(
+                        text(rel_path)
+                            .text_xs()
+                            .text_left()
+                            .text_color(move || theme().foreground)
+                            .min_w(px(0.0))
+                            .flex_1(),
+                    )
+                    .child(pill_badge(badge.code()))
+            },
+        )))
+        .child(section_label("GIT REMOTES & FORGES"))
+        .child(when(
+            move || {
+                let _ = offline.get();
+                let _rev = cx.workspace_root_rev.get();
+                services.with(|s| s.forge_status_lines().is_empty())
+            },
+            move || {
+                text("No Git remotes configured in this folder.")
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
         .child(view().flex_col().gap_1().child(each(
             move || {
                 let _ = offline.get();
+                let _rev = cx.workspace_root_rev.get();
                 services.with(|s| s.forge_status_lines())
             },
             |row| row.0.clone(),
             move |row_sig, _idx| {
-                kv_row("Forge", move || {
+                kv_row("Remote", move || {
                     let (name, st) = row_sig.get();
                     format!("{name} [{st}]")
                 })
@@ -1406,7 +2076,10 @@ fn source_control_panel(cx: PanelContext) -> impl IntoElement {
         }))
 }
 
-fn outline_prose_panel(cx: PanelContext) -> impl IntoElement {
+fn outline_prose_panel(
+    cx: PanelContext,
+    on_jump_to_line: impl Fn(u32, u32) + Copy + 'static,
+) -> impl IntoElement {
     let rope_sig = cx.rope_state;
     let lang_sig = cx.active_lang;
     let buf_sig = cx.buffer_text;
@@ -1428,6 +2101,48 @@ fn outline_prose_panel(cx: PanelContext) -> impl IntoElement {
     view()
         .flex_col()
         .gap_2()
+        .child(section_label("DOCUMENT OUTLINE"))
+        .child(when(
+            move || extract_outline(&buf_sig.get(), lang_sig.get().as_str()).is_empty(),
+            move || {
+                text("No headings or symbols found in this file.")
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(view().flex_col().gap_1().child(each(
+            move || extract_outline(&buf_sig.get(), lang_sig.get().as_str()),
+            |sym| format!("{}:{}:{:?}", sym.start_line, sym.name, sym.kind),
+            move |sym_sig, _idx| {
+                let sym = sym_sig.get_untracked();
+                let line_1 = u32::try_from(sym.start_line.saturating_add(1)).unwrap_or(1);
+                let kind_tag = short_symbol_kind_badge(sym.kind);
+                button()
+                    .on_press(move || on_jump_to_line(line_1, 0))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .hover(|s| s.bg(move || theme().accent))
+                    .child(pill_badge(kind_tag))
+                    .child(
+                        text(sym.name)
+                            .text_xs()
+                            .text_left()
+                            .text_color(move || theme().foreground)
+                            .min_w(px(0.0))
+                            .flex_1(),
+                    )
+                    .child(
+                        text(format!("L{line_1}"))
+                            .text_size(px(10.5))
+                            .text_color(move || theme().muted_foreground),
+                    )
+            },
+        )))
         .child(section_label("SYNTAX-AWARE PROSE ANALYTICS"))
         .child(kv_row("Prose Words", move || {
             prose.get().prose_words.to_string()
@@ -1463,29 +2178,43 @@ fn outline_prose_panel(cx: PanelContext) -> impl IntoElement {
         .child(kv_row("Rainbow Brackets", move || {
             let brackets = find_rainbow_brackets(&buf_sig.get());
             let errors = brackets.iter().filter(|b| b.depth.is_none()).count();
-            format!("{} total · {} unmatched", brackets.len(), errors)
+            format!("{} total | {} unmatched", brackets.len(), errors)
         }))
-        .child(section_label("DOCUMENT OUTLINE"))
-        .child(view().flex_col().gap_1().child(each(
-            move || extract_outline(&buf_sig.get(), lang_sig.get().as_str()),
-            |sym| format!("{}:{}", sym.start_line, sym.name),
-            move |sym_sig, _idx| {
-                kv_row("L", move || {
-                    let s = sym_sig.get();
-                    format!("{}  ({:?} · L{})", s.name, s.kind, s.start_line + 1)
-                })
-            },
-        )))
 }
 
-fn lsp_dap_panel(cx: PanelContext) -> impl IntoElement {
+fn lsp_dap_panel(
+    cx: PanelContext,
+    dispatch: impl Fn(CommandId) + Copy + 'static,
+) -> impl IntoElement {
     let services = cx.services;
     let lang_sig = cx.active_lang;
+    let cursor_line = cx.current_cursor_line;
     let bp_rev = signal(0_u64);
 
     view()
         .flex_col()
         .gap_2()
+        .child(section_label("PROBLEMS & DIAGNOSTICS"))
+        .child(sidebar_button(
+            "Open Problems & TODOs Drawer (Ctrl+Alt+T)",
+            ButtonVariant::Primary,
+            move || dispatch(CommandId::ToggleTroubleDrawer),
+        ))
+        .child(
+            view()
+                .flex_row()
+                .gap_1()
+                .child(action_button(
+                    "Prev Problem (Shift+F8)",
+                    ButtonVariant::Secondary,
+                    move || dispatch(CommandId::PrevDiagnostic),
+                ))
+                .child(action_button(
+                    "Next Problem (F8)",
+                    ButtonVariant::Secondary,
+                    move || dispatch(CommandId::NextDiagnostic),
+                )),
+        )
         .child(section_label("LSP 3.18 & :MASON TOOLCHAINS"))
         .child(kv_row("Built-In Toolchains", move || {
             format!(
@@ -1519,11 +2248,16 @@ fn lsp_dap_panel(cx: PanelContext) -> impl IntoElement {
             services.with(|s| s.breakpoints.len().to_string())
         }))
         .child(sidebar_button(
-            "Toggle Line 1 Breakpoint",
+            move || format!("Toggle Breakpoint at Line {}", cursor_line.get()),
             ButtonVariant::Secondary,
             move || {
+                let line = cursor_line.get_untracked().max(1);
+                let target = cx
+                    .wb
+                    .with_untracked(|w| w.active_tab().map(|t| t.title.clone()))
+                    .unwrap_or_else(|| "active_buffer".to_owned());
                 services.with_mut(|mut s| {
-                    s.breakpoints.toggle_line("active_buffer", 1);
+                    s.breakpoints.toggle_line(&target, line);
                 });
                 bp_rev.update(|v| *v += 1);
             },
@@ -1544,9 +2278,27 @@ fn sessions_security_panel(
         .gap_2()
         .child(section_label("3-TIER INPUT MODE (VS CODE DEFAULT)"))
         .child(sidebar_button(
-            move || format!("Active Mode: {:?}", profile.get()),
+            move || {
+                let mode = match profile.get() {
+                    InputProfile::StandardVsCode => "VS Code",
+                    InputProfile::VimLazyVim => "Vim / LazyVim",
+                    InputProfile::Hybrid => "Hybrid",
+                };
+                format!("Active Mode: {mode}")
+            },
             ButtonVariant::Primary,
             move || dispatch(CommandId::CycleInputProfile),
+        ))
+        .child(section_label("SCRATCH / HOME STORAGE"))
+        .child(
+            text(move || cx.scratch_home_dir.get())
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(sidebar_button(
+            "Set Scratch / Home Folder...",
+            ButtonVariant::Secondary,
+            move || dispatch(CommandId::ChooseScratchHomeFolder),
         ))
         .child(section_label("COMMAND CHAINS"))
         .child(sidebar_button(
@@ -1595,10 +2347,12 @@ fn sessions_security_panel(
             }
         }))
         .child(kv_row("Remote Targets", move || {
-            format!(
-                "{} configured (SSH/WSL2)",
-                services.with(|s| s.remote_targets.len())
-            )
+            let count = services.with(|s| s.remote_targets.len());
+            if count == 0 {
+                "None configured".to_owned()
+            } else {
+                format!("{count} configured (SSH/WSL2)")
+            }
         }))
 }
 
@@ -1747,13 +2501,18 @@ fn open_file_path_in_explorer(
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
+    let is_binary = is_binary_file_path(path);
     let decoded = ecclesia_text::decode_bytes(&bytes);
     let content = decoded.text;
-    let lang = ecclesia_editor::detect_language(Some(name), &content)
-        .unwrap_or("text")
-        .to_owned();
-    let is_typst = crate::preview_tabs::is_typst_document(&lang, name);
-    let is_md = crate::preview_tabs::is_markdown_document(&lang, name, false);
+    let lang = if is_binary {
+        "text".to_owned()
+    } else {
+        ecclesia_editor::detect_language(Some(name), &content)
+            .unwrap_or("text")
+            .to_owned()
+    };
+    let is_typst = !is_binary && crate::preview_tabs::is_typst_document(&lang, name);
+    let is_md = !is_binary && crate::preview_tabs::is_markdown_document(&lang, name, false);
     flush_live_buffer_to_workbench(cx);
     cx.wb.update(|w| {
         w.open_tab(
@@ -1770,6 +2529,13 @@ fn open_file_path_in_explorer(
         }
     });
     sync_active_tab_into_signals(cx);
+    if is_binary {
+        cx.hex_mode.set(true);
+        cx.toast_status.set(SharedString::from(format!(
+            "Opened binary file {name} in Hex Inspector"
+        )));
+        return;
+    }
     if is_typst || (is_md && cx.services.with(|s| s.user_settings.markdown_auto_preview)) {
         dispatch(CommandId::OpenPreviewToSide);
     }
@@ -1826,6 +2592,19 @@ fn normalize_typst_path_key(path: &Path) -> String {
 #[must_use]
 fn paths_match_typst_entry(row_path: &Path, main_path: &Path) -> bool {
     normalize_typst_path_key(row_path) == normalize_typst_path_key(main_path)
+}
+
+/// Returns a short, crisp outline kind badge (`H`, `fn`, `type`, `mod`, `trait`, `let`).
+#[must_use]
+const fn short_symbol_kind_badge(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::Heading => "H",
+        SymbolKind::Function => "fn",
+        SymbolKind::Struct => "type",
+        SymbolKind::Module => "mod",
+        SymbolKind::Trait => "trait",
+        SymbolKind::Variable => "let",
+    }
 }
 
 /// Validates a relative path typed into the Explorer's inline `New File` box, rejecting

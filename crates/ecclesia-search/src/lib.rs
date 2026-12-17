@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod column_editor;
+pub mod completion_engine;
 pub mod find_replace;
 pub mod fuzzy_picker;
 pub mod hex_inspector;
@@ -24,6 +25,12 @@ pub mod transforms;
 pub mod workspace_replace;
 
 pub use column_editor::{ColumnSpec, Padding, Radix, apply_column_edit, preview_column_values};
+pub use completion_engine::{
+    BufferTokenIndex, CompletionCandidate, CompletionRecencyCache, CompletionSourceKind,
+    LocalCompletionQuery, PathCompletionContext, WorkspaceTokenPool, builtin_language_snippets,
+    collect_local_completions, complete_filesystem_paths, ensemble_completion_score,
+    extract_path_context_at_cursor, language_completion_keywords,
+};
 pub use find_replace::{
     CaseSensitivity, DotMatchesNewline, FileSearchMatches, MatchSpan, ProjectLineMatch,
     SearchError, SearchMode, SearchOptions, WordBoundary, find_matches, replace_all,

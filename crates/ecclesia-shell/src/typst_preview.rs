@@ -87,7 +87,7 @@ impl PreviewZoomEasier {
         self.set_target(self.target_pct + delta_pct);
     }
 
-    fn step_frame(&mut self) -> (bool, f32) {
+    fn step_frame_dt(&mut self, dt_factor: f32) -> (bool, f32) {
         if !self.animating {
             return (false, self.current_pct);
         }
@@ -97,7 +97,13 @@ impl PreviewZoomEasier {
             self.animating = false;
             return (true, self.current_pct);
         }
-        let next = (self.current_pct + diff * PREVIEW_ZOOM_EASE_FACTOR).clamp(50.0, 300.0);
+        let dt = if dt_factor.is_finite() && dt_factor > 0.0 {
+            dt_factor.clamp(0.05, 4.0)
+        } else {
+            1.0
+        };
+        let ease = 1.0 - (1.0 - PREVIEW_ZOOM_EASE_FACTOR).powf(dt);
+        let next = (self.current_pct + diff * ease).clamp(50.0, 300.0);
         if (self.target_pct - next).abs() < PREVIEW_ZOOM_SNAP_PCT {
             self.current_pct = self.target_pct;
             self.animating = false;
@@ -622,6 +628,11 @@ pub fn page_display_size_f32(
 #[must_use]
 pub fn compute_fit_width_zoom(page: &RenderedTypstPage, viewport_w: f32, slide_mode: bool) -> f32 {
     let _ = page;
+    compute_fit_width_zoom_for_viewport(viewport_w, slide_mode)
+}
+
+#[must_use]
+fn compute_fit_width_zoom_for_viewport(viewport_w: f32, slide_mode: bool) -> f32 {
     if !viewport_w.is_finite() || viewport_w <= 0.0 {
         return 100.0;
     }
@@ -1069,6 +1080,8 @@ pub(crate) struct TypstPreviewSignals {
     pub goto_page_input: Signal<String>,
     pub current_page: Signal<usize>,
     pub viewport_size: Signal<(f32, f32)>,
+    pub smooth_scrolling: Signal<bool>,
+    pub last_user_scroll_at: Signal<Option<std::time::Instant>>,
     pub scroll_ref: ElementRef,
 }
 
@@ -1370,6 +1383,7 @@ pub(crate) fn typst_bottom_status_strip(
     let zoom_f32 = sigs.zoom_f32;
     let slide_mode = sigs.slide_mode;
     let jump_flash = sigs.jump_flash;
+    let smooth_scrolling = sigs.smooth_scrolling;
     let scroll_ref = sigs.scroll_ref;
 
     let goto_open = signal(false);
@@ -1391,7 +1405,7 @@ pub(crate) fn typst_bottom_status_strip(
                     slide_mode.get_untracked(),
                 )
             });
-            scroll_ref.scroll_to(point(px(0.0), px(y)), true);
+            scroll_ref.scroll_to(point(px(0.0), px(y)), smooth_scrolling.get_untracked());
             current_page.set(target_idx);
             let next_seq = jump_flash
                 .get_untracked()
@@ -1428,7 +1442,7 @@ pub(crate) fn typst_bottom_status_strip(
                             "Compiling...".to_owned()
                         } else if !s.pages.is_empty() {
                             let mode = if s.watch_active { "live" } else { "ok" };
-                            format!("{}p · {}ms · {mode}", s.pages.len(), s.compile_time_ms)
+                            format!("{}p | {}ms | {mode}", s.pages.len(), s.compile_time_ms)
                         } else if s.detected_typst.is_some() {
                             "Ready".to_owned()
                         } else {
@@ -1608,14 +1622,19 @@ fn render_preview_viewport_core(
     let search = sigs.search;
     let current_page = sigs.current_page;
     let viewport_size = sigs.viewport_size;
+    let smooth_scrolling = sigs.smooth_scrolling;
+    let last_user_scroll_at = sigs.last_user_scroll_at;
     let scroll_ref = sigs.scroll_ref;
 
     // Non-reactive scroll metrics + change-gated `visible_window`: `on_scroll` NEVER triggers
     // reactive re-evaluations per pixel; it only notifies when the visible `[lo, hi]` page window
     // or active page index crosses a page boundary (~0.5 Hz instead of 120 Hz!).
-    let last_scroll_y = Rc::new(Cell::new(0.0_f32));
+    let last_scroll_y = Rc::new(Cell::new(preview_scroll_y.get_untracked().max(0.0)));
     let last_viewport_h = Rc::new(Cell::new(760.0_f32));
+    let zoom_virtual_scroll_y: Rc<Cell<Option<f32>>> = Rc::new(Cell::new(None));
     let visible_window: Signal<(usize, usize)> = signal((0, VIRTUAL_OVERSCAN_PAGES + 2));
+    let total_pages = computed(move || live_state.with(|s| s.pages.len()));
+    let has_pages = computed(move || total_pages.get() > 0);
     let themed_sidecar_rev: Signal<u64> = signal(0);
     let rgba_src_cache = RgbaImageSrcCache::default();
 
@@ -1724,8 +1743,12 @@ fn render_preview_viewport_core(
         let smooth_ref = Rc::clone(&smooth_zoom);
         let running_ref = Rc::clone(&zoom_pump_running);
         let sy_ref = Rc::clone(&last_scroll_y);
+        let virtual_sy_ref = Rc::clone(&zoom_virtual_scroll_y);
         let vh_ref = Rc::clone(&last_viewport_h);
         move || {
+            if virtual_sy_ref.get().is_none() {
+                virtual_sy_ref.set(Some(sy_ref.get()));
+            }
             if running_ref.get() {
                 return;
             }
@@ -1733,32 +1756,42 @@ fn render_preview_viewport_core(
             let smooth = Rc::clone(&smooth_ref);
             let running = Rc::clone(&running_ref);
             let sy_cell = Rc::clone(&sy_ref);
+            let virtual_sy = Rc::clone(&virtual_sy_ref);
             let vh_cell = Rc::clone(&vh_ref);
             spawn(async move {
+                let mut last_tick = std::time::Instant::now();
                 loop {
+                    next_frame().await;
+                    let now = std::time::Instant::now();
+                    let dt_secs = now.saturating_duration_since(last_tick).as_secs_f32();
+                    last_tick = now;
+                    let dt_factor = (dt_secs * 60.0).clamp(0.1, 4.0);
+
                     let prev_pct = zoom_f32.get_untracked();
-                    let (updated, next_pct) = smooth.borrow_mut().step_frame();
+                    let (updated, next_pct) = smooth.borrow_mut().step_frame_dt(dt_factor);
                     if !updated {
                         break;
                     }
                     if (next_pct - prev_pct).abs() > 0.001 {
                         zoom_f32.set(next_pct);
-                        let old_sy = sy_cell.get();
+                        let base_sy = virtual_sy.get().unwrap_or_else(|| sy_cell.get());
                         let anchored =
-                            anchor_preview_scroll_y(old_sy, prev_pct, next_pct, vh_cell.get());
-                        if (anchored - old_sy).abs() > 0.5 {
-                            sy_cell.set(anchored);
-                            scroll_ref.scroll_to(point(px(0.0), px(anchored)), false);
+                            anchor_preview_scroll_y(base_sy, prev_pct, next_pct, vh_cell.get());
+                        virtual_sy.set(Some(anchored));
+                        sy_cell.set(anchored);
+                        scroll_ref.scroll_to(point(px(0.0), px(anchored)), false);
+                        if (anchored - preview_scroll_y.get_untracked()).abs() > 2.0 {
+                            preview_scroll_y.set(anchored);
                         }
                     }
                     if !smooth.borrow().animating {
                         break;
                     }
-                    next_frame().await;
                 }
+                virtual_sy.set(None);
                 running.set(false);
                 // Trigger zoom-exact on-demand vector re-rasterization for visible pages once
-                // the smooth zoom transition settles (crisp at 200%–300% zoom).
+                // the smooth zoom transition settles (crisp at 200%-300% zoom).
                 let settled_pct = zoom_f32.get_untracked();
                 let (lo, hi) = visible_window.get_untracked();
                 on_zoom_settled(lo, hi, target_preview_pixel_per_pt(settled_pct));
@@ -1770,23 +1803,21 @@ fn render_preview_viewport_core(
     // automatically snap the preview zoom to fill the available viewport width whenever the
     // viewport resizes (window resize, sidebar drag, or editor/preview splitter drag) or when
     // the first compiled page arrives — directly snapping `zoom_f32` without running the
-    // scroll-anchoring pump so the page never bounces!
+    // scroll-anchoring pump so the page never bounces, and memoizing `has_pages` so lazy
+    // off-screen page rasterization never wakes this effect during scrolling.
     {
         let smooth_fit = Rc::clone(&smooth_zoom);
+        let virtual_sy_fit = Rc::clone(&zoom_virtual_scroll_y);
         effect(move || {
-            if !fit_width_active.get() {
+            if !fit_width_active.get() || !has_pages.get() {
                 return;
             }
             let (vw, _) = viewport_size.get();
             let sm = slide_mode.get();
-            let first_page = live_state.with(|s| s.pages.first().cloned());
             if vw < 140.0 {
                 return;
             }
-            let Some(page) = first_page else {
-                return;
-            };
-            let target = compute_fit_width_zoom(&page, vw, sm);
+            let target = compute_fit_width_zoom_for_viewport(vw, sm);
             let cur = zoom_f32.get_untracked();
             if (target - cur).abs() >= 1.5 {
                 {
@@ -1795,6 +1826,7 @@ fn render_preview_viewport_core(
                     st.target_pct = target;
                     st.animating = false;
                 }
+                virtual_sy_fit.set(None);
                 zoom_f32.set(target);
                 let rounded = target.round().clamp(50.0, 300.0) as u32;
                 if zoom_percent.get_untracked() != rounded {
@@ -1806,13 +1838,24 @@ fn render_preview_viewport_core(
         });
     }
 
-    // Whenever discrete `zoom_percent` changes (toolbar +/- / Fit Page / shortcuts),
-    // smoothly ease `zoom_f32` toward the new target without choppy jumps.
+    // Whenever discrete `zoom_percent` changes (toolbar +/- / Fit Page / shortcuts) while
+    // Fit-Width is inactive, smoothly ease `zoom_f32` toward the new target without fighting
+    // fractional Fit-Width targets or active `Ctrl + Wheel` nudges.
     {
         let smooth_eff = Rc::clone(&smooth_zoom);
         let kick_eff = kick_zoom_pump.clone();
         effect(move || {
             let target = zoom_percent.get() as f32;
+            if fit_width_active.get_untracked() {
+                return;
+            }
+            let already_headed_there = {
+                let st = smooth_eff.borrow();
+                st.animating && (st.target_pct.round() - target).abs() < 0.5
+            };
+            if already_headed_there {
+                return;
+            }
             let cur = zoom_f32.get_untracked();
             if (target - cur).abs() >= PREVIEW_ZOOM_SNAP_PCT {
                 {
@@ -1852,7 +1895,7 @@ fn render_preview_viewport_core(
                 slide_mode.get_untracked(),
             )
         });
-        scroll_ref.scroll_to(point(px(0.0), px(y)), true);
+        scroll_ref.scroll_to(point(px(0.0), px(y)), smooth_scrolling.get_untracked());
         if current_page.get_untracked() != rect.page_index {
             current_page.set(rect.page_index);
         }
@@ -1934,6 +1977,8 @@ fn render_preview_viewport_core(
     let vh_on_layout = Rc::clone(&last_viewport_h);
     let refresh_on_layout = refresh_window;
     let smooth_on_wheel = Rc::clone(&smooth_zoom);
+    let sy_on_wheel = Rc::clone(&last_scroll_y);
+    let virtual_sy_on_wheel = Rc::clone(&zoom_virtual_scroll_y);
     let kick_on_wheel = kick_zoom_pump;
 
     view()
@@ -2190,7 +2235,7 @@ fn render_preview_viewport_core(
         .child(
             scroll()
                 .element_ref(&scroll_ref)
-                .smooth_wheel(true)
+                .smooth_wheel(move || smooth_scrolling.get())
                 .flex_1()
                 .on_scroll(move |e: &ScrollEvent| {
                     let sy = e.offset.y.0;
@@ -2216,8 +2261,8 @@ fn render_preview_viewport_core(
                     }
                 })
                 .on_wheel(move |e: &WheelEvent| {
+                    let (_, dy) = e.delta.xy();
                     if e.modifiers.ctrl || e.modifiers.cmd {
-                        let (_, dy) = e.delta.xy();
                         let delta_pct = if dy < 0.0 {
                             10.0_f32
                         } else if dy > 0.0 {
@@ -2226,6 +2271,12 @@ fn render_preview_viewport_core(
                             0.0_f32
                         };
                         if delta_pct.abs() > 0.0 {
+                            let hold_sy =
+                                virtual_sy_on_wheel.get().unwrap_or_else(|| sy_on_wheel.get());
+                            virtual_sy_on_wheel.set(Some(hold_sy));
+                            // Interrupt NSH's concurrent vertical wheel step in the same mount
+                            // flush so `Ctrl + Wheel` zooms cleanly around the viewport center.
+                            scroll_ref.scroll_to(point(px(0.0), px(hold_sy)), false);
                             fit_width_active.set(false);
                             let target_u32 = {
                                 let mut st = smooth_on_wheel.borrow_mut();
@@ -2233,9 +2284,13 @@ fn render_preview_viewport_core(
                                 st.nudge(delta_pct);
                                 st.target_pct.round().clamp(50.0, 300.0) as u32
                             };
-                            zoom_percent.set(target_u32);
+                            if zoom_percent.get_untracked() != target_u32 {
+                                zoom_percent.set(target_u32);
+                            }
                             kick_on_wheel();
                         }
+                    } else if dy.abs() > 0.0 {
+                        last_user_scroll_at.set(Some(std::time::Instant::now()));
                     }
                 })
                 .bg(move || {
@@ -2650,7 +2705,8 @@ fn render_preview_viewport_core(
                                                                     });
                                                                 scroll_ref.scroll_to(
                                                                     point(px(0.0), px(scroll_y)),
-                                                                    true,
+                                                                    smooth_scrolling
+                                                                        .get_untracked(),
                                                                 );
                                                                 current_page.set(target_pg);
                                                                 let next_seq = jump_flash
@@ -3230,8 +3286,7 @@ fn render_preview_viewport_core(
                                                         .border_color(move || theme().border)
                                                         .child(
                                                             text(move || {
-                                                                let total = live_state
-                                                                    .with(|s| s.pages.len());
+                                                                let total = total_pages.get();
                                                                 format!(
                                                                     "Page {} / {total}",
                                                                     p_idx + 1
@@ -3290,6 +3345,7 @@ pub(crate) fn typst_popout_window_view(
     let search = popout_sigs.search;
     let current_page = popout_sigs.current_page;
     let jump_flash = popout_sigs.jump_flash;
+    let smooth_scrolling = popout_sigs.smooth_scrolling;
     let toolbar_icon_px = move || f32::from(icon_size_px.get()).clamp(14.0, 32.0);
 
     // Mirror SyncTeX jump events into this detached window's own scroll container.
@@ -3304,7 +3360,7 @@ pub(crate) fn typst_popout_window_view(
                     slide_mode.get_untracked(),
                 )
             });
-            popout_scroll_ref.scroll_to(point(px(0.0), px(y)), true);
+            popout_scroll_ref.scroll_to(point(px(0.0), px(y)), smooth_scrolling.get_untracked());
         }
     });
 
@@ -3339,7 +3395,7 @@ pub(crate) fn typst_popout_window_view(
                             "No pages".to_owned()
                         } else {
                             let cur = (current_page.get() + 1).min(total);
-                            format!("Pg {cur} / {total} · {}ms", s.compile_time_ms)
+                            format!("Pg {cur} / {total} | {}ms", s.compile_time_ms)
                         }
                     })
                 }))
@@ -4219,7 +4275,7 @@ pub(crate) fn typst_speaker_window_view(
                                         .text_color(move || theme().muted_foreground),
                                 )
                                 .child(
-                                    text("Drag on stage: Highlighter pen · C: Clear ink")
+                                    text("Drag on stage: Highlighter pen | C: Clear ink")
                                         .text_xs()
                                         .text_color(move || theme().muted_foreground),
                                 )
@@ -4571,5 +4627,50 @@ mod tests {
         assert!((target_preview_pixel_per_pt(266.0) - 2.75).abs() < 0.01);
         assert!((target_preview_pixel_per_pt(300.0) - 2.75).abs() < 0.01);
         assert!((target_preview_pixel_per_pt(f32::NAN) - 1.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn preview_zoom_easier_is_frame_rate_independent_and_anchor_is_reversible() {
+        let mut z60 = PreviewZoomEasier::new(100.0);
+        z60.set_target(180.0);
+        let mut z120 = PreviewZoomEasier::new(100.0);
+        z120.set_target(180.0);
+
+        let (_, p60) = z60.step_frame_dt(1.0);
+        let _ = z120.step_frame_dt(0.5);
+        let (_, p120) = z120.step_frame_dt(0.5);
+        assert!(
+            (p60 - p120).abs() < 0.02,
+            "two 120 Hz steps ({p120}) must match one 60 Hz step ({p60})"
+        );
+
+        // Lossless floating-point `virtual_scroll_y` round-trip across 100% -> 220% -> 100%.
+        let mut virtual_sy = 1_840.0_f32;
+        let vh = 760.0_f32;
+        let mut prev_pct = 100.0_f32;
+        let mut zoom = PreviewZoomEasier::new(100.0);
+        zoom.set_target(220.0);
+        for _ in 0..80 {
+            let (u, next_pct) = zoom.step_frame_dt(0.5);
+            if !u {
+                break;
+            }
+            virtual_sy = anchor_preview_scroll_y(virtual_sy, prev_pct, next_pct, vh);
+            prev_pct = next_pct;
+        }
+        assert!(!zoom.animating);
+        zoom.set_target(100.0);
+        for _ in 0..80 {
+            let (u, next_pct) = zoom.step_frame_dt(0.5);
+            if !u {
+                break;
+            }
+            virtual_sy = anchor_preview_scroll_y(virtual_sy, prev_pct, next_pct, vh);
+            prev_pct = next_pct;
+        }
+        assert!(
+            (virtual_sy - 1_840.0).abs() < 0.05,
+            "lossless virtual_scroll_y must return cleanly to 1840.0 without sub-pixel drift (got {virtual_sy})"
+        );
     }
 }

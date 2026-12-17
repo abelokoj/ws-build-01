@@ -5,16 +5,26 @@
 
 use ecclesia_modal::InputProfile;
 use ecclesia_typst::PreviewBackgroundTheme;
+use ecclesia_ui::app_icons::AppIconStyle;
 use ecclesia_ui::controls::{
     ButtonVariant, action_button, close_action_button, pill_badge, search_input,
 };
 use ecclesia_ui::icons::{Icon, icon_view};
+use ecclesia_ui::rail_icons::{RailIcon, RailIconPack, rail_icon_view_themed};
 use ecclesia_ui::theme::FAMILIES;
 use nsh_base::{button, theme};
+use nsh_core::element::{ClaimRequest, TouchClaim};
 use nsh_core::prelude::*;
 
 use crate::mini_animate::{CursorMotionStyle, MotionMode, modal_enter_motion};
 use crate::typst_preview::TypstLiveState;
+
+/// Default dimensions `(width, height)` for the resizable in-window Settings fallback modal.
+pub(crate) const SETTINGS_FALLBACK_DEFAULT_SIZE: (f32, f32) = (940.0, 660.0);
+const SETTINGS_FALLBACK_MIN_WIDTH: f32 = 620.0;
+const SETTINGS_FALLBACK_MAX_WIDTH: f32 = 1480.0;
+const SETTINGS_FALLBACK_MIN_HEIGHT: f32 = 420.0;
+const SETTINGS_FALLBACK_MAX_HEIGHT: f32 = 1040.0;
 
 /// Navigation category inside the Settings modal sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,12 +88,16 @@ impl SettingsCategory {
             Self::All => "",
             Self::Appearance => {
                 "appearance light dark mode theme family dracula material tokyo night catppuccin \
-                 preview background paper sepia charcoal espresso oled contrast icon toolbar size"
+                 preview background paper sepia charcoal espresso oled contrast icon toolbar size \
+                 application app icon taskbar system left sidebar rail icon pack duotone blueprint \
+                 sculpted sync icon colors coloring follow theme"
             }
             Self::Editor => {
                 "editor font size pt wrap word line numbers whitespace spell check dictionary \
                  brackets pairs auto close git blame focus dim twilight keymap vim lazyvim vscode \
-                 input profile markdown preview"
+                 input profile markdown preview sticky scroll rainbow bracket highlight selected \
+                 minimap overview ruler pigments color swatch local history timeline explorer \
+                 hide binaries exe dll"
             }
             Self::TypstPreview => {
                 "typst preview compile auto smooth scrolling scroll mini animate cursor trail \
@@ -92,7 +106,8 @@ impl SettingsCategory {
             }
             Self::StartupPrivacy => {
                 "startup session resume remember last workspace document tabs privacy network \
-                 offline air-gapped trust restricted security"
+                 offline air-gapped trust restricted security scratch home directory folder notes \
+                 storage"
             }
             Self::Toolchain => {
                 "toolchain binary path typst.exe tinymist.exe lsp background runner detect"
@@ -155,7 +170,7 @@ pub(crate) struct EditorPreferencesSettings {
     pub word_wrap: Signal<bool>,
     /// Show gutter line numbers.
     pub show_line_numbers: Signal<bool>,
-    /// Render visible whitespace glyphs (`·` and `→`).
+    /// Render visible whitespace glyphs (dots and arrows).
     pub show_whitespaces: Signal<bool>,
     /// Offline live spell checking with editor squiggles (`F7`).
     pub spell_check_enabled: Signal<bool>,
@@ -177,21 +192,66 @@ pub(crate) struct EditorPreferencesSettings {
     pub offline_mode: Signal<bool>,
     /// Workspace Trust status (`ecclesia-security`).
     pub workspace_trusted: Signal<bool>,
+    /// Pin enclosing code scopes and Markdown/Typst headings at the top of the editor.
+    pub sticky_scroll_enabled: Signal<bool>,
+    /// Automatically highlight matching occurrences of the word/selection under cursor.
+    pub auto_highlight_word_enabled: Signal<bool>,
+    /// Color-code nested bracket pairs by depth and glow the active enclosing pair.
+    pub rainbow_brackets_enabled: Signal<bool>,
+    /// Display the GPU bird's-eye minimap & overview ruler beside the editor.
+    pub minimap_enabled: Signal<bool>,
+    /// Paint universal inline color swatches (`#hex`, `rgb`, `hsl`, `oklch`, `luma`).
+    pub pigments_enabled: Signal<bool>,
+    /// Automatically capture Local History snapshots on every file save.
+    pub local_history_enabled: Signal<bool>,
+    /// User-configurable Scratch / Home directory where scratch files & Buffer Notes live.
+    pub scratch_home_dir: Signal<String>,
+    /// Hide compiled executables & binary artifacts (`.exe`, `.dll`, `.dat`) in Explorer.
+    pub explorer_hide_binaries: Signal<bool>,
 }
 
-/// Complete reactive state bundle passed into [`settings_modal_view`].
+/// Complete reactive state bundle passed into [`settings_window_body_view`] and
+/// [`settings_modal_fallback_view`].
 #[derive(Clone, Copy)]
 pub(crate) struct SettingsModalState {
     pub active_category: Signal<SettingsCategory>,
     pub search_query: Signal<String>,
     pub family_idx: Signal<usize>,
     pub dark_mode: Signal<bool>,
+    pub app_icon_style: Signal<AppIconStyle>,
+    pub rail_icon_pack: Signal<RailIconPack>,
+    pub sync_icons_with_theme: Signal<bool>,
     pub typst_path_input: Signal<String>,
     pub tinymist_path_input: Signal<String>,
     pub typst_icon_size_px: Signal<u16>,
     pub live_state: Signal<TypstLiveState>,
     pub experience: TypstExperienceSettings,
     pub editor: EditorPreferencesSettings,
+}
+
+const fn app_icon_option_test_id(style: AppIconStyle) -> &'static str {
+    match style {
+        AppIconStyle::Icon01 => "app-icon-option-01",
+        AppIconStyle::Icon02 => "app-icon-option-02",
+        AppIconStyle::Icon03 => "app-icon-option-03",
+        AppIconStyle::Icon04 => "app-icon-option-04",
+        AppIconStyle::Icon05 => "app-icon-option-05",
+        AppIconStyle::Icon06 => "app-icon-option-06",
+        AppIconStyle::Icon07 => "app-icon-option-07",
+        AppIconStyle::Icon08 => "app-icon-option-08",
+        AppIconStyle::Icon09 => "app-icon-option-09",
+        AppIconStyle::Icon10 => "app-icon-option-10",
+        AppIconStyle::Icon11 => "app-icon-option-11",
+        AppIconStyle::Icon12 => "app-icon-option-12",
+    }
+}
+
+const fn rail_icon_pack_test_id(pack: RailIconPack) -> &'static str {
+    match pack {
+        RailIconPack::StudioDuotone => "rail-icon-pack-studio_duotone",
+        RailIconPack::PrecisionBlueprint => "rail-icon-pack-precision_blueprint",
+        RailIconPack::SculptedGlyphs => "rail-icon-pack-sculpted_glyphs",
+    }
 }
 
 /// Converts an `[r, g, b]` swatch tuple into NSH `Hsla` for reading-theme preview squares.
@@ -373,13 +433,17 @@ fn command_toggle_row(
         )
 }
 
-/// Renders the Appearance section: segmented Light/Dark selector, 9 theme families, default Typst
-/// preview reading-theme swatches, and toolbar/sidebar/math icon sizing.
+/// Renders the Appearance section: segmented Light/Dark selector, 9 theme families, 12 flagship
+/// Application Icons, 3 Left Sidebar Toolbar Icon Packs, default Typst preview reading-theme
+/// swatches, and toolbar/sidebar/math icon sizing.
 #[allow(clippy::too_many_arguments)]
 fn appearance_section(
     state: SettingsModalState,
     on_select_family: impl Fn(usize) + Copy + 'static,
     on_set_dark_mode: impl Fn(bool) + Copy + 'static,
+    on_select_app_icon: impl Fn(AppIconStyle) + Copy + 'static,
+    on_select_rail_pack: impl Fn(RailIconPack) + Copy + 'static,
+    on_toggle_sync_icons_with_theme: impl Fn(bool) + Copy + 'static,
     on_select_preview_bg: impl Fn(PreviewBackgroundTheme) + Copy + 'static,
     on_decrease_icon_size: impl Fn() + Copy + 'static,
     on_reset_icon_size: impl Fn() + Copy + 'static,
@@ -388,8 +452,19 @@ fn appearance_section(
 ) -> impl IntoElement {
     let family_idx = state.family_idx;
     let dark_mode = state.dark_mode;
+    let app_icon_style = state.app_icon_style;
+    let rail_icon_pack = state.rail_icon_pack;
+    let sync_icons_with_theme = state.sync_icons_with_theme;
     let typst_icon_size_px = state.typst_icon_size_px;
     let preview_bg_theme = state.editor.preview_bg_theme;
+    let preview_rail_icons = [
+        RailIcon::Home,
+        RailIcon::Explorer,
+        RailIcon::Workspaces,
+        RailIcon::TypstStudio,
+        RailIcon::Outline,
+        RailIcon::Terminal,
+    ];
 
     view()
         .flex_col()
@@ -413,7 +488,7 @@ fn appearance_section(
                 .child(pill_badge(move || {
                     let fam = FAMILIES[family_idx.get() % FAMILIES.len()];
                     let mode = if dark_mode.get() { "Dark" } else { "Light" };
-                    format!("{} · {}", fam.label, mode)
+                    format!("{} | {}", fam.label, mode)
                 }))
                 .child(
                     view()
@@ -549,9 +624,9 @@ fn appearance_section(
             move || {
                 text(move || {
                     if dark_mode.get() {
-                        "Dracula Palette: Background #282A36 · Foreground #F8F8F2 · Accent #BD93F9"
+                        "Dracula Palette: Background #282A36 | Foreground #F8F8F2 | Accent #BD93F9"
                     } else {
-                        "Dracula Light Palette: Clean Light Surface · Accent #7C3AED"
+                        "Dracula Light Palette: Clean Light Surface | Accent #7C3AED"
                     }
                 })
                 .text_xs()
@@ -563,9 +638,9 @@ fn appearance_section(
             move || {
                 text(move || {
                     if dark_mode.get() {
-                        "Material Palette: Background #212121 · Foreground #EEFFFF · Accent #80CBC4"
+                        "Material Palette: Background #212121 | Foreground #EEFFFF | Accent #80CBC4"
                     } else {
-                        "Material Light Palette: Background #FAFAFA · Foreground #263238 · Accent #00897B"
+                        "Material Light Palette: Background #FAFAFA | Foreground #263238 | Accent #00897B"
                     }
                 })
                 .text_xs()
@@ -577,9 +652,9 @@ fn appearance_section(
             move || {
                 text(move || {
                     if dark_mode.get() {
-                        "Tokyo Night Palette: Background #1A1B26 · Foreground #C0CAF5 · Accent #7AA2F7"
+                        "Tokyo Night Palette: Background #1A1B26 | Foreground #C0CAF5 | Accent #7AA2F7"
                     } else {
-                        "Tokyo Night Day Palette: Background #E1E2E7 · Foreground #343B58 · Accent #3760BF"
+                        "Tokyo Night Day Palette: Background #E1E2E7 | Foreground #343B58 | Accent #3760BF"
                     }
                 })
                 .text_xs()
@@ -591,15 +666,261 @@ fn appearance_section(
             move || {
                 text(move || {
                     if dark_mode.get() {
-                        "Catppuccin Mocha Palette: Background #1E1E2E · Foreground #CDD6F4 · Accent #CBA6F7"
+                        "Catppuccin Mocha Palette: Background #1E1E2E | Foreground #CDD6F4 | Accent #CBA6F7"
                     } else {
-                        "Catppuccin Latte Palette: Background #EFF1F5 · Foreground #4C4F69 · Accent #8839EF"
+                        "Catppuccin Latte Palette: Background #EFF1F5 | Foreground #4C4F69 | Accent #8839EF"
                     }
                 })
                 .text_xs()
                 .text_color(move || theme().muted_foreground)
             },
         ))
+        // Application Icon (12 Flagship Editions | Instant Taskbar & System Update)
+        .child(
+            view()
+                .flex_col()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text("Application Icon (12 Flagship Editions | Instant Taskbar & System Update)")
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .child(view().flex_1())
+                        .child(pill_badge(move || {
+                            app_icon_style.get().label().to_owned()
+                        })),
+                )
+                .child(
+                    text("Select any edition to hot-swap the live Windows Taskbar, title bars, Start Menu, and Desktop icon immediately:")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child({
+                    let mut grid = view().flex_row().flex_wrap().gap_2();
+                    for style in AppIconStyle::ALL {
+                        let is_active = move || app_icon_style.get() == style;
+                        let is_default = style == AppIconStyle::Icon01;
+                        grid = grid.child(
+                            button()
+                                .test_id(app_icon_option_test_id(style))
+                                .accessibility_label(format!(
+                                    "Application Icon {}",
+                                    style.label()
+                                ))
+                                .cursor(Cursor::Pointer)
+                                .selected(is_active)
+                                .on_press(move || on_select_app_icon(style))
+                                .w(px(134.0))
+                                .p_2()
+                                .rounded(px(8.0))
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .border_1()
+                                .border_color(move || {
+                                    if is_active() {
+                                        theme().primary
+                                    } else {
+                                        theme().border
+                                    }
+                                })
+                                .bg(move || {
+                                    if is_active() {
+                                        theme().accent
+                                    } else {
+                                        theme().secondary
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(
+                                    image(style.data_uri())
+                                        .w(px(40.0))
+                                        .h(px(40.0))
+                                        .object_fit(ResizeMode::Contain),
+                                )
+                                .child(
+                                    text(style.short_label())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .child(
+                                    text(move || match (is_active(), is_default) {
+                                        (true, true) => "Active | Default",
+                                        (true, false) => "Active",
+                                        (false, true) => "Default",
+                                        (false, false) => "Edition",
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if is_active() {
+                                            theme().primary
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                                ),
+                        );
+                    }
+                    grid
+                }),
+        )
+        // Left Sidebar Toolbar Icons (3 Illustrative Designs)
+        .child(
+            view()
+                .flex_col()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text("Left Sidebar Toolbar Icons (3 Illustrative Designs)")
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .child(view().flex_1())
+                        .child(pill_badge(move || {
+                            rail_icon_pack.get().label().to_owned()
+                        })),
+                )
+                .child(
+                    text("Switch the entire left activity rail and top-left Home button instantaneously between three vector icon designs:")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(toggle_setting_row(
+                    "Sync Icon Colors with Active Theme",
+                    "Automatically recolor sidebar, toolbar, and workspace icons whenever you change the theme preset (Dracula, Material, Tokyo Night, Catppuccin, Forest Pine, etc.)",
+                    sync_icons_with_theme,
+                    move || on_toggle_sync_icons_with_theme(sync_icons_with_theme.get_untracked()),
+                ))
+                .child({
+                    let mut pack_list = view().flex_col().gap_2();
+                    for pack in RailIconPack::ALL {
+                        let is_active = move || rail_icon_pack.get() == pack;
+                        let is_default = pack == RailIconPack::StudioDuotone;
+                        let mut preview_row = view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(move || theme().background)
+                            .border_1()
+                            .border_color(move || theme().border);
+                        for ic in preview_rail_icons {
+                            preview_row = preview_row.child(rail_icon_view_themed(
+                                ic,
+                                move || pack,
+                                move || sync_icons_with_theme.get(),
+                                move || family_idx.get(),
+                                move || 18.0,
+                                move || theme().foreground,
+                            ));
+                        }
+
+                        pack_list = pack_list.child(
+                            button()
+                                .test_id(rail_icon_pack_test_id(pack))
+                                .accessibility_label(format!(
+                                    "Left Sidebar Toolbar Icons: {}",
+                                    pack.label()
+                                ))
+                                .cursor(Cursor::Pointer)
+                                .selected(is_active)
+                                .on_press(move || on_select_rail_pack(pack))
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .rounded(px(8.0))
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .border_1()
+                                .border_color(move || {
+                                    if is_active() {
+                                        theme().primary
+                                    } else {
+                                        theme().border
+                                    }
+                                })
+                                .bg(move || {
+                                    if is_active() {
+                                        theme().accent
+                                    } else {
+                                        theme().secondary
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .items_start()
+                                        .gap(px(2.0))
+                                        .flex_1()
+                                        .min_w(px(200.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    text(pack.label())
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || {
+                                                            theme().popover_foreground
+                                                        }),
+                                                )
+                                                .child(
+                                                    text(move || match (is_active(), is_default) {
+                                                        (true, true) => "Active | Default",
+                                                        (true, false) => "Active",
+                                                        (false, true) => "Default",
+                                                        (false, false) => "",
+                                                    })
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || {
+                                                        if is_active() {
+                                                            theme().primary
+                                                        } else {
+                                                            theme().muted_foreground
+                                                        }
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            text(pack.subtitle())
+                                                .text_xs()
+                                                .text_left()
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
+                                )
+                                .child(preview_row),
+                        );
+                    }
+                    pack_list
+                }),
+        )
         // Default Typst Preview Background Reading Theme Swatches
         .child(
             view()
@@ -839,7 +1160,7 @@ fn editor_section(
                         } else {
                             fam.trim()
                         };
-                        format!("{name} · {:.1}pt", font_sig.get())
+                        format!("{name} | {:.1}pt", font_sig.get())
                     })
                 })),
         )
@@ -1102,13 +1423,60 @@ fn editor_section(
             ed.markdown_auto_preview,
             on_editor_change,
         ))
+        .child(toggle_setting_row(
+            "Sticky Scroll (Alt+Shift+G)",
+            "Pin enclosing code scopes and Markdown/Typst headings at the top of the editor while scrolling",
+            ed.sticky_scroll_enabled,
+            on_editor_change,
+        ))
+        .child(toggle_setting_row(
+            "Auto-Highlight Matching Word",
+            "Highlight every other occurrence of the word or selection under the cursor with a live count pill",
+            ed.auto_highlight_word_enabled,
+            on_editor_change,
+        ))
+        .child(toggle_setting_row(
+            "Rainbow Bracket Pair Colorization",
+            "Color-code nested (), [], {} pairs by depth and glow the active enclosing bracket pair",
+            ed.rainbow_brackets_enabled,
+            on_editor_change,
+        ))
+        .child(toggle_setting_row(
+            "GPU Minimap & Overview Ruler (Alt+Shift+N)",
+            "Show a clickable bird's-eye code overview with Git, diagnostic, TODO, and search markers",
+            ed.minimap_enabled,
+            on_editor_change,
+        ))
+        .child(toggle_setting_row(
+            "Universal Inline Color Swatches (Pigments)",
+            "Paint #hex, rgb(), hsl(), oklch(), and luma() color literals directly in their true color",
+            ed.pigments_enabled,
+            on_editor_change,
+        ))
+        .child(toggle_setting_row(
+            "Automatic Local History Snapshots",
+            "Capture rolling local snapshots on every save for the unified Local + Git File Timeline",
+            ed.local_history_enabled,
+            on_editor_change,
+        ))
+        .child(toggle_setting_row(
+            "Hide Binary & Executable Files in Explorer",
+            "Filter .exe, .dll, .dat, .pdb, and OS junk from the Explorer sidebar tree",
+            ed.explorer_hide_binaries,
+            on_editor_change,
+        ))
 }
 
-/// Renders the Startup, Session Resume & Privacy section.
+/// Renders the Startup, Scratch / Home Storage, Session Resume & Privacy section.
+#[allow(clippy::too_many_arguments)]
 fn startup_privacy_section(
     exp: TypstExperienceSettings,
     ed: EditorPreferencesSettings,
     on_experience_change: impl Fn() + Copy + 'static,
+    on_set_scratch_home: impl Fn(String) + Copy + 'static,
+    on_browse_scratch_home: impl Fn() + Copy + 'static,
+    on_reset_scratch_home: impl Fn() + Copy + 'static,
+    on_open_scratch_home: impl Fn() + Copy + 'static,
     on_toggle_offline: impl Fn() + Copy + 'static,
     on_toggle_trust: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
@@ -1148,6 +1516,59 @@ fn startup_privacy_section(
             text(move || exp.session_summary.get())
                 .text_xs()
                 .text_color(move || theme().muted_foreground),
+        )
+        // Scratch / Home Directory Storage Picker
+        .child(
+            view()
+                .flex_col()
+                .gap_1()
+                .py(px(6.0))
+                .child(
+                    text("Scratch / Home Directory")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                )
+                .child(
+                    text("Default folder where scratch files, persistent Buffer Notes, and startup fallback live (never the app install directory)")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(view().flex_1().child(search_input(
+                            "Enter folder path (e.g. ~/Documents/Ecclesia) and press Enter...",
+                            ed.scratch_home_dir,
+                            move |submitted: &str| on_set_scratch_home(submitted.to_owned()),
+                        )))
+                        .child(action_button(
+                            "Browse...",
+                            ButtonVariant::Secondary,
+                            on_browse_scratch_home,
+                        ))
+                        .child(action_button("Save", ButtonVariant::Primary, move || {
+                            on_set_scratch_home(ed.scratch_home_dir.get_untracked());
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(action_button(
+                            "Open in Explorer",
+                            ButtonVariant::Ghost,
+                            on_open_scratch_home,
+                        ))
+                        .child(action_button(
+                            "Reset to Default",
+                            ButtonVariant::Ghost,
+                            on_reset_scratch_home,
+                        )),
+                ),
         )
         .child(command_toggle_row(
             "Air-Gapped Offline Mode",
@@ -1430,13 +1851,25 @@ fn toolchain_section(
         )
 }
 
-/// Renders the full categorized & searchable User Settings modal with dimmed click-outside
-/// backdrop, left navigation sidebar, live search bar, and global + workspace persistence.
+/// Clamps fallback modal `(width, height)` dimensions to the supported resizable bounds.
+#[must_use]
+pub(crate) fn clamp_settings_modal_size(width: f32, height: f32) -> (f32, f32) {
+    (
+        width.clamp(SETTINGS_FALLBACK_MIN_WIDTH, SETTINGS_FALLBACK_MAX_WIDTH),
+        height.clamp(SETTINGS_FALLBACK_MIN_HEIGHT, SETTINGS_FALLBACK_MAX_HEIGHT),
+    )
+}
+
+/// Renders the responsive Settings body (`flex_1`, `w_full`, `h_full`) shared by both the
+/// standalone movable OS Settings window and the resizable centered fallback modal.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn settings_modal_view(
+pub(crate) fn settings_window_body_view(
     state: SettingsModalState,
     on_select_family: impl Fn(usize) + Copy + 'static,
     on_set_dark_mode: impl Fn(bool) + Copy + 'static,
+    on_select_app_icon: impl Fn(AppIconStyle) + Copy + 'static,
+    on_select_rail_pack: impl Fn(RailIconPack) + Copy + 'static,
+    on_toggle_sync_icons_with_theme: impl Fn(bool) + Copy + 'static,
     on_select_preview_bg: impl Fn(PreviewBackgroundTheme) + Copy + 'static,
     on_decrease_icon_size: impl Fn() + Copy + 'static,
     on_reset_icon_size: impl Fn() + Copy + 'static,
@@ -1447,6 +1880,10 @@ pub(crate) fn settings_modal_view(
     on_set_input_profile: impl Fn(InputProfile) + Copy + 'static,
     on_editor_change: impl Fn() + Copy + 'static,
     on_experience_change: impl Fn() + Copy + 'static,
+    on_set_scratch_home: impl Fn(String) + Copy + 'static,
+    on_browse_scratch_home: impl Fn() + Copy + 'static,
+    on_reset_scratch_home: impl Fn() + Copy + 'static,
+    on_open_scratch_home: impl Fn() + Copy + 'static,
     on_toggle_offline: impl Fn() + Copy + 'static,
     on_toggle_trust: impl Fn() + Copy + 'static,
     on_save_and_apply: impl Fn() + Copy + 'static,
@@ -1454,12 +1891,6 @@ pub(crate) fn settings_modal_view(
     on_reset_all_defaults: impl Fn() + Copy + 'static,
     on_close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let modal_mode = MotionMode::resolve(
-        state.experience.mini_animate_enabled.get_untracked(),
-        false,
-        reduce_motion(),
-    );
-    let modal_motion = modal_enter_motion(modal_mode);
     let active_cat = state.active_category;
     let search_query = state.search_query;
 
@@ -1469,12 +1900,281 @@ pub(crate) fn settings_modal_view(
     };
 
     view()
+        .test_id("settings-modal")
+        .flex_1()
+        .w_full()
+        .h_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .bg(move || theme().popover)
+        .flex_col()
+        .overflow_hidden()
+        // 1. Header Bar
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px(px(14.0))
+                .py(px(10.0))
+                .bg(move || theme().sidebar)
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(icon_view(Icon::Settings, 16.0))
+                .child(
+                    text("Settings: Appearance, Typst & Tinymist")
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().popover_foreground)
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0),
+                )
+                .child(view().flex_1())
+                .child(view().w(px(240.0)).child(search_input(
+                    "Search settings...",
+                    search_query,
+                    |_| {},
+                )))
+                .child(view().flex_shrink(0.0).child(close_action_button(
+                    "Close",
+                    "Close Settings (Esc)",
+                    on_close,
+                ))),
+        )
+        // 2. Main Split Body: Left Category Sidebar + Right Scrollable Settings List
+        .child(
+            view()
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                // Left Category Navigation Sidebar
+                .child(
+                    view()
+                        .w(px(188.0))
+                        .flex_shrink(0.0)
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .bg(move || theme().sidebar)
+                        .border_r_1()
+                        .border_color(move || theme().border)
+                        .children(SettingsCategory::ALL.into_iter().map(|cat| {
+                            let is_active = move || active_cat.get() == cat;
+                            button()
+                                .accessibility_label(format!("Settings Category: {}", cat.label()))
+                                .cursor(Cursor::Pointer)
+                                .selected(is_active)
+                                .on_press(move || {
+                                    active_cat.set(cat);
+                                    if !search_query.with_untracked(String::is_empty) {
+                                        search_query.set(String::new());
+                                    }
+                                })
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .bg(move || {
+                                    if is_active() {
+                                        theme().primary
+                                    } else {
+                                        theme().sidebar
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(icon_view(cat.icon(), 14.0))
+                                .child(
+                                    text(cat.label())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            if is_active() {
+                                                theme().primary_foreground
+                                            } else {
+                                                theme().sidebar_foreground
+                                            }
+                                        }),
+                                )
+                        })),
+                )
+                // Right Scrollable Settings Body
+                .child(
+                    scroll()
+                        .smooth_wheel(true)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap_3()
+                                .p_4()
+                                .pr(px(18.0))
+                                .child(when(
+                                    move || show_section(SettingsCategory::Appearance),
+                                    move || {
+                                        appearance_section(
+                                            state,
+                                            on_select_family,
+                                            on_set_dark_mode,
+                                            on_select_app_icon,
+                                            on_select_rail_pack,
+                                            on_toggle_sync_icons_with_theme,
+                                            on_select_preview_bg,
+                                            on_decrease_icon_size,
+                                            on_reset_icon_size,
+                                            on_increase_icon_size,
+                                            on_set_icon_size,
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || show_section(SettingsCategory::Editor),
+                                    move || {
+                                        editor_section(
+                                            state.editor,
+                                            on_set_font_family,
+                                            on_set_font_size,
+                                            on_set_input_profile,
+                                            on_editor_change,
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || show_section(SettingsCategory::TypstPreview),
+                                    move || {
+                                        typst_experience_section(
+                                            state.experience,
+                                            state.editor,
+                                            on_experience_change,
+                                            on_editor_change,
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || show_section(SettingsCategory::StartupPrivacy),
+                                    move || {
+                                        startup_privacy_section(
+                                            state.experience,
+                                            state.editor,
+                                            on_experience_change,
+                                            on_set_scratch_home,
+                                            on_browse_scratch_home,
+                                            on_reset_scratch_home,
+                                            on_open_scratch_home,
+                                            on_toggle_offline,
+                                            on_toggle_trust,
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || show_section(SettingsCategory::Toolchain),
+                                    move || {
+                                        toolchain_section(
+                                            state.typst_path_input,
+                                            state.tinymist_path_input,
+                                            state.live_state,
+                                            on_save_and_apply,
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        !show_section(SettingsCategory::Appearance)
+                                            && !show_section(SettingsCategory::Editor)
+                                            && !show_section(SettingsCategory::TypstPreview)
+                                            && !show_section(SettingsCategory::StartupPrivacy)
+                                            && !show_section(SettingsCategory::Toolchain)
+                                    },
+                                    move || {
+                                        view().py_4().items_center().child(
+                                            text("No settings match your search query.")
+                                                .text_xs()
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                    },
+                                )),
+                        ),
+                ),
+        )
+        // 3. Footer Actions Bar
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px(px(14.0))
+                .py(px(10.0))
+                .bg(move || theme().sidebar)
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(action_button(
+                    "Auto-Detect from PATH",
+                    ButtonVariant::Ghost,
+                    on_auto_detect,
+                ))
+                .child(action_button(
+                    "Reset All Defaults",
+                    ButtonVariant::Ghost,
+                    on_reset_all_defaults,
+                ))
+                .child(view().flex_1())
+                .child(action_button(
+                    "Save & Apply",
+                    ButtonVariant::Primary,
+                    on_save_and_apply,
+                )),
+        )
+}
+
+/// Renders the centered, interactive drag-resizable Settings fallback modal when multi-window
+/// hosting is unavailable (such as headless `nsh-testing` runs).
+pub(crate) fn settings_modal_fallback_view(
+    modal_size: Signal<(f32, f32)>,
+    mini_animate_enabled: bool,
+    body: impl IntoElement,
+    on_close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let modal_mode = MotionMode::resolve(mini_animate_enabled, false, reduce_motion());
+    let modal_motion = modal_enter_motion(modal_mode);
+    let drag_origin = signal(SETTINGS_FALLBACK_DEFAULT_SIZE);
+
+    let edge_resize_handle =
+        move |test_id: &'static str, cursor: Cursor, x_sign: f32, y_sign: f32| {
+            let dragging = signal(false);
+            view()
+                .test_id(test_id)
+                .cursor(cursor)
+                .claim_touches(TouchClaim::on_start().ask(|req: &ClaimRequest| req.claim()))
+                .keep_touches(true)
+                .on_responder_grant(move |_: &ResponderEvent| {
+                    dragging.set(true);
+                    drag_origin.set(modal_size.get_untracked());
+                })
+                .on_responder_move(move |e: &ResponderEvent| {
+                    if !dragging.get_untracked() {
+                        return;
+                    }
+                    let (w0, h0) = drag_origin.get_untracked();
+                    let next_w = w0 + x_sign * e.gesture.delta.x.0 * 2.0;
+                    let next_h = h0 + y_sign * e.gesture.delta.y.0 * 2.0;
+                    modal_size.set(clamp_settings_modal_size(next_w, next_h));
+                })
+                .on_responder_release(move |_: &ResponderEvent| dragging.set(false))
+                .on_responder_terminate(move |_: &ResponderEvent| dragging.set(false))
+        };
+
+    view()
         .absolute()
         .inset_0()
         .bg(hsla(0.0, 0.0, 0.0, 0.42))
         .items_center()
         .justify_center()
-        // Full-bleed backdrop dismiss target
         .child(
             button()
                 .accessibility_label("Dismiss Settings")
@@ -1482,229 +2182,77 @@ pub(crate) fn settings_modal_view(
                 .absolute()
                 .inset_0(),
         )
-        // Centered Settings Card
         .child(
             view()
                 .bind_motion(&modal_motion)
-                .test_id("settings-modal")
-                .w(px(780.0))
-                .h(px(620.0))
+                .relative()
+                .w(move || px(modal_size.get().0))
+                .h(move || px(modal_size.get().1))
                 .rounded(px(12.0))
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
+                .shadow_lg()
                 .flex_col()
                 .overflow_hidden()
-                // 1. Header Bar
+                .child(body)
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .bg(move || theme().sidebar)
-                        .border_b_1()
-                        .border_color(move || theme().border)
-                        .child(icon_view(Icon::Settings, 16.0))
-                        .child(
-                            text("Settings — Appearance, Typst & Tinymist")
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().popover_foreground)
-                                .min_w(px(0.0))
-                                .flex_shrink(1.0),
-                        )
-                        .child(view().flex_1())
-                        .child(view().w(px(230.0)).child(search_input(
-                            "Search settings...",
-                            search_query,
-                            |_| {},
-                        )))
-                        .child(view().flex_shrink(0.0).child(close_action_button(
-                            "Close",
-                            "Close Settings (Esc)",
-                            on_close,
-                        ))),
+                    edge_resize_handle("settings-resize-left", Cursor::EwResize, -1.0, 0.0)
+                        .absolute()
+                        .left_0()
+                        .top(px(12.0))
+                        .bottom(px(12.0))
+                        .w(px(6.0)),
                 )
-                // 2. Main Split Body: Left Category Sidebar + Right Scrollable Settings List
                 .child(
-                    view()
-                        .flex_row()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .overflow_hidden()
-                        // Left Category Navigation Sidebar
-                        .child(
-                            view()
-                                .w(px(176.0))
-                                .flex_shrink(0.0)
-                                .flex_col()
-                                .gap_1()
-                                .p_2()
-                                .bg(move || theme().sidebar)
-                                .border_r_1()
-                                .border_color(move || theme().border)
-                                .children(SettingsCategory::ALL.into_iter().map(|cat| {
-                                    let is_active = move || active_cat.get() == cat;
-                                    button()
-                                        .accessibility_label(format!(
-                                            "Settings Category: {}",
-                                            cat.label()
-                                        ))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_active)
-                                        .on_press(move || {
-                                            active_cat.set(cat);
-                                            if !search_query.with_untracked(String::is_empty) {
-                                                search_query.set(String::new());
-                                            }
-                                        })
-                                        .w_full()
-                                        .px(px(10.0))
-                                        .py(px(7.0))
-                                        .rounded(px(6.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .bg(move || {
-                                            if is_active() {
-                                                theme().primary
-                                            } else {
-                                                theme().sidebar
-                                            }
-                                        })
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .child(icon_view(cat.icon(), 14.0))
-                                        .child(
-                                            text(cat.label())
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_active() {
-                                                        theme().primary_foreground
-                                                    } else {
-                                                        theme().sidebar_foreground
-                                                    }
-                                                }),
-                                        )
-                                })),
-                        )
-                        // Right Scrollable Settings Body
-                        .child(
-                            scroll().smooth_wheel(true).flex_1().min_h(px(0.0)).child(
-                                view()
-                                    .flex_col()
-                                    .gap_3()
-                                    .p_4()
-                                    .pr(px(18.0))
-                                    .child(when(
-                                        move || show_section(SettingsCategory::Appearance),
-                                        move || {
-                                            appearance_section(
-                                                state,
-                                                on_select_family,
-                                                on_set_dark_mode,
-                                                on_select_preview_bg,
-                                                on_decrease_icon_size,
-                                                on_reset_icon_size,
-                                                on_increase_icon_size,
-                                                on_set_icon_size,
-                                            )
-                                        },
-                                    ))
-                                    .child(when(
-                                        move || show_section(SettingsCategory::Editor),
-                                        move || {
-                                            editor_section(
-                                                state.editor,
-                                                on_set_font_family,
-                                                on_set_font_size,
-                                                on_set_input_profile,
-                                                on_editor_change,
-                                            )
-                                        },
-                                    ))
-                                    .child(when(
-                                        move || show_section(SettingsCategory::TypstPreview),
-                                        move || {
-                                            typst_experience_section(
-                                                state.experience,
-                                                state.editor,
-                                                on_experience_change,
-                                                on_editor_change,
-                                            )
-                                        },
-                                    ))
-                                    .child(when(
-                                        move || show_section(SettingsCategory::StartupPrivacy),
-                                        move || {
-                                            startup_privacy_section(
-                                                state.experience,
-                                                state.editor,
-                                                on_experience_change,
-                                                on_toggle_offline,
-                                                on_toggle_trust,
-                                            )
-                                        },
-                                    ))
-                                    .child(when(
-                                        move || show_section(SettingsCategory::Toolchain),
-                                        move || {
-                                            toolchain_section(
-                                                state.typst_path_input,
-                                                state.tinymist_path_input,
-                                                state.live_state,
-                                                on_save_and_apply,
-                                            )
-                                        },
-                                    ))
-                                    .child(when(
-                                        move || {
-                                            !show_section(SettingsCategory::Appearance)
-                                                && !show_section(SettingsCategory::Editor)
-                                                && !show_section(SettingsCategory::TypstPreview)
-                                                && !show_section(SettingsCategory::StartupPrivacy)
-                                                && !show_section(SettingsCategory::Toolchain)
-                                        },
-                                        move || {
-                                            view().py_4().items_center().child(
-                                                text("No settings match your search query.")
-                                                    .text_xs()
-                                                    .text_color(move || theme().muted_foreground),
-                                            )
-                                        },
-                                    )),
-                            ),
-                        ),
+                    edge_resize_handle("settings-resize-right", Cursor::EwResize, 1.0, 0.0)
+                        .absolute()
+                        .right_0()
+                        .top(px(12.0))
+                        .bottom(px(12.0))
+                        .w(px(6.0)),
                 )
-                // 3. Footer Actions Bar
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .bg(move || theme().sidebar)
-                        .border_t_1()
-                        .border_color(move || theme().border)
-                        .child(action_button(
-                            "Auto-Detect from PATH",
-                            ButtonVariant::Ghost,
-                            on_auto_detect,
-                        ))
-                        .child(action_button(
-                            "Reset All Defaults",
-                            ButtonVariant::Ghost,
-                            on_reset_all_defaults,
-                        ))
-                        .child(view().flex_1())
-                        .child(action_button(
-                            "Save & Apply",
-                            ButtonVariant::Primary,
-                            on_save_and_apply,
-                        )),
+                    edge_resize_handle("settings-resize-top", Cursor::NsResize, 0.0, -1.0)
+                        .absolute()
+                        .top_0()
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .h(px(6.0)),
+                )
+                .child(
+                    edge_resize_handle("settings-resize-bottom", Cursor::NsResize, 0.0, 1.0)
+                        .absolute()
+                        .bottom_0()
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .h(px(6.0)),
+                )
+                .child(
+                    edge_resize_handle(
+                        "settings-resize-bottom-left",
+                        Cursor::NeswResize,
+                        -1.0,
+                        1.0,
+                    )
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w(px(14.0))
+                    .h(px(14.0)),
+                )
+                .child(
+                    edge_resize_handle(
+                        "settings-resize-bottom-right",
+                        Cursor::NwseResize,
+                        1.0,
+                        1.0,
+                    )
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(14.0))
+                    .h(px(14.0)),
                 ),
         )
 }
@@ -1745,10 +2293,33 @@ mod tests {
             SettingsCategory::Toolchain,
             "tinymist"
         ));
+        assert!(SettingsCategory::matches_filter(
+            SettingsCategory::Editor,
+            SettingsCategory::Appearance,
+            "taskbar"
+        ));
+        assert!(SettingsCategory::matches_filter(
+            SettingsCategory::Editor,
+            SettingsCategory::Appearance,
+            "duotone"
+        ));
         assert!(!SettingsCategory::matches_filter(
             SettingsCategory::All,
             SettingsCategory::Toolchain,
             "nonexistent-xyz-setting"
         ));
+    }
+
+    #[test]
+    fn fallback_modal_size_clamps_within_supported_bounds() {
+        assert_eq!(
+            clamp_settings_modal_size(
+                SETTINGS_FALLBACK_DEFAULT_SIZE.0,
+                SETTINGS_FALLBACK_DEFAULT_SIZE.1
+            ),
+            (940.0, 660.0)
+        );
+        assert_eq!(clamp_settings_modal_size(300.0, 200.0), (620.0, 420.0));
+        assert_eq!(clamp_settings_modal_size(2200.0, 1600.0), (1480.0, 1040.0));
     }
 }

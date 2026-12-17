@@ -11,12 +11,12 @@ use std::time::Duration;
 use ecclesia_dap::BreakpointStore;
 use ecclesia_ext::{AiSlotConfig, AiSlotGate, EnterpriseAiPolicy};
 use ecclesia_forge::{ForgeInstance, ForgeKind, IdentityProfile, parse_git_remote_url};
-use ecclesia_git::{CommitNode, ConventionalCommit, compute_graph_lanes, compute_gutter_hunks};
+use ecclesia_git::{ConventionalCommit, compute_gutter_hunks};
 use ecclesia_lsp::{FormatterPipeline, MultiServerHub, ToolchainRegistry};
 use ecclesia_modal::{ModalEngine, WhichKeyTree};
 use ecclesia_net::{NetGate, NetworkMode};
 use ecclesia_notes::{NewNoteParams, NoteScope, NotesStore};
-use ecclesia_remote::{RemoteTarget, SshTarget, check_remote_allowed};
+use ecclesia_remote::{RemoteTarget, check_remote_allowed};
 use ecclesia_search::{BookmarkSet, MacroRecorder, SpellChecker, StyleTokenManager};
 use ecclesia_security::{
     EnterprisePolicy, TrustAuditReport, TrustDecision, WorkspaceTrustStore, scan_workspace_risks,
@@ -35,9 +35,11 @@ use ecclesia_typst::{
     list_available_typst_fonts, list_in_process_typst_fonts, load_workspace_typst_snippets,
     lookup_typst_doc, parse_bibtex_entries, parse_hayagriva_entries,
 };
+use ecclesia_ui::app_icons::AppIconStyle;
+use ecclesia_ui::rail_icons::RailIconPack;
 use nsh_core::prelude::*;
 
-use crate::settings::UserSettings;
+use crate::settings::{UserSettings, default_scratch_home_dir, is_app_install_directory};
 use crate::typst_studio::TypstExportAction;
 
 #[derive(Clone)]
@@ -191,6 +193,8 @@ pub struct ShellServices {
     pub remote_targets: Vec<RemoteTarget>,
     /// Current workspace root directory on disk.
     pub workspace_root: PathBuf,
+    /// User-configurable Scratch / Home directory where scratch files and persistent Buffer Notes live.
+    pub scratch_home_dir: PathBuf,
     /// When `true` (desktop app), read/write OS-global `settings.json` in addition to workspace
     /// `.ecclesia/settings.json` so appearance, font size, and editor settings persist everywhere.
     pub use_global_settings: bool,
@@ -217,8 +221,17 @@ impl ShellServices {
         };
         let net_gate = NetGate::new(mode);
 
-        // Persistent Buffer Notes store under `.ecclesia/notes` or temp fallback.
-        let notes_dir = workspace_root.join(".ecclesia").join("notes");
+        let user_settings = UserSettings::load_effective(&workspace_root, use_global_settings);
+        let scratch_home_dir = if use_global_settings {
+            let dir = user_settings.resolved_scratch_home_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        } else {
+            workspace_root.clone()
+        };
+
+        // Persistent Buffer Notes store under `<scratch_home_dir>/.ecclesia/notes` (or temp fallback).
+        let notes_dir = scratch_home_dir.join(".ecclesia").join("notes");
         let notes_store = NotesStore::open_in_dir(&notes_dir)
             .or_else(|_| {
                 let fallback = std::env::temp_dir().join("ecclesia_editor_notes_runtime");
@@ -229,9 +242,11 @@ impl ShellServices {
         let modal = ModalEngine::new();
 
         let mut terminal = TerminalBuffer::new(16, 88);
-        terminal.feed_bytes(
-            b"\x1b[32mecclesia\x1b[0m \x1b[36m~/workspace\x1b[0m $ cargo check --workspace\r\n\x1b[1;32m    Finished\x1b[0m dev profile [unoptimized] in 0.42s\r\n",
+        let banner = format!(
+            "\x1b[32mecclesia\x1b[0m \x1b[36m{}\x1b[0m\r\nReady. Run any command below or open Workspace Tasks (Ctrl+Alt+R).\r\n",
+            workspace_root.display()
         );
+        terminal.feed_bytes(banner.as_bytes());
 
         let shell_profiles = detect_available_profiles();
 
@@ -239,35 +254,17 @@ impl ShellServices {
         trust_store.set_decision(&workspace_root, None, TrustDecision::Trusted, 1_730_000_000);
         let trust_audit = scan_workspace_risks(&workspace_root);
 
-        let identities = vec![
-            IdentityProfile {
-                profile_id: "personal-github".to_owned(),
-                forge_account_id: "ecclesia-author".to_owned(),
-                forge_host: "github.com".to_owned(),
-                git_user_name: "Ecclesia Author".to_owned(),
-                git_user_email: "author@ecclesia.dev".to_owned(),
-                signing_key: None,
-                ssh_identity_file: None,
-            },
-            IdentityProfile {
-                profile_id: "academic-gitlab".to_owned(),
-                forge_account_id: "ecclesia-research".to_owned(),
-                forge_host: "gitlab.com".to_owned(),
-                git_user_name: "Ecclesia Research".to_owned(),
-                git_user_email: "research@university.edu".to_owned(),
-                signing_key: None,
-                ssh_identity_file: None,
-            },
-        ];
+        let identities = vec![IdentityProfile {
+            profile_id: "default".to_owned(),
+            forge_account_id: "local".to_owned(),
+            forge_host: "github.com".to_owned(),
+            git_user_name: "Local User".to_owned(),
+            git_user_email: "user@localhost".to_owned(),
+            signing_key: None,
+            ssh_identity_file: None,
+        }];
 
-        let mut remote_targets = Vec::new();
-        if let Ok(ssh) = SshTarget::parse("ssh://dev@127.0.0.1:2222/srv/ecclesia") {
-            remote_targets.push(ssh.into_remote_target());
-        }
-        remote_targets.push(RemoteTarget::Wsl {
-            distro: "Ubuntu-24.04".to_owned(),
-            path: "/home/dev/ecclesia".to_owned(),
-        });
+        let remote_targets = Vec::new();
 
         let ai_slot = AiSlotGate::new(
             AiSlotConfig::Disabled,
@@ -275,7 +272,6 @@ impl ShellServices {
             EnterpriseAiPolicy::default(),
         );
 
-        let user_settings = UserSettings::load_effective(&workspace_root, use_global_settings);
         let spell_checker = SpellChecker::load_for_workspace(&workspace_root);
         let review_comments = ReviewCommentStore::load(&workspace_root).unwrap_or_default();
         let snapshot_history = SnapshotHistoryStore::load(&workspace_root).unwrap_or_default();
@@ -330,6 +326,7 @@ impl ShellServices {
             identities,
             remote_targets,
             workspace_root,
+            scratch_home_dir,
             use_global_settings,
         };
 
@@ -349,7 +346,7 @@ impl ShellServices {
             let _ = store.create_note(
                 NewNoteParams::global(
                     "Scratch Note 1",
-                    "# Scratch Note 1\n\nPersistent Notepad++-style buffer note backed by SQLite WAL + FTS5 + CRC32C journal.\nNever lost on crash or restart — zero nagging save dialogs.\n",
+                    "# Scratch Note 1\n\nPersistent Notepad++-style buffer note backed by SQLite WAL + FTS5 + CRC32C journal.\nNever lost on crash or restart | zero nagging save dialogs.\n",
                 ),
                 None,
             );
@@ -458,17 +455,70 @@ impl ShellServices {
         self.workspace_folder_name()
     }
 
+    /// Switches the user's Scratch / Home directory where scratch files and persistent Buffer
+    /// Notes are stored, persisting the setting and reopening `NotesStore` inside that folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dir` is an application installation directory or cannot be created.
+    pub fn set_scratch_home_dir(&mut self, dir: PathBuf) -> Result<PathBuf, String> {
+        if is_app_install_directory(&dir) {
+            return Err(
+                "Cannot use the application installation directory as Scratch / Home folder"
+                    .to_owned(),
+            );
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("Failed to create scratch folder: {err}"))?;
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        self.scratch_home_dir = canonical.clone();
+        self.user_settings.scratch_home_dir = canonical.display().to_string();
+        self.persist_user_settings();
+
+        let notes_dir = canonical.join(".ecclesia").join("notes");
+        if let Ok(store) = NotesStore::open_in_dir(&notes_dir) {
+            self.notes_store = Some(store);
+            self.ensure_starter_note();
+        }
+        Ok(canonical)
+    }
+
+    /// Resets the Scratch / Home directory back to the OS default (`<Documents>/Ecclesia`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the default folder cannot be created.
+    pub fn reset_scratch_home_dir(&mut self) -> Result<PathBuf, String> {
+        let default_dir = default_scratch_home_dir();
+        std::fs::create_dir_all(&default_dir)
+            .map_err(|err| format!("Failed to create default scratch folder: {err}"))?;
+        let canonical = std::fs::canonicalize(&default_dir).unwrap_or(default_dir);
+        self.scratch_home_dir = canonical.clone();
+        self.user_settings.scratch_home_dir.clear();
+        self.persist_user_settings();
+
+        let notes_dir = canonical.join(".ecclesia").join("notes");
+        if let Ok(store) = NotesStore::open_in_dir(&notes_dir) {
+            self.notes_store = Some(store);
+            self.ensure_starter_note();
+        }
+        Ok(canonical)
+    }
+
     /// Returns a flattened expandable folder tree rooted at `workspace_root` (dirs first,
-    /// alphabetical, up to depth 8 / 250 rows) suitable for VS Code / Zed-style Explorer rendering.
+    /// alphabetical, up to depth 8 / 250 rows), hiding OS/installer clutter and (when
+    /// `explorer_hide_binaries` is enabled) compiled binary artifacts such as `.exe`/`.dll`/`.dat`.
     #[must_use]
     pub fn list_workspace_tree(&self, expanded: &HashSet<PathBuf>) -> Vec<FolderTreeRow> {
         const MAX_DEPTH: usize = 8;
         const MAX_ROWS: usize = 250;
+        let hide_binaries = self.user_settings.explorer_hide_binaries;
 
         fn walk(
             dir: &Path,
             depth: usize,
             expanded: &HashSet<PathBuf>,
+            hide_binaries: bool,
             out: &mut Vec<FolderTreeRow>,
         ) {
             if depth > MAX_DEPTH || out.len() >= MAX_ROWS {
@@ -481,15 +531,11 @@ impl ShellServices {
                 .flatten()
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    if name == ".git"
-                        || name == "target"
-                        || name == "node_modules"
-                        || name == ".ecclesia"
-                    {
-                        return None;
-                    }
                     let path = e.path();
                     let is_dir = path.is_dir();
+                    if is_hidden_explorer_entry(&name, is_dir, hide_binaries) {
+                        return None;
+                    }
                     Some((name, path, is_dir))
                 })
                 .collect();
@@ -512,13 +558,13 @@ impl ShellServices {
                     expanded: is_expanded,
                 });
                 if is_expanded {
-                    walk(&path, depth + 1, expanded, out);
+                    walk(&path, depth + 1, expanded, hide_binaries, out);
                 }
             }
         }
 
         let mut rows = Vec::new();
-        walk(&self.workspace_root, 0, expanded, &mut rows);
+        walk(&self.workspace_root, 0, expanded, hide_binaries, &mut rows);
         rows
     }
 
@@ -561,7 +607,7 @@ impl ShellServices {
                     format!("Valid {}: {}", parsed.kind.as_str(), parsed.subject)
                 } else {
                     format!(
-                        "Parsed ({}) — {} lint hint(s)",
+                        "Parsed ({}): {} lint hint(s)",
                         parsed.kind.as_str(),
                         warnings.len()
                     )
@@ -571,54 +617,56 @@ impl ShellServices {
         }
     }
 
-    /// Computes a sample commit graph metro lane count using `ecclesia-git`.
-    #[must_use]
-    pub fn sample_graph_lane_summary(&self) -> String {
-        let nodes = vec![
-            CommitNode {
-                hash: "c4a91f0".to_owned(),
-                parents: vec!["b21e8a1".to_owned(), "a09f3c2".to_owned()],
-            },
-            CommitNode {
-                hash: "b21e8a1".to_owned(),
-                parents: vec!["9001ab4".to_owned()],
-            },
-            CommitNode {
-                hash: "a09f3c2".to_owned(),
-                parents: vec!["9001ab4".to_owned()],
-            },
-            CommitNode {
-                hash: "9001ab4".to_owned(),
-                parents: Vec::new(),
-            },
-        ];
-        let rows = compute_graph_lanes(&nodes);
-        let lanes = rows.iter().map(|r| r.column + 1).max().unwrap_or(1);
-        format!("{} commits · {lanes} active lanes", rows.len())
-    }
-
-    /// Parses and summarizes multi-forge connectivity under `NetGate`.
+    /// Reads real configured Git remotes (`git remote -v`) for `self.workspace_root` and reports
+    /// their detected forge host + `NetGate` connectivity status (zero hardcoded sample URLs).
     #[must_use]
     pub fn forge_status_lines(&self) -> Vec<(String, String)> {
-        let samples = [
-            "git@github.com:ecclesia/editor.git",
-            "https://gitlab.corp.example/research/papers/thesis.git",
-            "ssh://git@codeberg.org:2222/team/notes.git",
-            "https://bitbucket.org/org/core.git",
-        ];
-        samples
-            .iter()
-            .filter_map(|url| {
-                let spec = parse_git_remote_url(url, &[]).ok()?;
+        let mut cmd = Command::new("git");
+        cmd.args(["remote", "-v"])
+            .current_dir(&self.workspace_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(out) = cmd.output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for line in stdout.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(remote_name) = parts.next() else {
+                continue;
+            };
+            let Some(url) = parts.next() else {
+                continue;
+            };
+            if !seen.insert(format!("{remote_name}|{url}")) {
+                continue;
+            }
+            if let Ok(spec) = parse_git_remote_url(url, &[]) {
                 let kind = ForgeKind::detect_from_host(&spec.host);
                 let inst = ForgeInstance::from_remote(&spec, None);
                 let gate_status = match inst.pull_requests_url(&spec, &self.net_gate) {
                     Ok(_) => "Ready",
                     Err(_) => "Blocked (Offline)",
                 };
-                Some((format!("{kind:?} · {}", spec.host), gate_status.to_owned()))
-            })
-            .collect()
+                rows.push((
+                    format!("{remote_name} ({kind:?}: {})", spec.host),
+                    gate_status.to_owned(),
+                ));
+            }
+        }
+        rows
     }
 
     /// Checks whether a remote target is permitted under current `NetGate` policy.
@@ -747,6 +795,43 @@ impl ShellServices {
         self.user_settings.typst_icon_size_px = clamped;
         self.persist_user_settings();
         clamped
+    }
+
+    /// Persists the user's selected flagship [`AppIconStyle`] to workspace settings (when active
+    /// or hermetic) and to OS-global `settings.json` (when `use_global_settings` is enabled so
+    /// `ecclesia-app` restores the chosen icon on startup).
+    pub fn save_app_icon_style(&mut self, style: AppIconStyle) {
+        self.user_settings.app_icon_style = style.id().to_owned();
+        if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
+            let _ = self.user_settings.save(&self.workspace_root);
+        }
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
+    }
+
+    /// Persists the user's selected left-rail [`RailIconPack`] to workspace settings (when active
+    /// or hermetic) and to OS-global `settings.json` (when `use_global_settings` is enabled).
+    pub fn save_rail_icon_pack(&mut self, pack: RailIconPack) {
+        self.user_settings.rail_icon_pack = pack.id().to_owned();
+        if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
+            let _ = self.user_settings.save(&self.workspace_root);
+        }
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
+    }
+
+    /// Persists whether sidebar, toolbar, and workspace icons dynamically shift colors with the
+    /// active theme preset (`sync_icons_with_theme`).
+    pub fn save_sync_icons_with_theme(&mut self, enabled: bool) {
+        self.user_settings.sync_icons_with_theme = enabled;
+        if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
+            let _ = self.user_settings.save(&self.workspace_root);
+        }
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
     }
 
     /// Persists editor view & writing preferences (`word_wrap`, `spell_check_enabled`,
@@ -2371,6 +2456,104 @@ fn parse_lsp_packages_resource(val: &serde_json::Value) -> Vec<(String, String, 
         .collect()
 }
 
+/// Returns `true` when `path` has a compiled binary / executable / installer extension that should
+/// never be decoded as plain UTF-8 source text.
+#[must_use]
+pub fn is_binary_file_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "dll"
+            | "pdb"
+            | "dat"
+            | "bin"
+            | "msi"
+            | "so"
+            | "dylib"
+            | "o"
+            | "obj"
+            | "lib"
+            | "a"
+            | "pyc"
+            | "pyo"
+            | "class"
+            | "com"
+            | "scr"
+            | "sys"
+            | "cab"
+            | "lnk"
+            | "zip"
+            | "7z"
+            | "tar"
+            | "gz"
+            | "xz"
+            | "zst"
+    )
+}
+
+/// Returns `true` when an Explorer entry should be hidden by default (VCS/build/OS junk, Windows
+/// uninstaller artifacts, and—when `hide_binaries` is enabled—compiled executables/libraries).
+#[must_use]
+pub fn is_hidden_explorer_entry(name: &str, is_dir: bool, hide_binaries: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if is_dir {
+        return matches!(
+            lower.as_str(),
+            ".git"
+                | "target"
+                | "node_modules"
+                | ".ecclesia"
+                | "__pycache__"
+                | ".venv"
+                | ".idea"
+                | ".vs"
+        );
+    }
+
+    // Always hide OS metadata & installer artifacts.
+    if matches!(
+        lower.as_str(),
+        "desktop.ini" | "thumbs.db" | ".ds_store" | "ntuser.dat" | "ecclesia.ico"
+    ) || (lower.starts_with("unins") && (lower.ends_with(".exe") || lower.ends_with(".dat")))
+        || lower.ends_with(".lnk")
+    {
+        return true;
+    }
+
+    if !hide_binaries {
+        return false;
+    }
+
+    let Some(ext) = Path::new(&lower).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext,
+        "exe"
+            | "dll"
+            | "pdb"
+            | "dat"
+            | "bin"
+            | "msi"
+            | "so"
+            | "dylib"
+            | "o"
+            | "obj"
+            | "lib"
+            | "a"
+            | "pyc"
+            | "pyo"
+            | "class"
+            | "com"
+            | "scr"
+            | "sys"
+            | "cab"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2574,5 +2757,43 @@ files = ["chapters/ch1.typ"]
             .expect("expected offline signature help inside #text(...)");
         assert!(!sig.signatures.is_empty());
         assert!(sig.signatures[0].label.contains("text"));
+    }
+
+    #[test]
+    fn explorer_hides_executables_installers_and_os_junk_and_scratch_home_persists() {
+        assert!(is_hidden_explorer_entry("ecclesia-editor.exe", false, true));
+        assert!(is_hidden_explorer_entry("unins000.exe", false, true));
+        assert!(is_hidden_explorer_entry("unins000.dat", false, false));
+        assert!(is_hidden_explorer_entry("Thumbs.db", false, false));
+        assert!(is_hidden_explorer_entry("target", true, true));
+        assert!(!is_hidden_explorer_entry(
+            "ecclesia-editor.exe",
+            false,
+            false
+        ));
+        assert!(!is_hidden_explorer_entry("paper.typ", false, true));
+        assert!(!is_hidden_explorer_entry("main.rs", false, true));
+        assert!(is_binary_file_path(Path::new("app.exe")));
+        assert!(!is_binary_file_path(Path::new("notes.md")));
+
+        let ws = temp_ws("scratch_home_dir");
+        let custom_scratch = ws.join("my_scratch_home");
+        let mut svc = ShellServices::initialize(ws.clone(), true);
+        let applied = svc
+            .set_scratch_home_dir(custom_scratch.clone())
+            .expect("set custom scratch home");
+        assert!(applied.exists());
+        assert!(svc.scratch_home_dir.ends_with("my_scratch_home"));
+        assert!(!svc.query_notes("").is_empty());
+
+        svc.save_app_icon_style(AppIconStyle::Icon10);
+        svc.save_rail_icon_pack(RailIconPack::SculptedGlyphs);
+        let reloaded = UserSettings::load(&ws);
+        assert_eq!(reloaded.parsed_app_icon_style(), AppIconStyle::Icon10);
+        assert_eq!(
+            reloaded.parsed_rail_icon_pack(),
+            RailIconPack::SculptedGlyphs
+        );
+        let _ = fs::remove_dir_all(&ws);
     }
 }

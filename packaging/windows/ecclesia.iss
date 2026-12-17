@@ -1,4 +1,4 @@
-; Ecclesia Editor — Inno Setup 6 Windows Installer Script
+; Ecclesia Editor: Inno Setup 6 Windows Installer Script
 ; Preferred build entrypoint (auto-increments release number & never overwrites previous installers):
 ;   pwsh packaging\windows\build-installer.ps1
 
@@ -33,7 +33,7 @@ AllowNoIcons=yes
 OutputDir={#OutDir}
 OutputBaseFilename={#OutputBase}
 SetupIconFile=Assets\ecclesia.ico
-UninstallDisplayIcon={app}\ecclesia.ico
+UninstallDisplayIcon={app}\{#AppExeName}
 ArchitecturesAllowed=x64compatible arm64
 ArchitecturesInstallIn64BitMode=x64compatible arm64
 PrivilegesRequired=lowest
@@ -70,9 +70,9 @@ Source: "Assets\fonts\FiraMath-OFL.txt"; DestDir: "{app}\fonts"; Flags: ignoreve
 Source: "dist\EcclesiaShellExt.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\ecclesia.ico"
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\ecclesia.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Registry]
 ; App Paths registration
@@ -81,21 +81,21 @@ Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExe
 
 ; Explorer file context menu
 Root: HKA; Subkey: "Software\Classes\*\shell\OpenWithEcclesia"; ValueType: string; ValueName: ""; ValueData: "Open with Ecclesia"; Tasks: addcontextmenufiles; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\*\shell\OpenWithEcclesia"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\ecclesia.ico"; Tasks: addcontextmenufiles
+Root: HKA; Subkey: "Software\Classes\*\shell\OpenWithEcclesia"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#AppExeName}"; Tasks: addcontextmenufiles
 Root: HKA; Subkey: "Software\Classes\*\shell\OpenWithEcclesia\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: addcontextmenufiles
 
 ; Explorer folder & background context menu
 Root: HKA; Subkey: "Software\Classes\Directory\shell\OpenWithEcclesia"; ValueType: string; ValueName: ""; ValueData: "Open with Ecclesia"; Tasks: addcontextmenufolders; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\Directory\shell\OpenWithEcclesia"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\ecclesia.ico"; Tasks: addcontextmenufolders
+Root: HKA; Subkey: "Software\Classes\Directory\shell\OpenWithEcclesia"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#AppExeName}"; Tasks: addcontextmenufolders
 Root: HKA; Subkey: "Software\Classes\Directory\shell\OpenWithEcclesia\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%V"""; Tasks: addcontextmenufolders
 
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\OpenWithEcclesia"; ValueType: string; ValueName: ""; ValueData: "Open with Ecclesia"; Tasks: addcontextmenufolders; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\OpenWithEcclesia"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\ecclesia.ico"; Tasks: addcontextmenufolders
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\OpenWithEcclesia"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#AppExeName}"; Tasks: addcontextmenufolders
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\OpenWithEcclesia\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%V"""; Tasks: addcontextmenufolders
 
 ; Optional file associations
 Root: HKA; Subkey: "Software\Classes\Ecclesia.Document"; ValueType: string; ValueName: ""; ValueData: "Ecclesia Source Document"; Tasks: associatefiles; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\Ecclesia.Document\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\ecclesia.ico"; Tasks: associatefiles
+Root: HKA; Subkey: "Software\Classes\Ecclesia.Document\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName}"; Tasks: associatefiles
 Root: HKA; Subkey: "Software\Classes\Ecclesia.Document\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: associatefiles
 Root: HKA; Subkey: "Software\Classes\.typ\OpenWithProgids"; ValueType: string; ValueName: "Ecclesia.Document"; ValueData: ""; Tasks: associatefiles; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "Ecclesia.Document"; ValueData: ""; Tasks: associatefiles; Flags: uninsdeletevalue

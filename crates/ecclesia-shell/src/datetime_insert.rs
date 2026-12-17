@@ -101,7 +101,7 @@ pub const BUILTIN_PRESETS: &[DateTimePreset] = &[
         id: "week_header",
         label: "Weekly Note Header",
         category: "Week",
-        pattern: "[Week] WW, GGGG · ddd, MMM DD",
+        pattern: "[Week] WW, GGGG | ddd, MMM DD",
     },
     DateTimePreset {
         id: "iso_datetime",
@@ -161,7 +161,7 @@ pub const BUILTIN_PRESETS: &[DateTimePreset] = &[
         id: "quarter_week",
         label: "Quarter & Week",
         category: "Week",
-        pattern: "YYYY-[Q]Q · [W]WW",
+        pattern: "YYYY-[Q]Q | [W]WW",
     },
 ];
 
@@ -339,7 +339,7 @@ pub fn format_datetime(dt: DateTime<FixedOffset>, pattern: &str) -> FormattedDat
                 continue;
             }
             if warning.is_none() {
-                warning = Some("Unclosed `[` literal escape — add `]` to finish".to_owned());
+                warning = Some("Unclosed `[` literal escape: add `]` to finish".to_owned());
             }
             out.push('[');
             i += 1;
@@ -454,7 +454,7 @@ pub fn format_datetime(dt: DateTime<FixedOffset>, pattern: &str) -> FormattedDat
                 }
                 if warning.is_none() {
                     warning = Some(format!(
-                        "Unknown strftime specifier `%{}` — kept literally",
+                        "Unknown strftime specifier `%{}`: kept literally",
                         char::from(code)
                     ));
                 }
@@ -839,7 +839,7 @@ pub(crate) fn datetime_modal_view(
                                             .items_center()
                                             .gap_2()
                                             .child(
-                                                text("PRESETS — CLICK TO INSERT IMMEDIATELY")
+                                                text("PRESETS: CLICK TO INSERT IMMEDIATELY")
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(move || theme().muted_foreground),
@@ -1112,7 +1112,7 @@ pub(crate) fn datetime_modal_view(
                                     .border_t_1()
                                     .border_color(move || theme().border)
                                     .child(
-                                        text("CUSTOMIZATION GUIDE — CLICK ANY TOKEN TO APPEND (ALSO SUPPORTS %Y, %m, %d, %V, %G, %H, %M, %S)")
+                                        text("CUSTOMIZATION GUIDE: CLICK ANY TOKEN TO APPEND (ALSO SUPPORTS %Y, %m, %d, %V, %G, %H, %M, %S)")
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(move || theme().muted_foreground),
@@ -1196,7 +1196,7 @@ pub(crate) fn datetime_modal_view(
                         .border_t_1()
                         .border_color(move || theme().border)
                         .child(
-                            text("Shortcuts: Alt+Shift+D (Open Picker) · Ctrl+Shift+Alt+D (Quick Insert Default)")
+                            text("Shortcuts: Alt+Shift+D (Open Picker) | Ctrl+Shift+Alt+D (Quick Insert Default)")
                                 .text_xs()
                                 .text_color(move || theme().muted_foreground),
                         )
@@ -1280,8 +1280,8 @@ mod tests {
         );
         assert_eq!(format_datetime(dt, "GGGG-[W]WW-E").rendered, "2026-W50-4");
         assert_eq!(
-            format_datetime(dt, "[Week] WW, GGGG · ddd, MMM DD").rendered,
-            "Week 50, 2026 · Thu, Dec 10"
+            format_datetime(dt, "[Week] WW, GGGG | ddd, MMM DD").rendered,
+            "Week 50, 2026 | Thu, Dec 10"
         );
         assert_eq!(
             format_datetime(dt, "dddd, MMMM DD, YYYY").rendered,
@@ -1300,8 +1300,8 @@ mod tests {
             "#datetime(year: 2026, month: 12, day: 10)"
         );
         assert_eq!(
-            format_datetime(dt, "YYYY-[Q]Q · DDD").rendered,
-            "2026-Q4 · 344"
+            format_datetime(dt, "YYYY-[Q]Q | DDD").rendered,
+            "2026-Q4 | 344"
         );
     }
 
@@ -1310,8 +1310,8 @@ mod tests {
         // 2025-12-29 is Monday of ISO Week 01 of ISO week-year 2026!
         let boundary = sample_dt(2025, 12, 29, 0, 5, 9, 0);
         assert_eq!(
-            format_datetime(boundary, "YYYY-MM-DD · GGGG-[W]WW-E").rendered,
-            "2025-12-29 · 2026-W01-1"
+            format_datetime(boundary, "YYYY-MM-DD | GGGG-[W]WW-E").rendered,
+            "2025-12-29 | 2026-W01-1"
         );
         assert_eq!(
             format_datetime(boundary, "%Y-%m-%d (%G-W%V) %I:%M %p %:z").rendered,

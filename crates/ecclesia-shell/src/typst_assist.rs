@@ -113,7 +113,7 @@ impl MergedAssistItem {
             item.kind.clone()
         };
         let kind_pill = if item.is_snippet {
-            "lsp·snip".to_owned()
+            "lsp:snip".to_owned()
         } else {
             "lsp".to_owned()
         };
@@ -151,9 +151,9 @@ impl MergedAssistItem {
             snippet.description.clone()
         };
         let details = if snippet.triggers.len() > 1 {
-            format!("Triggers: {aliases} · Scope: {:?}", snippet.scope)
+            format!("Triggers: {aliases} | Scope: {:?}", snippet.scope)
         } else {
-            format!("Trigger: {primary_trigger} · Scope: {:?}", snippet.scope)
+            format!("Trigger: {primary_trigger} | Scope: {:?}", snippet.scope)
         };
         Self {
             label,
@@ -259,7 +259,7 @@ fn format_bib_summary(entry: &BibEntry) -> String {
         out.push(')');
     }
     if let Some(t) = title {
-        out.push_str(" — ");
+        out.push_str(": ");
         out.push_str(t);
     }
     out
@@ -1179,7 +1179,7 @@ mod tests {
             ..Default::default()
         };
         let merged = merge_assist_items(&state);
-        assert_eq!(merged[0].kind_pill, "lsp·snip");
+        assert_eq!(merged[0].kind_pill, "lsp:snip");
         assert_eq!(merged[0].insert_text, "#figure(body)");
         assert_eq!(merged[1].kind_pill, "lsp");
     }
@@ -1213,7 +1213,7 @@ mod tests {
             .find(|i| i.kind_pill == "bib")
             .expect("expected bibliography match");
         assert_eq!(bib.label, "@knuth1984");
-        assert_eq!(bib.summary, "Donald E. Knuth (1984) — The TeXbook");
+        assert_eq!(bib.summary, "Donald E. Knuth (1984): The TeXbook");
 
         // In MathInline mode, `@a` MUST match the Greek alpha snippet with trigger pill `@a`.
         let math_state = TypstAssistState {

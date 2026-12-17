@@ -10,9 +10,9 @@ use nsh_base::{
 use nsh_core::prelude::*;
 
 /// Starter Markdown showcase demonstrating GFM tables, interactive tasks, alerts, code, and math.
-pub const MARKDOWN_SAMPLE: &str = r#"# Ecclesia Editor — Native Markdown Studio
+pub const MARKDOWN_SAMPLE: &str = r#"# Ecclesia Editor: Native Markdown Studio
 
-Ecclesia renders **GitHub Flavored Markdown** and **KaTeX math** natively through NSH `TextView` — zero WebView, zero browser overhead.
+Ecclesia renders **GitHub Flavored Markdown** and **KaTeX math** natively through NSH `TextView` | zero WebView, zero browser overhead.
 
 > [!TIP]
 > Click any task checkbox in the rendered preview on the right to toggle `- [ ]` ↔ `- [x]` directly inside your Markdown source!
@@ -191,15 +191,19 @@ fn find_task_checkbox_byte_offset(line: &str) -> Option<usize> {
 }
 
 /// Renders the native NSH `TextView` Markdown preview pane with live task toggling, KaTeX math,
-/// and independent `Ctrl + Mouse Wheel` preview-only zoom.
+/// smooth wheel scrolling, and independent `Ctrl + Mouse Wheel` preview-only zoom.
 pub(crate) fn markdown_preview_pane(
     markdown_source: Memo<String>,
     prose_metrics: Memo<ecclesia_syntax::ProseMetrics>,
     md_mode: Signal<MarkdownViewMode>,
     preview_zoom: Signal<u32>,
     preview_zoom_f32: Signal<f32>,
+    smooth_scrolling: Signal<bool>,
     on_toggle_task: impl Fn(u32, bool) + Copy + 'static,
 ) -> impl IntoElement {
+    let md_scroll_ref = element_ref();
+    let md_scroll_y = signal(0.0_f32);
+
     view()
         .flex_1()
         .flex_col()
@@ -215,9 +219,20 @@ pub(crate) fn markdown_preview_pane(
                     0.0_f32
                 };
                 if delta_pct.abs() > 0.0 {
-                    let next = (preview_zoom_f32.get_untracked() + delta_pct).clamp(50.0, 300.0);
+                    let prev_pct = preview_zoom_f32.get_untracked();
+                    let next = (prev_pct + delta_pct).clamp(50.0, 300.0);
+                    let cur_y = md_scroll_y.get_untracked();
+                    let anchored_y = if prev_pct > 0.0 {
+                        (cur_y * (next / prev_pct)).max(0.0)
+                    } else {
+                        cur_y
+                    };
                     preview_zoom_f32.set(next);
                     preview_zoom.set(next.round() as u32);
+                    md_scroll_y.set(anchored_y);
+                    // Interrupt NSH's concurrent vertical wheel step in the same mount flush so
+                    // `Ctrl + Wheel` zooms cleanly in place without vertical scroll drift.
+                    md_scroll_ref.scroll_to(point(px(0.0), px(anchored_y)), false);
                 }
             }
         })
@@ -243,7 +258,7 @@ pub(crate) fn markdown_preview_pane(
                     text(move || {
                         let m = prose_metrics.get();
                         format!(
-                            "{} prose words · {}s read · {}%",
+                            "{} prose words | {}s read | {}%",
                             m.prose_words,
                             m.reading_seconds,
                             preview_zoom.get()
@@ -259,37 +274,46 @@ pub(crate) fn markdown_preview_pane(
                 )),
         )
         .child(
-            scroll().smooth_wheel(true).flex_1().child(
-                view()
-                    .p_5()
-                    .flex_col()
-                    .text_size(move || {
-                        px((14.0 * (preview_zoom_f32.get() / 100.0)).clamp(9.0, 42.0))
-                    })
-                    .child(
-                        text_view()
-                            .markdown(move || Some(SharedString::from(markdown_source.get())))
-                            .options(MarkdownOptions::default())
-                            .selectable(true)
-                            .code_block_actions(vec![TextViewCodeAction::new("copy")])
-                            .context_menu(vec![
-                                TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
-                                TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
-                                TextViewMenuItem::new(TextViewMenuItem::COPY),
-                                TextViewMenuItem::new("copyMarkdown")
-                                    .with_label("Copy Markdown Source"),
-                            ])
-                            .on_context_menu_select(move |ev: &TextViewContextMenuSelectEvent| {
-                                if ev.id.as_str() == "copyMarkdown" {
-                                    let src = markdown_source.get_untracked();
-                                    drop(set_clipboard_text(src));
-                                }
-                            })
-                            .on_task_press(move |ev: &TextViewTaskPressEvent| {
-                                on_toggle_task(ev.index, ev.checked);
-                            }),
-                    ),
-            ),
+            scroll()
+                .element_ref(&md_scroll_ref)
+                .smooth_wheel(move || smooth_scrolling.get())
+                .flex_1()
+                .on_scroll(move |e: &ScrollEvent| {
+                    md_scroll_y.set(e.offset.y.0);
+                })
+                .child(
+                    view()
+                        .p_5()
+                        .flex_col()
+                        .text_size(move || {
+                            px((14.0 * (preview_zoom_f32.get() / 100.0)).clamp(9.0, 42.0))
+                        })
+                        .child(
+                            text_view()
+                                .markdown(move || Some(SharedString::from(markdown_source.get())))
+                                .options(MarkdownOptions::default())
+                                .selectable(true)
+                                .code_block_actions(vec![TextViewCodeAction::new("copy")])
+                                .context_menu(vec![
+                                    TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+                                    TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+                                    TextViewMenuItem::new(TextViewMenuItem::COPY),
+                                    TextViewMenuItem::new("copyMarkdown")
+                                        .with_label("Copy Markdown Source"),
+                                ])
+                                .on_context_menu_select(
+                                    move |ev: &TextViewContextMenuSelectEvent| {
+                                        if ev.id.as_str() == "copyMarkdown" {
+                                            let src = markdown_source.get_untracked();
+                                            drop(set_clipboard_text(src));
+                                        }
+                                    },
+                                )
+                                .on_task_press(move |ev: &TextViewTaskPressEvent| {
+                                    on_toggle_task(ev.index, ev.checked);
+                                }),
+                        ),
+                ),
         )
 }
 

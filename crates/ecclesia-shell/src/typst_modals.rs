@@ -173,7 +173,7 @@ impl ExportModalState {
                 "untagged PDF".to_owned()
             });
         }
-        parts.join(" · ")
+        parts.join(" | ")
     }
 }
 
@@ -1596,7 +1596,7 @@ pub(crate) fn asset_preview_pane(
     on_close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let custom_specimen: Signal<String> =
-        signal("The quick brown fox jumps over the lazy dog — 0123456789".to_owned());
+        signal("The quick brown fox jumps over the lazy dog | 0123456789".to_owned());
 
     view()
         .test_id("typst-asset-preview-pane")
@@ -1799,7 +1799,7 @@ pub(crate) fn asset_preview_pane(
                                         .text_color(move || theme().secondary_foreground),
                                 )
                                 .child(
-                                    text("Math & Typst: ∀x ∈ ℝ, ∑ αᵢ = ∫ f(x) dx  ≈  λ · π · ∞")
+                                    text("Math & Typst: ∀x ∈ ℝ, ∑ αᵢ = ∫ f(x) dx  ≈  λ × π × ∞")
                                         .font_family(DEFAULT_MATH_FONT_STACK)
                                         .text_xs()
                                         .text_color(move || theme().muted_foreground),
@@ -2486,7 +2486,7 @@ pub(crate) fn signature_help_tooltip_view(
                             .get(active_idx)
                             .map(|p| format!("Active param: {}", p.label));
                         match (active_param, sig.documentation.as_deref()) {
-                            (Some(p), Some(doc)) => format!("{p} — {doc}"),
+                            (Some(p), Some(doc)) => format!("{p}: {doc}"),
                             (Some(p), None) => p,
                             (None, Some(doc)) => doc.to_owned(),
                             (None, None) => String::new(),

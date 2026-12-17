@@ -1583,7 +1583,7 @@ See @eq:loss and @sec:intro for details.
 #slide[
   #align(center + horizon)[
     = Research Seminar
-    Subtitle — Ecclesia Editor
+    Subtitle: Ecclesia Editor
   ]
 ]
 

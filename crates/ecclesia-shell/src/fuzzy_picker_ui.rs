@@ -741,7 +741,7 @@ fn footer_hint_label(label: &'static str) -> impl IntoElement {
 }
 
 fn footer_hint_sep() -> impl IntoElement {
-    text("·")
+    text("|")
         .text_xs()
         .text_color(move || theme().muted_foreground)
 }

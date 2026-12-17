@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::sync::RwLock;
 
 use ecclesia_shell::{ShellLaunchConfig, root_shell_with_config};
+use ecclesia_ui::app_icons::{
+    AppIconStyle, register_os_app_icon_applier, set_active_app_icon_quiet,
+};
 use ecclesia_ui::theme::{Density, ThemeChoice, apply as apply_theme, tokens_for};
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::Root;
@@ -95,6 +98,36 @@ pub fn set_launch_config(config: ShellLaunchConfig) {
     }
 }
 
+fn parse_saved_app_icon_style(raw_json: &str) -> Option<AppIconStyle> {
+    let parsed: nsh_core::JsonValue = raw_json.parse().ok()?;
+    if let Some(id) = parsed
+        .get("app_icon_style")
+        .and_then(nsh_core::JsonValue::as_str)
+    {
+        return AppIconStyle::from_id(id);
+    }
+    if let Some(num) = parsed
+        .get("app_icon_style")
+        .and_then(nsh_core::JsonValue::as_u64)
+    {
+        return AppIconStyle::from_id(&num.to_string());
+    }
+    None
+}
+
+fn load_saved_global_app_icon_style() -> AppIconStyle {
+    ecclesia_shell::settings::UserSettings::global_file_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| parse_saved_app_icon_style(&raw))
+        .unwrap_or(AppIconStyle::Icon01)
+}
+
+fn init_startup_app_icon() {
+    register_os_app_icon_applier(app_icon::apply_style_os_wide);
+    let initial_style = load_saved_global_app_icon_style();
+    set_active_app_icon_quiet(initial_style);
+}
+
 /// The app's UI set (`nsh.json` `"rust"`).
 #[native_module("ecclesia/editor")]
 fn native(registry: &mut Registry) {
@@ -107,6 +140,7 @@ fn native(registry: &mut Registry) {
 /// frameless Vivaldi-inspired title bar (`TitleBarStyle::Hidden`) and clean quit on close.
 #[component]
 pub fn App() -> impl IntoElement {
+    init_startup_app_icon();
     apply_theme(ThemeChoice::default());
     register_bundled_code_fonts();
     set_quit_mode(QuitMode::LastWindowClosed);
@@ -138,8 +172,8 @@ pub fn App() -> impl IntoElement {
             let mut attrs = WindowAttributes::default();
             attrs.title_bar = Some(bar);
             current_window().set(attrs);
-            // Stamp embedded RT_GROUP_ICON 1 onto the OS window (taskbar + Alt+Tab + titlebar)
-            // immediately and on the first painted frame.
+            // Stamp the active embedded RT_GROUP_ICON (1..=12, #01 default) onto the OS window
+            // (taskbar + Alt+Tab + system menu + titlebar) immediately and on the first painted frame.
             app_icon::apply_process_window_icons();
             spawn(async {
                 next_frame().await;
@@ -164,6 +198,7 @@ pub fn configure_lean_image_memory_budget() {
 /// Constructs the NSH [`Root`] with Ecclesia Editor's OKLCH theme tokens pre-applied before first paint.
 #[must_use]
 pub fn root() -> Root {
+    init_startup_app_icon();
     configure_lean_image_memory_budget();
     let choice = ThemeChoice::default();
     Root::of::<App>()
@@ -325,6 +360,8 @@ mod tests {
         h.wait_for("23 words").expect("live O(log N) word count");
 
         // 2. Switch to Typst sample -> triggers Smart Typst Auto-Tile + real system `typst` preview!
+        h.press("▸ Sample Files & Tools")
+            .expect("expand collapsible Sample Files & Tools");
         h.press("paper.typ (Typst + Live Preview)")
             .expect("open typst sample");
         h.wait_for("typst").expect("typst language badge");
@@ -366,6 +403,8 @@ mod tests {
         h.press("Export").expect("switch to export tab");
         h.wait_for("PDF 1.7").expect("export hub pdf preset");
         h.press("Explorer").expect("return to explorer sidebar");
+        h.press("▸ Sample Files & Tools")
+            .expect("expand Sample Files & Tools in Explorer");
 
         // 2b. Switch to Markdown sample -> triggers native NSH `TextView` live preview!
         h.press("guide.md (Markdown + NSH Preview)")
@@ -407,7 +446,7 @@ mod tests {
         h.press("Local").expect("enable air-gapped offline mode");
         h.wait_for("Offline").expect("offline status badge");
         h.press("Break").expect("enter break mode");
-        h.wait_for("Break Mode — Take a breath")
+        h.wait_for("Break Mode: Take a breath")
             .expect("break mode veil");
         h.press("Resume Editing (Ctrl+.)")
             .expect("resume from break mode");
@@ -429,8 +468,8 @@ mod tests {
         let mut h = Headless::start(engine_cfg).expect("headless boot");
         h.wait_for("main.rs").expect("initial tab");
 
-        // --- 1. Command Palette & Quick Open (`F1`, `F2`, `Ctrl+Shift+P`, `Ctrl+P`, `Escape`) ---
-        for key in ["f1", "f2", "ctrl+shift+p", "ctrl+p"] {
+        // --- 1. Command Palette (`F1`, `F2`, `Ctrl+Shift+P`) & Quick Open File Picker (`Ctrl+P`) ---
+        for key in ["f1", "f2", "ctrl+shift+p"] {
             h.press_key(key)
                 .unwrap_or_else(|e| panic!("{key} failed: {e}"));
             h.wait_for("New Persistent Buffer Note")
@@ -438,6 +477,12 @@ mod tests {
             h.press_key("escape")
                 .expect("Escape closes command palette");
         }
+        h.press_key("ctrl+p")
+            .expect("Ctrl+P opens Quick Open File Picker");
+        h.wait_for("Mode: Files")
+            .expect("Quick Open File Picker opened via Ctrl+P");
+        h.press_key("escape")
+            .expect("Escape closes Quick Open File Picker");
 
         // --- 2. Settings (`Ctrl+,`), Start Page (`Ctrl+Shift+H`), Word Summary (`Ctrl+Shift+C`), Terminal (`Ctrl+\``) ---
         h.press_key("ctrl+,").expect("Ctrl+, opens settings");
@@ -459,7 +504,7 @@ mod tests {
         h.press_key("escape").expect("Escape closes Word Summary");
 
         h.press_key("ctrl+`").expect("Ctrl+` opens Terminal drawer");
-        h.wait_for("INTEGRATED TERMINAL (VT100 · OSC 133)")
+        h.wait_for("INTEGRATED TERMINAL (VT100 | OSC 133)")
             .expect("terminal drawer via Ctrl+`");
         h.press_key("ctrl+`")
             .expect("Ctrl+` closes Terminal drawer");
@@ -485,37 +530,48 @@ mod tests {
         h.wait_for("ECCLESIA WORKSPACES")
             .expect("sidebar restored via Ctrl+K B");
 
-        // --- 4. All Activity Bar Panel Shortcuts (`Ctrl+Shift+E/F/G/D/X/Y/O/N`, `Ctrl+F`, `Ctrl+H`, `Alt+Ctrl+F`) ---
-        h.press_key("ctrl+f").expect("Ctrl+F focuses Find");
-        h.wait_for("FIND IN ACTIVE BUFFER")
-            .expect("Search/Find via Ctrl+F");
+        // --- 4. Inline Find/Replace (`Ctrl+F`, `Ctrl+H`, `Alt+Ctrl+F`) & Activity Bar Panels (`Ctrl+Shift+E/F/G/D/X/Y/O/N`) ---
+        h.press_key("ctrl+f").expect("Ctrl+F opens inline Find bar");
+        h.wait_for("id:editor-find-bar")
+            .expect("Inline Find bar opened via Ctrl+F");
+        h.press_key("escape").expect("Escape closes Find bar");
+
         h.press_key("ctrl+shift+e").expect("Ctrl+Shift+E Explorer");
-        h.wait_for("QUICK SAMPLES")
+        h.wait_for("▸ Sample Files & Tools")
             .expect("Explorer via Ctrl+Shift+E");
-        h.press_key("ctrl+h").expect("Ctrl+H Find/Replace");
-        h.wait_for("FIND IN ACTIVE BUFFER")
-            .expect("Search via Ctrl+H");
+
+        h.press_key("ctrl+h")
+            .expect("Ctrl+H opens inline Find & Replace bar");
+        h.wait_for("id:editor-replace-row")
+            .expect("Inline Replace row expanded via Ctrl+H");
+        h.press_key("escape").expect("Escape closes Find & Replace");
+
         h.press_key("ctrl+shift+g")
             .expect("Ctrl+Shift+G Source Control");
-        h.wait_for("LOCAL GIT & COMMIT GRAPH")
+        h.wait_for("CHANGED FILES")
             .expect("Source Control via Ctrl+Shift+G");
-        h.press_key("alt+ctrl+f").expect("Alt+Ctrl+F Find/Replace");
-        h.wait_for("FIND IN ACTIVE BUFFER")
-            .expect("Search via Alt+Ctrl+F");
+
+        h.press_key("alt+ctrl+f")
+            .expect("Alt+Ctrl+F opens inline Find & Replace bar");
+        h.wait_for("id:editor-replace-row")
+            .expect("Inline Replace row expanded via Alt+Ctrl+F");
+        h.press_key("escape").expect("Escape closes Find & Replace");
+
         h.press_key("ctrl+shift+d")
             .expect("Ctrl+Shift+D Diagnostics/Debug");
-        h.wait_for("LSP 3.18 & :MASON TOOLCHAINS")
+        h.wait_for("PROBLEMS & DIAGNOSTICS")
             .expect("Diagnostics via Ctrl+Shift+D");
         h.press_key("ctrl+shift+o").expect("Ctrl+Shift+O Outline");
-        h.wait_for("SYNTAX-AWARE PROSE ANALYTICS")
+        h.wait_for("DOCUMENT OUTLINE")
             .expect("Outline via Ctrl+Shift+O");
         h.press_key("ctrl+shift+n")
             .expect("Ctrl+Shift+N Buffer Notes");
         h.wait_for("INDESTRUCTIBLE NOTES (SQLITE WAL)")
             .expect("Buffer Notes via Ctrl+Shift+N");
-        h.press_key("ctrl+shift+f").expect("Ctrl+Shift+F Search");
-        h.wait_for("FIND IN ACTIVE BUFFER")
-            .expect("Search via Ctrl+Shift+F");
+        h.press_key("ctrl+shift+f")
+            .expect("Ctrl+Shift+F Workspace Search");
+        h.wait_for("SEARCH IN WORKSPACE FILES")
+            .expect("Workspace Search sidebar via Ctrl+Shift+F");
         h.press_key("ctrl+shift+x")
             .expect("Ctrl+Shift+X Typst Studio");
         h.wait_for("TYPST STUDIO (TINYMIST)")
@@ -591,6 +647,8 @@ mod tests {
 
         // --- 7. Markdown Preview Shortcuts (`Ctrl+Shift+M`, `Ctrl+Shift+V`) ---
         h.press_key("ctrl+shift+e").expect("Explorer");
+        h.press("▸ Sample Files & Tools")
+            .expect("expand Sample Files & Tools");
         h.press("guide.md (Markdown + NSH Preview)")
             .expect("open guide.md");
         h.wait_for("MARKDOWN LIVE PREVIEW (NSH TEXTVIEW)")
@@ -692,16 +750,16 @@ mod tests {
         h.press_key("ctrl+,")
             .expect("open Settings to check Light default + Material & Dracula presets");
         h.wait_for(
-            "Material Light Palette: Background #FAFAFA · Foreground #263238 · Accent #00897B",
+            "Material Light Palette: Background #FAFAFA | Foreground #263238 | Accent #00897B",
         )
         .expect("Material Light default hex palette verified in Settings");
         h.press("Dark Mode")
             .expect("switch to Dark Mode in Settings");
-        h.wait_for("Material Palette: Background #212121 · Foreground #EEFFFF · Accent #80CBC4")
+        h.wait_for("Material Palette: Background #212121 | Foreground #EEFFFF | Accent #80CBC4")
             .expect("Material dark hex palette verified in Settings");
         h.press("Dracula")
             .expect("select Dracula theme in Settings");
-        h.wait_for("Dracula Palette: Background #282A36 · Foreground #F8F8F2 · Accent #BD93F9")
+        h.wait_for("Dracula Palette: Background #282A36 | Foreground #F8F8F2 | Accent #BD93F9")
             .expect("Dracula hex palette verified in Settings");
         h.press("Light Mode")
             .expect("switch back to Light Mode in Settings");
@@ -717,7 +775,7 @@ mod tests {
             .expect("chord cancel feedback");
         h.press_key("ctrl+k").expect("Ctrl+K prefix");
         h.press_key("z").expect("Ctrl+K Z enters Zen/Break mode");
-        h.wait_for("Break Mode — Take a breath")
+        h.wait_for("Break Mode: Take a breath")
             .expect("Zen/Break mode via Ctrl+K Z");
         h.press_key("escape").expect("Escape exits Zen/Break mode");
 
@@ -866,7 +924,7 @@ mod tests {
 
         // 3. Ctrl+J -> Standard VS Code Toggle Bottom Terminal Panel
         h.press_key("ctrl+j").expect("Ctrl+J opens bottom panel");
-        h.wait_for("INTEGRATED TERMINAL (VT100 · OSC 133)")
+        h.wait_for("INTEGRATED TERMINAL (VT100 | OSC 133)")
             .expect("terminal drawer visible via Ctrl+J");
         h.press_key("ctrl+j").expect("Ctrl+J closes bottom panel");
 
@@ -929,7 +987,7 @@ mod tests {
         h.press("Alpha Line One Beta Line Two")
             .expect("focus editor before native editor keybindings");
         h.press_key("ctrl+a").expect("Ctrl+A Select All");
-        h.wait_for("Sel: 12w · 62ch")
+        h.wait_for("Sel: 12w | 62ch")
             .expect("live selection count after Ctrl+A");
         h.press_key("escape").expect("Escape collapses selection");
         h.press_key("ctrl+l").expect("Ctrl+L Select Line");
@@ -1024,7 +1082,7 @@ mod tests {
         h.press("the quick brown fox jumps over the lazy dog")
             .expect("focus editor on line 1");
         h.press_key("ctrl+l").expect("select first line");
-        h.wait_for("Sel: 9w · 44ch")
+        h.wait_for("Sel: 9w | 44ch")
             .expect("live selection word count pill for 9 selected words");
 
         // 3. Open Word Count & Selection Summary (`Ctrl+Shift+C`) -> shows Selection + Document metrics!
@@ -1041,7 +1099,7 @@ mod tests {
         // 4. Open Editor Context Menu (`Shift+F10`) -> verify combined VS Code + Zed + Notepad++
         //    selection actions and click `Convert to Title Case` on the selected line ONLY!
         h.press_key("shift+f10").expect("open context menu");
-        h.wait_for("Markdown · Selection · 9w / 44ch")
+        h.wait_for("Markdown | Selection | 9w / 44ch")
             .expect("context menu shows active Markdown selection word count");
         h.wait_for("Copy Trimmed").expect("Zed Copy Trimmed action");
         h.wait_for("Find Selection in File")
@@ -1205,7 +1263,7 @@ mod tests {
             .expect("focus inside editor");
         h.press_key("ctrl+j")
             .expect("Ctrl+J toggles terminal while editor is focused");
-        h.wait_for("INTEGRATED TERMINAL (VT100 · OSC 133)")
+        h.wait_for("INTEGRATED TERMINAL (VT100 | OSC 133)")
             .expect("terminal drawer opened via Ctrl+J with editor focus");
         h.press_key("ctrl+j")
             .expect("Ctrl+J closes terminal while editor is focused");
@@ -1301,11 +1359,16 @@ mod tests {
         }
 
         // 5. Auto-expanding bounded global scrollbar dimensions (6px visible idle -> 16px expanded,
-        //    ~3-4 cm bounded thumb: 104-148 px, hidden when content does not overflow).
+        //    >= 4.0 cm minimum bounded thumb: 152-200 px at 96 DPI, hidden when content does not overflow).
+        const FOUR_CM_AT_96_DPI_PX: f32 = (4.0 / 2.54) * 96.0;
         assert_eq!(ecclesia_ui::theme::SCROLLBAR_IDLE_WIDTH_PX, 6.0);
         assert_eq!(ecclesia_ui::theme::SCROLLBAR_TRACK_WIDTH_PX, 16.0);
-        assert_eq!(ecclesia_ui::theme::SCROLLBAR_MIN_THUMB_PX, 104.0);
-        assert_eq!(ecclesia_ui::theme::SCROLLBAR_MAX_THUMB_PX, 148.0);
+        assert_eq!(ecclesia_ui::theme::SCROLLBAR_MIN_THUMB_PX, 152.0);
+        const {
+            assert!(ecclesia_ui::theme::SCROLLBAR_MIN_THUMB_PX >= FOUR_CM_AT_96_DPI_PX);
+        }
+        assert_eq!(ecclesia_ui::theme::SCROLLBAR_MAX_THUMB_PX, 200.0);
+        assert_eq!(ecclesia_ui::theme::SCROLLBAR_MAX_RAIL_FRACTION, 0.60);
         assert_eq!(
             ecclesia_ui::theme::compute_scrollbar_display_width(6.0, 16.0, 0.0),
             6.0
@@ -1315,11 +1378,38 @@ mod tests {
             16.0
         );
         let short_thumb = ecclesia_ui::theme::compute_bounded_thumb_length(800.0, 800.0, 960.0);
-        assert!((104.0..=148.0).contains(&short_thumb));
+        assert!((152.0..=200.0).contains(&short_thumb));
+        // Even on a massive 250,000 px document inside a standard 280 px..800 px pane, the thumb
+        // never shrinks below 4.0 cm (152.0 px).
+        assert_eq!(
+            ecclesia_ui::theme::compute_bounded_thumb_length(800.0, 800.0, 250_000.0),
+            152.0
+        );
+        assert_eq!(
+            ecclesia_ui::theme::compute_bounded_thumb_length(280.0, 280.0, 250_000.0),
+            152.0
+        );
+        // Tiny < 254 px popup container clamps gracefully to 60% of rail so >= 40% travel remains.
+        let popup_thumb = ecclesia_ui::theme::compute_bounded_thumb_length(180.0, 180.0, 50_000.0);
+        assert!((popup_thumb - 108.0).abs() < 1e-3);
         assert_eq!(
             ecclesia_ui::theme::compute_bounded_thumb_length(800.0, 800.0, 700.0),
             0.0
         );
+
+        // Smooth scroll controller integration check: monotonic zero-bounce glide + instant
+        // external scrollbar drag cancellation even when programmatic `on_scroll` echoes coalesce.
+        let mut sc = ecclesia_shell::smooth_motion::SmoothScrollState::new();
+        sc.record_programmatic_scroll(0.0, 50_000.0);
+        sc.scroll_smoothly_to(1_600.0, 50_000.0);
+        let first_step = sc.step_frame(1.0).expect("first smooth step");
+        assert!(first_step > 0.0 && first_step < 1_600.0);
+        // External scrollbar thumb drag to 12,000 px mid-glide cancels the glide immediately.
+        assert!(!sc.on_observed_scroll(12_000.0, 50_000.0));
+        assert!(!sc.animating);
+        assert_eq!(sc.visual_y, 12_000.0);
+        assert_eq!(sc.target_y, 12_000.0);
+        assert_eq!(sc.suppress_next_scroll_events, 0);
 
         // 6. Lean decoded image memory budget (96 MiB cap, down from 256 MiB desktop default,
         //    comfortably holding 6+ wide Fit-Width HiDPI preview pages without eviction thrashing).
@@ -1661,7 +1751,7 @@ mod tests {
             .expect("Lualine mode pill in bottom status bar");
         h.wait_for("TODOs: 2")
             .expect("live buffer TODO count pill in status bar");
-        h.wait_for("Ln 1:1 · 16%")
+        h.wait_for("Ln 1:1 | 16%")
             .expect("cursor Ln/Col pill in status bar");
 
         // 2. Tokyo Night & Catppuccin built-in theme presets in Settings (`Ctrl+,`), verifying
@@ -1671,16 +1761,16 @@ mod tests {
         h.wait_for("Catppuccin").expect("Catppuccin theme button");
         h.press("Tokyo Night").expect("select Tokyo Night theme");
         h.wait_for(
-            "Tokyo Night Day Palette: Background #E1E2E7 · Foreground #343B58 · Accent #3760BF",
+            "Tokyo Night Day Palette: Background #E1E2E7 | Foreground #343B58 | Accent #3760BF",
         )
         .expect("Tokyo Night Day (Light default) palette summary");
         h.press("Dark Mode")
             .expect("switch to Dark Mode in Settings");
-        h.wait_for("Tokyo Night Palette: Background #1A1B26 · Foreground #C0CAF5 · Accent #7AA2F7")
+        h.wait_for("Tokyo Night Palette: Background #1A1B26 | Foreground #C0CAF5 | Accent #7AA2F7")
             .expect("Tokyo Night dark palette summary");
         h.press("Catppuccin").expect("select Catppuccin theme");
         h.wait_for(
-            "Catppuccin Mocha Palette: Background #1E1E2E · Foreground #CDD6F4 · Accent #CBA6F7",
+            "Catppuccin Mocha Palette: Background #1E1E2E | Foreground #CDD6F4 | Accent #CBA6F7",
         )
         .expect("Catppuccin Mocha palette summary");
         h.press_key("escape").expect("Escape closes settings");
@@ -1939,5 +2029,421 @@ mod tests {
             .expect("Typst context menu section");
         h.press_key("escape")
             .expect("Escape closes Typst context menu");
+    }
+
+    #[test]
+    fn vscode_atom_zed_ten_power_features_work_end_to_end() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("ten_power_features_e2e");
+        let cargo_toml = tmp.0.join("Cargo.toml");
+        std::fs::write(
+            &cargo_toml,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write Cargo.toml");
+        let vscode_dir = tmp.0.join(".vscode");
+        std::fs::create_dir_all(&vscode_dir).expect("create .vscode");
+        std::fs::write(
+            vscode_dir.join("tasks.json"),
+            r#"{
+  // VS Code JSONC task
+  "version": "2.0.0",
+  "tasks": [
+    { "label": "Ecclesia Custom Check", "command": "echo", "args": ["hello"] }
+  ]
+}"#,
+        )
+        .expect("write tasks.json");
+        let styles_css = tmp.0.join("styles.css");
+        std::fs::write(
+            &styles_css,
+            ":root {\n  --brand: #3498db;\n  --accent: #e74c3c;\n}\n",
+        )
+        .expect("write styles.css");
+        let main_rs = tmp.0.join("demo.rs");
+        std::fs::write(
+            &main_rs,
+            concat!(
+                "fn greet_ecclesia() {\n",
+                "    let alpha = ((1 + 2) * [3, 4][0]);\n",
+                "    let accent = \"#3498db\";\n",
+                "    println!(\"{alpha} {accent}\");\n",
+                "}\n",
+                "\n",
+                "fn main() {\n",
+                "    greet_ecclesia();\n",
+                "    greet_ecclesia();\n",
+                "}\n",
+            ),
+        )
+        .expect("write demo.rs");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![main_rs, styles_css],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1400.0), px(880.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        // 1. Activate demo.rs & verify GPU Minimap is mounted (`Alt+Shift+N` toggles it).
+        h.wait_for("demo.rs").expect("demo.rs tab mounted");
+        h.press("demo.rs >> nth=0").expect("activate demo.rs tab");
+        h.wait_for("id:editor-minimap")
+            .expect("GPU Minimap mounted beside editor");
+        h.press_key("alt+shift+n")
+            .expect("Alt+Shift+N hides minimap");
+        h.wait_for("GPU Minimap & Overview Ruler: OFF")
+            .expect("minimap OFF toast");
+        h.press_key("alt+shift+n")
+            .expect("Alt+Shift+N restores minimap");
+        h.wait_for("GPU Minimap & Overview Ruler: ON (Alt+Shift+N)")
+            .expect("minimap ON toast");
+
+        // 2. Sticky Scroll toggle (`Alt+Shift+G`).
+        h.press_key("alt+shift+g")
+            .expect("Alt+Shift+G toggles sticky scroll off");
+        h.wait_for("Sticky Scroll: OFF")
+            .expect("sticky scroll OFF toast");
+        h.press_key("alt+shift+g")
+            .expect("Alt+Shift+G toggles sticky scroll on");
+        h.wait_for("Sticky Scroll: ON (Alt+Shift+G)")
+            .expect("sticky scroll ON toast");
+
+        // 3. Auto-Highlight Matching Word + Inline Peek Definition (`Alt+F12`).
+        h.press("fn greet_ecclesia() {")
+            .expect("focus editor on greet_ecclesia definition");
+        h.press_key("alt+f12")
+            .expect("Alt+F12 opens Inline Peek Definition");
+        h.wait_for("id:peek-definition-overlay")
+            .expect("Peek Definition overlay visible");
+        h.press_key("escape")
+            .expect("Escape closes Peek Definition");
+
+        // 4. Local History automatic snapshot on save (`Ctrl+S`) + Unified File Timeline (`Alt+Shift+Y`).
+        h.press_key("ctrl+s")
+            .expect("Ctrl+S saves file and records Local History snapshot");
+        h.press_key("alt+shift+y")
+            .expect("Alt+Shift+Y opens File Timeline modal");
+        h.wait_for("id:timeline-modal")
+            .expect("Timeline modal visible");
+        h.press_key("escape").expect("Escape closes File Timeline");
+
+        // 5. Interactive Side-by-Side Split Diff (`Ctrl+Alt+V`).
+        h.press_key("ctrl+alt+v")
+            .expect("Ctrl+Alt+V opens Split Diff modal");
+        h.wait_for("id:split-diff-modal")
+            .expect("Split Diff modal visible");
+        h.press_key("escape")
+            .expect("Escape closes Split Diff modal");
+
+        // 6. Universal Project Color Palette (`Alt+Shift+V`) scanning `#3498DB` / `#E74C3C`.
+        h.press_key("alt+shift+v")
+            .expect("Alt+Shift+V opens Project Color Palette");
+        h.wait_for("id:project-palette-modal")
+            .expect("Project Color Palette modal visible");
+        h.wait_for("#3498DB")
+            .expect("Project Color Palette detects #3498DB across workspace");
+        h.press_key("escape")
+            .expect("Escape closes Project Color Palette");
+
+        // 7. Zed-Style Editable Multibuffer (`Ctrl+Alt+G`).
+        h.press_key("ctrl+alt+g")
+            .expect("Ctrl+Alt+G opens Editable Multibuffer modal");
+        h.wait_for("id:multibuffer-modal")
+            .expect("Multibuffer modal visible");
+        h.press_key("escape")
+            .expect("Escape closes Multibuffer modal");
+
+        // 8. Workspace Tasks (`tasks.json` + Cargo auto-detection, `Ctrl+Alt+R`).
+        h.press_key("ctrl+alt+r")
+            .expect("Ctrl+Alt+R opens Workspace Tasks modal");
+        h.wait_for("id:tasks-modal").expect("Tasks modal visible");
+        h.wait_for("Ecclesia Custom Check")
+            .expect("Tasks modal parsed .vscode/tasks.json");
+        h.press_key("escape").expect("Escape closes Tasks modal");
+
+        // 9. Settings Modal exposes all new toggles under Editor.
+        h.press_key("ctrl+,").expect("Ctrl+, opens Settings");
+        h.wait_for("Sticky Scroll (Alt+Shift+G)")
+            .expect("Sticky Scroll setting row");
+        h.wait_for("Rainbow Bracket Pair Colorization")
+            .expect("Rainbow Brackets setting row");
+        h.wait_for("GPU Minimap & Overview Ruler (Alt+Shift+N)")
+            .expect("GPU Minimap setting row");
+        h.wait_for("Universal Inline Color Swatches (Pigments)")
+            .expect("Pigments setting row");
+        h.press_key("escape").expect("Escape closes Settings");
+    }
+
+    #[test]
+    fn spell_checker_ignores_filetype_keywords_and_supports_ctrl_dot_quick_fix() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("spell_lang_quickfix_e2e");
+        let script_py = tmp.0.join("script.py");
+        std::fs::write(
+            &script_py,
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "\"\"\"Quick sample showing live Pygments highlighting & O(log N) word count.\"\"\"\n",
+                "\n",
+                "def fibonacci(n: int) -> list[int]:\n",
+                "    seq = [0, 1]\n",
+                "    for _ in range(max(0, n - 2)):\n",
+                "        seq.append(seq[-1] + seq[-2])\n",
+                "    return seq[:n]\n",
+                "\n",
+                "print(fibonacci(10))\n",
+            ),
+        )
+        .expect("write script.py");
+        let prose_md = tmp.0.join("review.md");
+        std::fs::write(&prose_md, "Please review teh xylozorp carefully.\n")
+            .expect("write review.md");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![script_py, prose_md],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        // 1. Python keywords (`def`, `int`, `seq`, `fibonacci`, `#!/usr/bin/env`) have ZERO spell warnings!
+        h.wait_for("script.py").expect("script.py tab");
+        h.press("script.py >> nth=0").expect("activate script.py");
+        h.wait_for("Spell: OK")
+            .expect("Python file with keywords has zero false-positive spell issues");
+
+        // 2. Switch to review.md with two real misspellings (`teh`, `xylozorp`), jump to first
+        //    with `Shift+F7`, press `Ctrl+.` for VS Code Quick Fix, and accept `"the"`.
+        h.press("review.md >> nth=0").expect("activate review.md");
+        h.wait_for("Spell: 2")
+            .expect("review.md detects 2 real misspellings");
+        h.press_key("shift+f7")
+            .expect("Shift+F7 jumps to first misspelled word");
+        h.press_key("ctrl+.")
+            .expect("Ctrl+. opens VS Code Spell Quick-Fix popover");
+        h.wait_for("id:spell-quick-fix-popover")
+            .expect("Spell Quick-Fix popover visible");
+        h.wait_for("Replace with \"the\"")
+            .expect("ranked replacement suggestion shown");
+        h.press("Replace with \"the\"")
+            .expect("click replacement suggestion");
+        h.wait_for("Spell: 1")
+            .expect("spell count drops to 1 after quick-fix replacement");
+
+        // 3. Jump to remaining custom word (`xylozorp`), press `Ctrl+.`, and click Add to Dictionary!
+        h.press_key("shift+f7").expect("Shift+F7 jumps to xylozorp");
+        h.press_key("ctrl+.")
+            .expect("Ctrl+. opens Spell Quick-Fix for xylozorp");
+        h.wait_for("Add \"xylozorp\" to Dictionary")
+            .expect("Add to Dictionary action visible");
+        h.press("Add \"xylozorp\" to Dictionary")
+            .expect("click Add to Dictionary");
+        h.wait_for("Spell: OK")
+            .expect("all spell issues cleared after adding to dictionary");
+    }
+
+    #[test]
+    fn inline_find_replace_bar_and_overhauled_sidebars_work_end_to_end() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("inline_find_bar_e2e");
+        let sample = tmp.0.join("notes.md");
+        std::fs::write(
+            &sample,
+            "# Heading Alpha\n\nalpha beta alpha gamma alpha\n\n## Heading Beta\n",
+        )
+        .expect("write notes.md");
+        // Verify `.exe` & installer files are hidden from Explorer by default.
+        std::fs::write(tmp.0.join("helper.exe"), b"MZ").expect("write dummy exe");
+        std::fs::write(tmp.0.join("unins000.dat"), b"DAT").expect("write dummy unins");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![sample.clone()],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        h.wait_for("notes.md").expect("notes.md tab loaded");
+
+        // 1. `Ctrl+F` opens the floating inline Find bar WITHOUT hijacking the Explorer sidebar.
+        h.press_key("ctrl+f").expect("Ctrl+F opens inline Find bar");
+        h.wait_for("id:editor-find-bar")
+            .expect("inline Find bar visible");
+        h.wait_for("▸ Sample Files & Tools")
+            .expect("Explorer sidebar stays intact (not hijacked by Ctrl+F)");
+        h.wait_for_gone("helper.exe", std::time::Duration::from_millis(200))
+            .expect("binary .exe files must be hidden from Explorer by default");
+        h.wait_for_gone("unins000.dat", std::time::Duration::from_millis(200))
+            .expect("installer .dat files must be hidden from Explorer by default");
+        h.type_text("id:editor-find-input", "alpha")
+            .expect("type search query in Find bar");
+        h.wait_for("4 match(es)")
+            .expect("live match count updates from native NSH EditorSearch");
+
+        // 2. `F3` selects/steps to the first match (`1 of 4`), `Ctrl+H` expands Replace, and Replace All works.
+        h.press_key("f3").expect("F3 jumps to next match");
+        h.wait_for("1 of 4").expect("active match index shown");
+        h.press_key("ctrl+h")
+            .expect("Ctrl+H expands inline Replace row");
+        h.wait_for("id:editor-replace-row")
+            .expect("inline Replace row visible");
+        h.type_text("id:editor-replace-input", "omega")
+            .expect("fill Replace input");
+        h.press("Replace All").expect("click Replace All");
+        h.wait_for("omega beta omega gamma omega")
+            .expect("Replace All updated document text live");
+        h.wait_for("Replaced 4 occurrence(s)")
+            .expect("Replace All replaced all 4 occurrences");
+        h.press_key("escape").expect("Escape dismisses Find bar");
+
+        // 3. `Ctrl+Shift+O` shows clickable Document Outline symbols.
+        h.press_key("ctrl+shift+o")
+            .expect("Ctrl+Shift+O opens Outline");
+        h.wait_for("DOCUMENT OUTLINE")
+            .expect("Document Outline shown first");
+        h.wait_for("Heading Beta").expect("outline symbol visible");
+        h.press("Heading Beta")
+            .expect("click outline symbol jumps to heading");
+
+        // 4. Settings exposes both Scratch / Home Directory & Hide Binary Files toggles.
+        h.press_key("ctrl+,").expect("open Settings modal");
+        h.wait_for("Scratch / Home Directory")
+            .expect("Scratch / Home Directory setting visible");
+        h.wait_for("Hide Binary & Executable Files in Explorer")
+            .expect("Hide Binary & Executable Files toggle visible");
+        h.press_key("escape").expect("close Settings modal");
+    }
+
+    #[test]
+    fn parses_saved_app_icon_style_with_icon01_default_fallback() {
+        assert_eq!(
+            parse_saved_app_icon_style(r#"{"app_icon_style":"08"}"#),
+            Some(AppIconStyle::Icon08)
+        );
+        assert_eq!(
+            parse_saved_app_icon_style(r#"{"app_icon_style":"Icon12"}"#),
+            Some(AppIconStyle::Icon12)
+        );
+        assert_eq!(
+            parse_saved_app_icon_style(r#"{"app_icon_style":4}"#),
+            Some(AppIconStyle::Icon04)
+        );
+        assert_eq!(parse_saved_app_icon_style(r#"{"dark_mode":true}"#), None);
+        assert_eq!(parse_saved_app_icon_style("not valid json"), None);
+    }
+
+    #[test]
+    fn app_icons_colorful_rail_packs_workspace_dropdown_resizable_settings_and_typst_svg_symbols_e2e()
+     {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("icons_ws_settings_symbols_e2e");
+        let paper = tmp.0.join("paper.typ");
+        std::fs::write(&paper, "= Euler\n$ alpha + beta = gamma $\n").expect("write paper.typ");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![paper],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        h.wait_for("paper.typ").expect("paper.typ tab visible");
+
+        // 1. EcclesiaPDF-style Workspace Dropdown: click switcher, verify header + rows + New Workspace.
+        h.press("id:workspace-switcher-btn")
+            .expect("open EcclesiaPDF-style workspace dropdown");
+        h.wait_for("id:workspace-dropdown-panel")
+            .expect("workspace dropdown panel visible");
+        h.wait_for("Workspaces")
+            .expect("Workspaces dropdown header visible");
+        h.wait_for("New Workspace")
+            .expect("New Workspace footer button visible");
+        h.press("New Workspace")
+            .expect("create a new workspace from dropdown footer");
+        h.wait_for_gone(
+            "id:workspace-dropdown-panel",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("dropdown closes cleanly on New Workspace");
+
+        // 2. Resizable Settings + 12 v3 App Icons (#01 default) + 3 Colorful Left Toolbar Icon Packs.
+        h.press_key("ctrl+,").expect("Ctrl+, opens Settings");
+        h.wait_for("id:settings-modal")
+            .expect("Settings modal / window body visible");
+        h.press("Settings Category: Appearance")
+            .expect("focus Appearance settings category");
+        h.wait_for("id:app-icon-option-01")
+            .expect("#01 default app icon tile rendered");
+        h.wait_for("id:app-icon-option-12")
+            .expect("#12 app icon tile rendered");
+
+        let prev_active = ecclesia_ui::app_icons::active_app_icon();
+        h.press("id:app-icon-option-08")
+            .expect("click App Icon #08 in Settings");
+        assert_eq!(
+            ecclesia_ui::app_icons::active_app_icon(),
+            AppIconStyle::Icon08,
+            "selecting #08 in Settings must update active_app_icon immediately"
+        );
+
+        h.wait_for("id:rail-icon-pack-studio_duotone")
+            .expect("Design 1 Colorful Studio Duotone card visible");
+        h.wait_for("id:rail-icon-pack-precision_blueprint")
+            .expect("Design 2 Neon Prism Line-Art card visible");
+        h.wait_for("id:rail-icon-pack-sculpted_glyphs")
+            .expect("Design 3 Vivid Gradient Squircle Tiles card visible");
+        h.press("id:rail-icon-pack-sculpted_glyphs")
+            .expect("select Design 3 Vivid Gradient Squircle Tiles");
+
+        // Enable "Sync Icon Colors with Active Theme" and switch theme to Dracula.
+        h.wait_for("Sync Icon Colors with Active Theme")
+            .expect("Sync Icon Colors with Active Theme toggle visible in Settings");
+        h.press("Sync Icon Colors with Active Theme")
+            .expect("enable Sync Icon Colors with Active Theme");
+        assert!(
+            ecclesia_ui::icons::icons_follow_theme(),
+            "enabling Sync Icon Colors with Active Theme must activate dynamic theme icon coloring"
+        );
+        h.press("Dracula")
+            .expect("select Dracula theme while icon color sync is enabled");
+
+        let saved = ecclesia_shell::settings::UserSettings::load(&tmp.0);
+        assert_eq!(saved.parsed_app_icon_style(), AppIconStyle::Icon08);
+        assert_eq!(
+            saved.parsed_rail_icon_pack(),
+            ecclesia_ui::rail_icons::RailIconPack::SculptedGlyphs
+        );
+        assert!(saved.sync_icons_with_theme);
+        ecclesia_ui::icons::set_icons_follow_theme(false);
+        ecclesia_ui::app_icons::set_active_app_icon_quiet(prev_active);
+        h.press_key("escape").expect("Escape closes Settings");
+
+        // 3. Typst Studio Symbol Picker: authentic Typst SVG math glyphs & collision-free compact labels.
+        h.press("Typst Studio").expect("open Typst Studio panel");
+        h.press("Symbols").expect("open Symbols tab");
+        h.wait_for("alpha").expect("alpha symbol tile visible");
+        h.wait_for("arr.lr.dbl")
+            .expect("collision-free compact arrow label rendered instead of ambiguous arrow....");
     }
 }

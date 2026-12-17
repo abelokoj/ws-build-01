@@ -7,8 +7,35 @@
 //! per-frame base64 allocation.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nsh_core::prelude::*;
+
+/// Process-wide flag controlled by **Settings -> Appearance -> Sync Icon Colors with Active Theme**.
+static ICONS_FOLLOW_THEME: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables dynamic theme-accent coloring across monochrome chrome/toolbar/panel icons.
+pub fn set_icons_follow_theme(enabled: bool) {
+    ICONS_FOLLOW_THEME.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns `true` when monochrome chrome, toolbar, and workspace icons should follow `theme().primary`.
+#[must_use]
+pub fn icons_follow_theme() -> bool {
+    ICONS_FOLLOW_THEME.load(Ordering::Relaxed)
+}
+
+/// Reactive color helper subscribing to `nsh_base::theme()` and returning `theme().primary` when
+/// [`icons_follow_theme`] is enabled, or `theme().foreground` otherwise.
+#[must_use]
+pub fn icon_theme_tint() -> nsh_core::element::AdaptiveColor {
+    let current = nsh_base::theme();
+    if icons_follow_theme() {
+        current.primary
+    } else {
+        current.foreground
+    }
+}
 
 /// Target optical ink coverage ratio inside each square SVG viewport (matches EcclesiaPDF `82%`).
 pub const OPTICAL_INK_FILL_RATIO: f32 = 0.82;
@@ -394,7 +421,7 @@ pub fn icon_view(icon: Icon, size_px: f32) -> impl IntoElement {
     svg(icon.data_uri("currentColor"))
         .w(px(size_px))
         .h(px(size_px))
-        .text_color(move || nsh_base::theme().foreground)
+        .text_color(icon_theme_tint)
 }
 
 /// Renders an [`Icon`] whose width and height reactively follow `size_px` (e.g. user-adjustable
@@ -403,7 +430,7 @@ pub fn icon_view_sized(icon: Icon, size_px: impl Fn() -> f32 + Copy + 'static) -
     svg(icon.data_uri("currentColor"))
         .w(move || px(size_px()))
         .h(move || px(size_px()))
-        .text_color(move || nsh_base::theme().foreground)
+        .text_color(icon_theme_tint)
 }
 
 /// Renders an [`Icon`] at `size_px` with a reactive foreground tint color (used e.g. for white
