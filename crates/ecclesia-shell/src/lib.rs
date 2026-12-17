@@ -6,6 +6,7 @@
 //! DAP Debugger, Integrated Terminal, Remote Dev, Workspace Trust/Vault, Extensions/Emmet).
 
 pub mod clipboard_img;
+mod color_picker_ui;
 pub mod commands;
 pub mod completion_flow;
 mod context_menu;
@@ -34,6 +35,7 @@ pub mod smooth_motion;
 pub mod split_diff;
 pub mod start_page;
 pub mod sticky_scroll;
+mod tab_context_menu;
 pub mod tasks_runner;
 mod trouble_ui;
 pub mod typst_assist;
@@ -112,7 +114,12 @@ use ecclesia_ui::controls::{
     close_x_button, keycap, pill_badge, right_tooltip, search_input_with_focus, status_pill,
     vertical_resize_handle,
 };
-use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized, set_icons_follow_theme};
+use ecclesia_ui::icons::{
+    Icon, icon_view, icon_view_sized, icon_view_tinted, set_icons_follow_theme,
+};
+use ecclesia_ui::privacy::{
+    apply_os_privacy_shield, privacy_shield_toast_message, refresh_open_window_privacy_shield,
+};
 use ecclesia_ui::rail_icons::{RailIcon, RailIconPack, rail_icon_view_themed};
 use ecclesia_ui::theme::{
     DEFAULT_CODE_FONT_STACK, DEFAULT_MATH_FONT_STACK, Density, FAMILIES, ThemeChoice,
@@ -185,7 +192,8 @@ use peek_view::{
 };
 use pigments::{
     ProjectPaletteAction, ProjectPaletteModalState, build_pigments_decorations,
-    project_palette_modal_view, scan_project_palette,
+    find_color_match_at_byte, find_color_match_at_swatch_click, project_palette_modal_view,
+    scan_project_palette,
 };
 use preview_tabs::{
     PreviewAreaState, PreviewKind, detect_preview_kind, is_markdown_document, is_typst_document,
@@ -477,11 +485,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let initial_app_icon = services.with(|s| s.user_settings.parsed_app_icon_style());
     let initial_rail_pack = services.with(|s| s.user_settings.parsed_rail_icon_pack());
     let initial_sync_icons = services.with(|s| s.user_settings.sync_icons_with_theme);
+    let initial_prevent_screen_capture = services.with(|s| s.user_settings.prevent_screen_capture);
     set_icons_follow_theme(initial_sync_icons);
     if services.with(|s| s.use_global_settings) {
         apply_os_app_icon(initial_app_icon, false);
+        let _ = apply_os_privacy_shield(initial_prevent_screen_capture);
     }
     let app_icon_style = signal(initial_app_icon);
+    let prevent_screen_capture = signal(initial_prevent_screen_capture);
+    if services.with(|s| s.use_global_settings) {
+        effect(move || {
+            let current = app_icon_style.get();
+            apply_os_app_icon(current, false);
+        });
+    }
     let rail_icon_pack = signal(initial_rail_pack);
     let sync_icons_with_theme = signal(initial_sync_icons);
     let quick_open = signal(false);
@@ -695,6 +712,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let typst_preview_bg_theme = signal(initial_preview_bg_theme);
     let typst_bg_picker_open = signal(false);
     let typst_icon_size_px = signal(services.with(|s| s.user_settings.clamped_typst_icon_size()));
+    let typst_symbol_box_size_px =
+        signal(services.with(|s| s.user_settings.clamped_typst_symbol_box_size()));
+    let typst_symbol_box_save_seq = signal(0_u64);
+    let typst_symbol_show_names =
+        signal(services.with(|s| s.user_settings.typst_symbol_show_names));
+    let typst_symbol_fill_pct =
+        signal(services.with(|s| s.user_settings.clamped_typst_symbol_fill_pct()));
+    let typst_symbols_hovered = signal(false);
+    let typst_symbols_focused = signal(false);
     let typst_slide_mode = signal(false);
     let typst_pinned_main = signal(None::<String>);
     let typst_watch_rev = signal(0_u64);
@@ -1063,6 +1089,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         preview_dark: typst_preview_dark,
         slide_mode: typst_slide_mode,
         icon_size_px: typst_icon_size_px,
+        symbol_box_size_px: typst_symbol_box_size_px,
+        symbol_show_names: typst_symbol_show_names,
+        symbol_fill_pct: typst_symbol_fill_pct,
+        symbols_hovered: typst_symbols_hovered,
+        symbols_focused: typst_symbols_focused,
         live_state: typst_live,
         project_fonts: typst_project_fonts,
         current_cursor_line,
@@ -1123,6 +1154,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         commit_msg,
         input_profile,
         offline_mode,
+        prevent_screen_capture,
         workspace_trusted,
         terminal_open,
         home_open,
@@ -1151,6 +1183,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         preserve_images_in_dark,
         prose_shortcuts,
         auto_expand_math_snippets,
+        typst_symbol_show_names,
+        typst_symbol_fill_pct,
         remember_last_session,
         session_summary,
     };
@@ -1294,10 +1328,58 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             s.user_settings.typst_prose_shortcuts = prose_shortcuts.get_untracked();
             s.user_settings.typst_auto_expand_math_snippets =
                 auto_expand_math_snippets.get_untracked();
+            s.user_settings.typst_symbol_show_names = typst_symbol_show_names.get_untracked();
+            s.user_settings.typst_symbol_fill_pct = typst_symbol_fill_pct.get_untracked().clamp(
+                settings::TYPST_SYMBOL_FILL_PCT_MIN,
+                settings::TYPST_SYMBOL_FILL_PCT_MAX,
+            );
             s.user_settings.remember_last_session = remember_last_session.get_untracked();
             s.save_typst_experience_settings();
         });
         persist_session_state(false);
+    };
+
+    // Zero-lag reactive update + 300ms debounced off-thread disk persistence for left Typst Studio
+    // symbol box sizing so rapid `Ctrl+Wheel` / `Ctrl+=` / `Ctrl+-` steps do zero I/O during zoom.
+    let set_typst_symbol_box_size = move |next_px: u16| {
+        let clamped = next_px.clamp(
+            settings::TYPST_SYMBOL_BOX_SIZE_MIN,
+            settings::TYPST_SYMBOL_BOX_SIZE_MAX,
+        );
+        if typst_symbol_box_size_px.get_untracked() != clamped {
+            typst_symbol_box_size_px.set(clamped);
+        }
+        let next_seq = typst_symbol_box_save_seq.get_untracked().wrapping_add(1);
+        typst_symbol_box_save_seq.set(next_seq);
+        spawn(async move {
+            timer(Duration::from_millis(300)).await;
+            if typst_symbol_box_save_seq.get_untracked() != next_seq {
+                return;
+            }
+            let target = typst_symbol_box_size_px.get_untracked();
+            let (_, snapshot, ws_root, save_global) =
+                services.with_mut(|mut s| s.stage_typst_symbol_box_size(target));
+            let _ = blocking(move || {
+                let _ = snapshot.save(&ws_root);
+                if save_global {
+                    let _ = snapshot.save_global();
+                }
+            })
+            .await;
+        });
+    };
+
+    let toggle_typst_symbol_show_names = move || {
+        let next = !typst_symbol_show_names.get_untracked();
+        typst_symbol_show_names.set(next);
+        services.with_mut(|mut s| {
+            let _ = s.save_typst_symbol_show_names(next);
+        });
+        toast_status.set(SharedString::from(if next {
+            "Typst Studio symbols: Names ON"
+        } else {
+            "Typst Studio symbols: Names OFF (glyph-only)"
+        }));
     };
 
     // 60/120 Hz silky-smooth editor scroll pump (frame-rate independent exponential glide).
@@ -1967,13 +2049,33 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         });
     };
 
-    // Opens the Interactive Color Picker Popover for any `rgb(...)`/`luma(...)`/`oklch(...)`
-    // literal covering `byte_offset` in the active Typst buffer.
+    // Opens the `EcclesiaPDF` Full NSH Color Picker Popover for any color literal (`rgb(...)`,
+    // `rgba(...)`, `#hex`, `hsl(...)`, `oklch(...)`, `luma(...)`) covering `byte_offset`.
     let open_color_picker_at_byte = move |byte_offset: usize, x: f32, y: f32| -> bool {
+        let src = buffer_text.get_untracked();
+        if let Some(m) = find_color_match_at_byte(&src, byte_offset) {
+            let mut st = ColorPickerState {
+                open: true,
+                x,
+                y,
+                byte_start: m.byte_start,
+                byte_end: m.byte_end,
+                original_literal: m.raw,
+                orig_rgb: (m.rgba.r, m.rgba.g, m.rgba.b),
+                orig_a: m.rgba.a,
+                r: m.rgba.r,
+                g: m.rgba.g,
+                b: m.rgba.b,
+                a: m.rgba.a,
+                hex_input: String::new(),
+            };
+            st.set_rgba(m.rgba.r, m.rgba.g, m.rgba.b, m.rgba.a);
+            color_picker_state.set(st);
+            return true;
+        }
         if active_lang.get_untracked().as_str() != "typst" {
             return false;
         }
-        let src = buffer_text.get_untracked();
         let swatches = extract_typst_color_swatches(&src);
         let hit = swatches
             .into_iter()
@@ -1993,12 +2095,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             byte_end: sw.byte_end,
             original_literal: orig_lit,
             orig_rgb: (sw.r, sw.g, sw.b),
+            orig_a: 255,
             r: sw.r,
             g: sw.g,
             b: sw.b,
+            a: 255,
             hex_input: String::new(),
         };
-        st.set_rgb(sw.r, sw.g, sw.b);
+        st.set_rgba(sw.r, sw.g, sw.b, 255);
         color_picker_state.set(st);
         true
     };
@@ -2790,6 +2894,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             selection_chars: sel_stats.chars,
             is_typst: is_typst_now,
             is_markdown: is_markdown_now,
+            codemap_visible: minimap_enabled.get_untracked(),
         });
     };
 
@@ -4483,6 +4588,44 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         });
     };
 
+    let is_symbols_panel_zoom_target = move || {
+        if active_panel.get_untracked() != Some(SidePanel::TypstStudio)
+            || typst_studio_tab.get_untracked() != TypstStudioTab::Symbols
+        {
+            return false;
+        }
+        let any_modal = settings_open.get_untracked()
+            || settings_fallback_open.get_untracked()
+            || quick_open.get_untracked()
+            || go_to_line_open.get_untracked()
+            || datetime_modal_open.get_untracked()
+            || summary_open.get_untracked()
+            || ws_dialog_state.get_untracked() != WorkspaceDialogState::Closed
+            || ws_popover_open.get_untracked()
+            || break_mode.get_untracked()
+            || fuzzy_picker.with_untracked(|f| f.open)
+            || grug_far.with_untracked(|g| g.open)
+            || context_menu.with_untracked(|m| m.open)
+            || typst_assist.with_untracked(|a| a.open)
+            || export_modal.with_untracked(|m| m.open)
+            || matrix_modal.with_untracked(|m| m.open)
+            || code_actions_state.with_untracked(|c| c.open)
+            || comment_composer.with_untracked(|c| c.open)
+            || rename_symbol_modal.with_untracked(|r| r.open)
+            || references_popover.with_untracked(|r| r.open)
+            || color_picker_state.with_untracked(|c| c.open)
+            || presentation_state.with_untracked(|p| p.open)
+            || split_diff_modal.with_untracked(|s| s.open)
+            || timeline_modal.with_untracked(|t| t.open)
+            || project_palette_modal.with_untracked(|p| p.open)
+            || multibuffer_modal.with_untracked(|m| m.open)
+            || peek_definition_state.with_untracked(|p| p.open)
+            || tasks_modal.with_untracked(|t| t.open)
+            || spell_quick_fix.with_untracked(|s| s.open);
+        !any_modal
+            && (typst_symbols_hovered.get_untracked() || typst_symbols_focused.get_untracked())
+    };
+
     let services_dispatch = services;
     let cx_dispatch = panel_cx;
     let dispatch = move |cmd: CommandId| match cmd {
@@ -4519,6 +4662,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             let name = FAMILIES[family_idx.get_untracked() % FAMILIES.len()].label;
             toast_status.set(SharedString::from(format!("Theme: {name}")));
         }
+        CommandId::CycleSidebarIconStyle => {
+            let next_idx = (rail_icon_pack.get_untracked().index() + 1) % RailIconPack::COUNT;
+            let next_pack = RailIconPack::ALL[next_idx];
+            rail_icon_pack.set(next_pack);
+            services_dispatch.with_mut(|mut s| s.save_rail_icon_pack(next_pack));
+            toast_status.set(SharedString::from(format!(
+                "Sidebar Icons: {}",
+                next_pack.label()
+            )));
+        }
         CommandId::ToggleWordCountSummary => {
             summary_open.update(|s| *s = !*s);
         }
@@ -4540,6 +4693,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             } else {
                 "Local-First Mode active"
             }));
+        }
+        CommandId::ToggleScreenCaptureProtection => {
+            let next = !prevent_screen_capture.get_untracked();
+            prevent_screen_capture.set(next);
+            services_dispatch.with_mut(|mut s| s.save_prevent_screen_capture(next));
+            let report = apply_os_privacy_shield(next);
+            toast_status.set(SharedString::from(privacy_shield_toast_message(report)));
         }
         CommandId::ToggleStartPage => {
             home_open.update(|h| *h = !*h);
@@ -5071,6 +5231,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             )));
         }
         CommandId::TypstPreviewZoomIn => {
+            if is_symbols_panel_zoom_target() {
+                let step = i16::try_from(settings::TYPST_SYMBOL_BOX_SIZE_STEP).unwrap_or(6);
+                let next_px = settings::step_typst_symbol_box_size(
+                    typst_symbol_box_size_px.get_untracked(),
+                    step,
+                );
+                set_typst_symbol_box_size(next_px);
+                toast_status.set(SharedString::from(format!("Symbol boxes: {next_px}px")));
+                return;
+            }
             // Global keyboard zoom (`Ctrl++` / `Ctrl+=`): zooms interface toolbar/rail icons,
             // editor typing text, and preview together at once.
             preview_fit_width.set(false);
@@ -5107,6 +5277,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             )));
         }
         CommandId::TypstPreviewZoomOut => {
+            if is_symbols_panel_zoom_target() {
+                let step = i16::try_from(settings::TYPST_SYMBOL_BOX_SIZE_STEP).unwrap_or(6);
+                let next_px = settings::step_typst_symbol_box_size(
+                    typst_symbol_box_size_px.get_untracked(),
+                    -step,
+                );
+                set_typst_symbol_box_size(next_px);
+                toast_status.set(SharedString::from(format!("Symbol boxes: {next_px}px")));
+                return;
+            }
             // Global keyboard zoom out (`Ctrl+-`): shrinks interface icons, editor text, and
             // preview together at once.
             preview_fit_width.set(false);
@@ -5143,6 +5323,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             )));
         }
         CommandId::TypstPreviewZoomReset => {
+            if is_symbols_panel_zoom_target() {
+                let default_px = settings::TYPST_SYMBOL_BOX_SIZE_DEFAULT;
+                set_typst_symbol_box_size(default_px);
+                toast_status.set(SharedString::from(format!(
+                    "Symbol boxes reset: {default_px}px"
+                )));
+                return;
+            }
             // Global keyboard zoom reset (`Ctrl+0`): resets interface icons, editor text, and
             // preview back to default scale.
             preview_fit_width.set(false);
@@ -6359,7 +6547,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             let byte_off = utf16_pos_to_byte_offset(&src, pos.line, pos.column);
             if !open_color_picker_at_byte(byte_off, x, y) {
                 toast_status.set(SharedString::from(
-                    "Place cursor on or click a Typst rgb()/luma()/oklch() color literal",
+                    "Click any inline color swatch square, Alt+Click a color, or press Ctrl+Alt+C on a color literal",
                 ));
             }
         }
@@ -6632,9 +6820,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             minimap_enabled.set(next);
             persist_editor_prefs();
             toast_status.set(SharedString::from(if next {
-                "GPU Minimap & Overview Ruler: ON (Alt+Shift+N)"
+                "Code Map (Minimap): Shown (Alt+Shift+N)"
             } else {
-                "GPU Minimap & Overview Ruler: OFF"
+                "Code Map (Minimap): Hidden"
             }));
         }
         CommandId::TogglePigments => {
@@ -6760,6 +6948,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 markdown_auto_preview,
                 preview_bg_theme: typst_preview_bg_theme,
                 offline_mode,
+                prevent_screen_capture,
                 workspace_trusted,
                 sticky_scroll_enabled,
                 auto_highlight_word_enabled,
@@ -6797,6 +6986,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     s.use_global_settings
                 });
                 apply_os_app_icon(style, sync_shortcuts);
+                spawn(async {
+                    next_frame().await;
+                    refresh_open_window_icons();
+                });
                 toast_status.set(SharedString::from(format!("App Icon: {}", style.label())));
             },
             move |pack: RailIconPack| {
@@ -6914,6 +7107,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 close_settings();
                 dispatch(CommandId::OpenScratchHomeFolder);
             },
+            move || dispatch(CommandId::ToggleScreenCaptureProtection),
             move || dispatch(CommandId::ToggleOfflineMode),
             move || {
                 let trusted = services.with_mut(|mut s| s.toggle_workspace_trust());
@@ -6939,11 +7133,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 app_icon_style.set(AppIconStyle::Icon01);
                 let sync_shortcuts = services.with(|s| s.use_global_settings);
                 apply_os_app_icon(AppIconStyle::Icon01, sync_shortcuts);
+                prevent_screen_capture.set(defaults.prevent_screen_capture);
+                let _ = apply_os_privacy_shield(defaults.prevent_screen_capture);
                 rail_icon_pack.set(RailIconPack::StudioDuotone);
                 sync_icons_with_theme.set(defaults.sync_icons_with_theme);
                 set_icons_follow_theme(defaults.sync_icons_with_theme);
                 apply_theme_tokens_only();
                 typst_icon_size_px.set(defaults.clamped_typst_icon_size());
+                typst_symbol_box_save_seq.update(|v| *v = v.wrapping_add(1));
+                typst_symbol_box_size_px.set(defaults.clamped_typst_symbol_box_size());
+                typst_symbol_show_names.set(defaults.typst_symbol_show_names);
+                typst_symbol_fill_pct.set(defaults.clamped_typst_symbol_fill_pct());
                 editor_font_size.set(defaults.clamped_editor_font_size_pt());
                 editor_font_family.set(defaults.editor_font_family);
                 word_wrap.set(defaults.word_wrap);
@@ -7012,6 +7212,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             .on_open_change(move |event: &OpenChange| {
                 if event.open {
                     refresh_open_window_icons();
+                    let _ = refresh_open_window_privacy_shield();
                 } else {
                     let _ = detached_settings.try_with(|slot| *slot = None);
                     let _ = settings_open.try_set(false);
@@ -7025,6 +7226,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 spawn(async move {
                     next_frame().await;
                     refresh_open_window_icons();
+                    let _ = refresh_open_window_privacy_shield();
                 });
                 on_key_with(
                     "escape",
@@ -8320,7 +8522,240 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let services_for_whichkey = services;
     let cx_for_tabs = panel_cx;
     let cx_for_subrow = panel_cx;
+    let cx_for_tab_menu = panel_cx;
     let cx_for_ws_pop = panel_cx;
+
+    let handle_file_tab_menu_action = move |action: tab_context_menu::FileTabMenuAction| {
+        use tab_context_menu::{FileTabMenuAction, reveal_path_in_os_file_manager};
+        match action {
+            FileTabMenuAction::Save(tid) => {
+                home_open.set(false);
+                activate_tab_in_context(&cx_for_tab_menu, tid);
+                dispatch(CommandId::SaveActiveFile);
+            }
+            FileTabMenuAction::SaveAs(tid) => {
+                home_open.set(false);
+                activate_tab_in_context(&cx_for_tab_menu, tid);
+                dispatch(CommandId::SaveFileAs);
+            }
+            FileTabMenuAction::DiscardChanges(tid) => {
+                let reloaded = wb.with_untracked(|w| {
+                    w.tab_by_id(tid).and_then(|t| match &t.kind {
+                        TabKind::File { path: Some(p) } => std::fs::read_to_string(p).ok(),
+                        _ => None,
+                    })
+                });
+                wb.update(|w| {
+                    if let Some(tab) = w.tabs.iter_mut().find(|t| t.id == tid) {
+                        if let Some(disk_text) = reloaded {
+                            tab.content = disk_text;
+                        }
+                        tab.dirty = false;
+                    }
+                });
+                home_open.set(false);
+                activate_tab_in_context(&cx_for_tab_menu, tid);
+                toast_status.set(SharedString::from("Discarded unsaved changes"));
+            }
+            FileTabMenuAction::Properties(tid) => {
+                home_open.set(false);
+                activate_tab_in_context(&cx_for_tab_menu, tid);
+                summary_open.set(true);
+            }
+            FileTabMenuAction::ShowInFolder(tid) => {
+                let target = wb.with_untracked(|w| {
+                    w.tab_by_id(tid).and_then(|t| match &t.kind {
+                        TabKind::File { path: Some(p) } => Some(std::path::PathBuf::from(p)),
+                        TabKind::DirectoryBuffer { dir_path } => {
+                            Some(std::path::PathBuf::from(dir_path))
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(path) = target {
+                    if reveal_path_in_os_file_manager(&path) {
+                        toast_status.set(SharedString::from(format!(
+                            "Revealed in File Explorer: {}",
+                            path.display()
+                        )));
+                    } else {
+                        toast_status.set(SharedString::from("File does not exist on disk yet"));
+                    }
+                }
+            }
+            FileTabMenuAction::CopyFilePath(tid) => {
+                let val = wb.with_untracked(|w| {
+                    w.tab_by_id(tid).map(|t| match &t.kind {
+                        TabKind::File { path: Some(p) } if !p.trim().is_empty() => p.clone(),
+                        TabKind::DirectoryBuffer { dir_path } if !dir_path.trim().is_empty() => {
+                            dir_path.clone()
+                        }
+                        _ => t.title.clone(),
+                    })
+                });
+                if let Some(text_val) = val {
+                    drop(set_clipboard_text(text_val.clone()));
+                    toast_status.set(SharedString::from(format!("Copied path: {text_val}")));
+                }
+            }
+            FileTabMenuAction::CopyFileName(tid) => {
+                if let Some(title) =
+                    wb.with_untracked(|w| w.tab_by_id(tid).map(|t| t.title.clone()))
+                {
+                    drop(set_clipboard_text(title.clone()));
+                    toast_status.set(SharedString::from(format!("Copied file name: {title}")));
+                }
+            }
+            FileTabMenuAction::OpenPreviewToSide(tid) => {
+                home_open.set(false);
+                activate_tab_in_context(&cx_for_tab_menu, tid);
+                dispatch(CommandId::OpenPreviewToSide);
+            }
+            FileTabMenuAction::SetSplitLayout(tid, layout) => {
+                home_open.set(false);
+                activate_tab_in_context(&cx_for_tab_menu, tid);
+                wb.update(|w| w.set_tile_layout(layout));
+                toast_status.set(SharedString::from(format!("Layout: {}", layout.label())));
+            }
+            FileTabMenuAction::DuplicateTab(tid) => {
+                home_open.set(false);
+                let mut cloned = None;
+                wb.update(|w| {
+                    cloned = w.clone_tab(tid);
+                });
+                if cloned.is_some() {
+                    sync_active_tab_into_signals(&cx_for_tab_menu);
+                    toast_status.set(SharedString::from("Duplicated tab"));
+                }
+            }
+            FileTabMenuAction::MoveToWorkspace(tid, target_ws) => {
+                let ws_name = wb.with_untracked(|w| {
+                    w.workspaces
+                        .iter()
+                        .find(|ws| ws.id == target_ws)
+                        .map_or_else(|| "Workspace".to_owned(), |ws| ws.name.clone())
+                });
+                let mut moved = false;
+                wb.update(|w| {
+                    moved = w.move_tab_to_workspace(tid, target_ws);
+                });
+                if moved {
+                    close_preview_tab(tid);
+                    sync_active_tab_into_signals(&cx_for_tab_menu);
+                    toast_status.set(SharedString::from(format!(
+                        "Moved tab to workspace: {ws_name}"
+                    )));
+                }
+            }
+            FileTabMenuAction::MoveToNewWorkspace(tid) => {
+                let mut created_ws = None;
+                wb.update(|w| {
+                    created_ws = w.move_tab_to_new_workspace(tid);
+                });
+                if let Some(new_ws) = created_ws {
+                    home_open.set(false);
+                    sync_active_tab_into_signals(&cx_for_tab_menu);
+                    let name = wb.with_untracked(|w| {
+                        w.workspaces
+                            .iter()
+                            .find(|ws| ws.id == new_ws)
+                            .map_or_else(|| "New Workspace".to_owned(), |ws| ws.name.clone())
+                    });
+                    toast_status.set(SharedString::from(format!("Moved tab to {name}")));
+                }
+            }
+            FileTabMenuAction::TogglePin(tid) => {
+                wb.update(|w| w.toggle_pin(tid));
+                let pinned_now = wb.with_untracked(|w| w.tab_by_id(tid).is_some_and(|t| t.pinned));
+                toast_status.set(SharedString::from(if pinned_now {
+                    "Pinned tab"
+                } else {
+                    "Unpinned tab"
+                }));
+            }
+            FileTabMenuAction::SetTabColor(tid, color) => {
+                wb.update(|w| w.set_tab_color(tid, color));
+                toast_status.set(SharedString::from(match color {
+                    Some(c) => format!("Tab color: {}", c.name()),
+                    None => "Tab color: Default".to_owned(),
+                }));
+            }
+            FileTabMenuAction::CloseTab(tid) => {
+                close_preview_tab(tid);
+                wb.update(|w| {
+                    w.close_tab(tid);
+                });
+                sync_active_tab_into_signals(&cx_for_tab_menu);
+            }
+            FileTabMenuAction::CloseOthers(tid) => {
+                let mut closed = Vec::new();
+                wb.update(|w| {
+                    closed = w.close_other_tabs(tid);
+                });
+                for cid in &closed {
+                    close_preview_tab(*cid);
+                }
+                home_open.set(false);
+                sync_active_tab_into_signals(&cx_for_tab_menu);
+                toast_status.set(SharedString::from(format!(
+                    "Closed {} other tab(s)",
+                    closed.len()
+                )));
+            }
+            FileTabMenuAction::CloseToRight(tid) => {
+                let mut closed = Vec::new();
+                wb.update(|w| {
+                    closed = w.close_tabs_to_right(tid);
+                });
+                for cid in &closed {
+                    close_preview_tab(*cid);
+                }
+                sync_active_tab_into_signals(&cx_for_tab_menu);
+                toast_status.set(SharedString::from(format!(
+                    "Closed {} tab(s) to the right",
+                    closed.len()
+                )));
+            }
+            FileTabMenuAction::CloseToLeft(tid) => {
+                let mut closed = Vec::new();
+                wb.update(|w| {
+                    closed = w.close_tabs_to_left(tid);
+                });
+                for cid in &closed {
+                    close_preview_tab(*cid);
+                }
+                sync_active_tab_into_signals(&cx_for_tab_menu);
+                toast_status.set(SharedString::from(format!(
+                    "Closed {} tab(s) to the left",
+                    closed.len()
+                )));
+            }
+            FileTabMenuAction::CloseAll(tid) => {
+                let ws_id = wb.with_untracked(|w| {
+                    w.tab_by_id(tid)
+                        .map_or(w.active_workspace, |t| t.workspace_id)
+                });
+                let mut closed = Vec::new();
+                wb.update(|w| {
+                    closed = w.close_all_unpinned_in_workspace(ws_id);
+                });
+                for cid in &closed {
+                    close_preview_tab(*cid);
+                }
+                sync_active_tab_into_signals(&cx_for_tab_menu);
+                toast_status.set(SharedString::from(format!(
+                    "Closed {} tab(s)",
+                    closed.len()
+                )));
+            }
+            FileTabMenuAction::SaveTabGroupSnapshot => {
+                dispatch(CommandId::SaveSessionSnapshot);
+            }
+            FileTabMenuAction::RestoreClosedTab => {
+                dispatch(CommandId::RestoreLastClosed);
+            }
+        }
+    };
 
     view()
         .test_id("ecclesia-workbench")
@@ -8408,6 +8843,30 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        // Live Active App Icon Badge (reflects Settings -> Appearance selection instantly!)
+                        .child(
+                            view().window_drag(false).child(
+                                button()
+                                    .test_id("titlebar-app-icon-badge")
+                                    .accessibility_label("Ecclesia Editor Application Icon")
+                                    .tooltip(bar_tooltip("Ecclesia Editor | Click for Start Page"))
+                                    .on_press(move || dispatch(CommandId::ToggleStartPage))
+                                    .cursor(Cursor::Pointer)
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(
+                                        image(move || app_icon_style.get().data_uri())
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded(px(4.5))
+                                            .object_fit(ResizeMode::Contain),
+                                    ),
+                            ),
+                        )
                         // Home / Start Page button
                         .child(
                             view().window_drag(false).child(
@@ -8504,7 +8963,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                     w.active_tab().map(|t| t.id) == Some(tab_id)
                                                 })
                                         };
-                                        view()
+                                        let pill = view()
                                             .window_drag(false)
                                             .h(px(metrics.tab_height))
                                             .flex_row()
@@ -8527,7 +8986,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                             })
                                             .border_1()
                                             .border_color(move || {
-                                                if is_active() {
+                                                if let Some(c) = tab_sig.get().tab_color {
+                                                    tab_context_menu::stack_color_hsla(c).into()
+                                                } else if is_active() {
                                                     theme().border
                                                 } else {
                                                     theme().sidebar
@@ -8547,6 +9008,27 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                     .items_center()
                                                     .gap_1()
                                                     .hover(|s| s.bg(move || theme().accent))
+                                                    .child(when(
+                                                        move || tab_sig.get().tab_color.is_some(),
+                                                        move || {
+                                                            view()
+                                                                .w(px(7.0))
+                                                                .h(px(7.0))
+                                                                .rounded(px(3.5))
+                                                                .flex_shrink(0.0)
+                                                                .bg(move || {
+                                                                    tab_sig
+                                                                        .get()
+                                                                        .tab_color
+                                                                        .map_or_else(
+                                                                            || theme().primary,
+                                                                            |c| {
+                                                                                tab_context_menu::stack_color_hsla(c).into()
+                                                                            },
+                                                                        )
+                                                                })
+                                                        },
+                                                    ))
                                                     .child(when(
                                                         move || tab_sig.get().pinned,
                                                         move || icon_view(Icon::Pin, 11.0),
@@ -8585,7 +9067,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         },
                                                     ))
                                                 },
-                                            ))
+                                            ));
+
+                                        tab_context_menu::attach_file_tab_context_menu(
+                                            wb,
+                                            tab_id,
+                                            pill,
+                                            handle_file_tab_menu_action,
+                                        )
                                     },
                                 )),
                         )
@@ -8720,7 +9209,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         move |sub_sig, _idx| {
                             let tid = sub_sig.get_untracked().id;
                             let cx_c = cx_sub;
-                            button()
+                            let sub_btn = button()
                                 .on_press(move || {
                                     home_open.set(false);
                                     activate_tab_in_context(&cx_c, tid);
@@ -8739,7 +9228,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     text(move || sub_sig.get().title)
                                         .text_xs()
                                         .text_color(move || theme().foreground),
-                                )
+                                );
+                            tab_context_menu::attach_file_tab_context_menu(
+                                wb,
+                                tid,
+                                sub_btn,
+                                handle_file_tab_menu_action,
+                            )
                         },
                     ))
                     .child(view().flex_1())
@@ -8755,14 +9250,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             view()
                 .flex_1()
                 .flex_row()
-                // Left Vivaldi Icon Rail (all 10 panels; icon size scales with user setting)
+                // Left Vivaldi Activity Rail (10 grouped panels + live badges; icon size scales with user setting)
                 .child(
                     view()
                         .w(move || {
                             px((f32::from(typst_icon_size_px.get()) + 20.0).clamp(44.0, 58.0))
                         })
                         .py(px(6.0))
-                        .gap_1()
+                        .gap(px(2.0))
                         .items_center()
                         .bg(move || theme().sidebar)
                         .border_r_1()
@@ -8775,9 +9270,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 size_px: typst_icon_size_px,
                             };
                             view()
+                                .w_full()
                                 .flex_col()
-                                .gap_1()
+                                .gap(px(2.0))
                                 .items_center()
+                                // Core Workspace views
                                 .child(rail_button(
                                     active_panel,
                                     SidePanel::Explorer,
@@ -8802,12 +9299,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     RailIcon::Search,
                                     rail_style,
                                 ))
-                                .child(rail_button(
+                                .child(rail_button_with_badge(
                                     active_panel,
                                     SidePanel::SourceControl,
                                     RailIcon::SourceControl,
                                     rail_style,
+                                    move || git_file_badges.with(HashMap::len),
+                                    RailBadgeTone::Primary,
                                 ))
+                                // Group separator between Core Workspace and Studio & Developer Tools
+                                .child(rail_divider())
+                                // Studio & Developer Tools
                                 .child(rail_button(
                                     active_panel,
                                     SidePanel::TypstStudio,
@@ -8820,11 +9322,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     RailIcon::Outline,
                                     rail_style,
                                 ))
-                                .child(rail_button(
+                                .child(rail_button_with_badge(
                                     active_panel,
                                     SidePanel::Diagnostics,
                                     RailIcon::Diagnostics,
                                     rail_style,
+                                    move || typst_live.with(|st| st.diagnostic_lines.len()),
+                                    RailBadgeTone::Destructive,
                                 ))
                                 .child(rail_button(
                                     active_panel,
@@ -8840,6 +9344,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 ))
                         })
                         .child(view().flex_1())
+                        .child(rail_divider())
                         .child(rail_pack_icon_button(
                             RailIcon::Settings,
                             RailIconStyleSignals {
@@ -8880,6 +9385,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                         );
                                     },
                                     handle_studio_action,
+                                    move |next_px: u16| {
+                                        set_typst_symbol_box_size(next_px);
+                                        toast_status.set(SharedString::from(format!(
+                                            "Symbol boxes: {next_px}px"
+                                        )));
+                                    },
+                                    toggle_typst_symbol_show_names,
                                 ))
                                 .child(vertical_resize_handle(
                                     "sidebar-resize-handle",
@@ -9664,24 +10176,37 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                             spell_quick_fix.update(|s| s.open = false);
                                                                                         }
                                                                                     }
-                                                                                    // 2. Typst inline color literal click -> interactive color picker.
-                                                                                    if active_lang.get_untracked().as_str() != "typst"
-                                                                                        || ev.modifiers.ctrl
-                                                                                        || ev.modifiers.cmd
-                                                                                    {
+                                                                                    // 2. Inline color swatch square click (or Alt+Click anywhere on a color literal)
+                                                                                    //    opens the `EcclesiaPDF` Full Color Picker. Plain clicks inside the literal
+                                                                                    //    text (`rgb("#003|366")`) keep normal caret placement so editing is never interrupted!
+                                                                                    if ev.modifiers.ctrl || ev.modifiers.cmd || ev.modifiers.shift || ev.clicks != 1 {
                                                                                         return;
                                                                                     }
                                                                                     let src = buffer_text.get_untracked();
-                                                                                    let byte_off = utf16_pos_to_byte_offset(
-                                                                                        &src,
-                                                                                        ev.position.line,
-                                                                                        ev.position.column,
-                                                                                    );
-                                                                                    let _ = open_color_picker_at_byte(
-                                                                                        byte_off,
-                                                                                        ev.page_position.x.0,
-                                                                                        ev.page_position.y.0 + 18.0,
-                                                                                    );
+                                                                                    if ev.modifiers.alt {
+                                                                                        let byte_off = utf16_pos_to_byte_offset(
+                                                                                            &src,
+                                                                                            ev.position.line,
+                                                                                            ev.position.column,
+                                                                                        );
+                                                                                        let _ = open_color_picker_at_byte(
+                                                                                            byte_off,
+                                                                                            ev.page_position.x.0,
+                                                                                            ev.page_position.y.0 + 18.0,
+                                                                                        );
+                                                                                    } else if pigments_enabled.get_untracked()
+                                                                                        && let Some(m) = find_color_match_at_swatch_click(
+                                                                                            &src,
+                                                                                            ev.position.line,
+                                                                                            ev.position.column,
+                                                                                        )
+                                                                                    {
+                                                                                        let _ = open_color_picker_at_byte(
+                                                                                            m.byte_start,
+                                                                                            ev.page_position.x.0,
+                                                                                            ev.page_position.y.0 + 18.0,
+                                                                                        );
+                                                                                    }
                                                                                 })
                                                                                 .blocks(move || {
                                                                                     let lang = active_lang.get();
@@ -10012,6 +10537,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 )
                                                                                 .on_focus(move || {
                                                                                     editor_focused.set(true);
+                                                                                    typst_symbols_focused.set(false);
                                                                                     editor_focus_rev.update(|r| {
                                                                                         *r = r.wrapping_add(1);
                                                                                     });
@@ -10504,6 +11030,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         );
                                                                                     }
                                                                                 },
+                                                                                move || dispatch(CommandId::ToggleMinimap),
                                                                             )),
                                                                     )
                                                                     .child(when(
@@ -10965,6 +11492,36 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .child(status_pill("Break", "Toggle Break Mode (Ctrl+.)", move || {
                     dispatch(CommandId::ToggleBreakMode);
                 }))
+                .child(when(
+                    move || prevent_screen_capture.get(),
+                    move || {
+                        button()
+                            .test_id("status-privacy-shield-pill")
+                            .accessibility_label(
+                                "Privacy Shield Active: Screenshots & Screen Recording Blocked (Click to Disable)",
+                            )
+                            .cursor(Cursor::Pointer)
+                            .on_press(move || dispatch(CommandId::ToggleScreenCaptureProtection))
+                            .h(px(20.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(move || theme().primary)
+                            .hover(|s| s.opacity(0.9))
+                            .active(|s| s.opacity(0.8))
+                            .child(icon_view_tinted(Icon::Shield, 11.0, move || {
+                                theme().primary_foreground
+                            }))
+                            .child(
+                                text("Privacy Shield")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().primary_foreground),
+                            )
+                    },
+                ))
                 .child(status_pill(
                     move || {
                         if offline_mode.get() {
@@ -11095,7 +11652,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .child(status_pill(
                     move || format!("{}%", typst_zoom.get()),
                     "Zoom Level (Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+Wheel)",
-                    move || dispatch(CommandId::TypstPreviewZoomReset),
+                    move || {
+                        typst_symbols_hovered.set(false);
+                        typst_symbols_focused.set(false);
+                        dispatch(CommandId::TypstPreviewZoomReset);
+                    },
                 ))
                 .child(status_pill(
                     move || {
@@ -12390,11 +12951,19 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .title("Ecclesia | Typst Live Preview")
                 .on_close_press(move |_| preview_popout_open.set(false))
                 .on_open_change(move |ev| {
-                    if !ev.open {
+                    if ev.open {
+                        refresh_open_window_icons();
+                        let _ = refresh_open_window_privacy_shield();
+                    } else {
                         preview_popout_open.set(false);
                     }
                 })
                 .content(move || {
+                    spawn(async move {
+                        next_frame().await;
+                        refresh_open_window_icons();
+                        let _ = refresh_open_window_privacy_shield();
+                    });
                     typst_popout_window_view(
                         make_preview_signals(),
                         move || dispatch(CommandId::ToggleTypstPreviewDarkMode),
@@ -12418,11 +12987,19 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     presentation_state.update(|p| p.speaker_open = false);
                 })
                 .on_open_change(move |ev| {
-                    if !ev.open {
+                    if ev.open {
+                        refresh_open_window_icons();
+                        let _ = refresh_open_window_privacy_shield();
+                    } else {
                         presentation_state.update(|p| p.speaker_open = false);
                     }
                 })
                 .content(move || {
+                    spawn(async move {
+                        next_frame().await;
+                        refresh_open_window_icons();
+                        let _ = refresh_open_window_privacy_shield();
+                    });
                     typst_speaker_window_view(
                         typst_live,
                         presentation_state,
@@ -12521,38 +13098,138 @@ struct RailIconStyleSignals {
     size_px: Signal<u16>,
 }
 
+/// Semantic color tone for numeric live badge overlays on the Left Activity Rail.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RailBadgeTone {
+    /// Theme primary accent badge (e.g. Git changed file count).
+    Primary,
+    /// Theme destructive badge (e.g. live compiler/LSP diagnostics count).
+    Destructive,
+}
+
+fn rail_divider() -> impl IntoElement {
+    view()
+        .w(px(22.0))
+        .h(px(1.0))
+        .my(px(4.0))
+        .rounded_full()
+        .bg(move || theme().border.opacity(0.75))
+}
+
 fn rail_pack_icon_button(
     icon: RailIcon,
     style: RailIconStyleSignals,
     a11y_label: &'static str,
-    selected: impl Fn() -> bool + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    rail_pack_icon_button_with_badge(
+        icon,
+        style,
+        a11y_label,
+        selected,
+        move || 0usize,
+        RailBadgeTone::Primary,
+        on_press,
+    )
+}
+
+fn rail_pack_icon_button_with_badge(
+    icon: RailIcon,
+    style: RailIconStyleSignals,
+    a11y_label: &'static str,
+    selected: impl Fn() -> bool + Copy + 'static,
+    badge_count: impl Fn() -> usize + Copy + 'static,
+    badge_tone: RailBadgeTone,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let icon_size_px = move || f32::from(style.size_px.get()).clamp(14.0, 32.0);
-    button()
-        .on_press(on_press)
-        .accessibility_label(a11y_label)
-        .tooltip(right_tooltip(a11y_label))
-        .cursor(Cursor::Pointer)
-        .selected(selected)
-        .w(move || px((icon_size_px() + 12.0).clamp(30.0, 46.0)))
-        .h(move || px((icon_size_px() + 12.0).clamp(30.0, 46.0)))
+    let box_size_px = move || (icon_size_px() + 12.0).clamp(32.0, 46.0);
+
+    view()
+        .w_full()
         .flex_shrink(0.0)
         .items_center()
         .justify_center()
-        .rounded(move || theme().radius * 0.6)
-        .hover(|s| s.bg(move || theme().sidebar_accent))
-        .selected_style(|s| s.bg(move || theme().sidebar_accent))
-        .active(|s| s.opacity(0.82))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(rail_icon_view_themed(
-            icon,
-            move || style.pack.get(),
-            move || style.sync_theme.get(),
-            move || style.family_idx.get(),
-            icon_size_px,
-            move || theme().foreground,
-        ))
+        .child(
+            view()
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .left(px(1.0))
+                .top(move || px(((box_size_px() - 20.0) * 0.5).max(2.0)))
+                .child(ecclesia_ui::controls::left_accent_bar(selected, 20.0)),
+        )
+        .child(
+            button()
+                .on_press(on_press)
+                .accessibility_label(a11y_label)
+                .tooltip(right_tooltip(a11y_label))
+                .cursor(Cursor::Pointer)
+                .selected(selected)
+                .w(move || px(box_size_px()))
+                .h(move || px(box_size_px()))
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .border_curve(nsh_core::element::BorderCurve::Continuous)
+                .hover(|s| s.bg(move || theme().sidebar_accent))
+                .selected_style(|s| s.bg(move || theme().sidebar_accent))
+                .active(|s| s.opacity(0.82))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .child(rail_icon_view_themed(
+                    icon,
+                    move || style.pack.get(),
+                    move || style.sync_theme.get(),
+                    move || style.family_idx.get(),
+                    icon_size_px,
+                    move || theme().foreground,
+                ))
+                .child(when(
+                    move || badge_count() > 0,
+                    move || {
+                        view()
+                            .absolute()
+                            .pointer_events(PointerEvents::None)
+                            .right(px(1.0))
+                            .bottom(px(1.0))
+                            .min_w(px(14.0))
+                            .h(px(14.0))
+                            .px(px(3.5))
+                            .rounded(px(7.0))
+                            .border_curve(nsh_core::element::BorderCurve::Continuous)
+                            .border_1()
+                            .border_color(move || theme().sidebar)
+                            .items_center()
+                            .justify_center()
+                            .bg(move || match badge_tone {
+                                RailBadgeTone::Primary => theme().primary,
+                                RailBadgeTone::Destructive => theme().destructive,
+                            })
+                            .child(
+                                text(move || {
+                                    let n = badge_count();
+                                    if n > 99 {
+                                        "99+".to_owned()
+                                    } else {
+                                        n.to_string()
+                                    }
+                                })
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::BOLD)
+                                .tabular_nums()
+                                .text_color(move || {
+                                    match badge_tone {
+                                        RailBadgeTone::Primary => theme().primary_foreground,
+                                        RailBadgeTone::Destructive => theme()
+                                            .color("destructive-foreground")
+                                            .unwrap_or_else(|| theme().primary_foreground),
+                                    }
+                                }),
+                            )
+                    },
+                )),
+        )
 }
 
 fn rail_button(
@@ -12561,11 +13238,31 @@ fn rail_button(
     icon: RailIcon,
     style: RailIconStyleSignals,
 ) -> impl IntoElement {
-    rail_pack_icon_button(
+    rail_button_with_badge(
+        active,
+        panel,
+        icon,
+        style,
+        move || 0usize,
+        RailBadgeTone::Primary,
+    )
+}
+
+fn rail_button_with_badge(
+    active: Signal<Option<SidePanel>>,
+    panel: SidePanel,
+    icon: RailIcon,
+    style: RailIconStyleSignals,
+    badge_count: impl Fn() -> usize + Copy + 'static,
+    badge_tone: RailBadgeTone,
+) -> impl IntoElement {
+    rail_pack_icon_button_with_badge(
         icon,
         style,
         panel.label(),
         move || active.get() == Some(panel),
+        badge_count,
+        badge_tone,
         move || {
             active.update(|cur| {
                 if *cur == Some(panel) {
@@ -13022,19 +13719,8 @@ fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDeco
             }
         }
 
-        // Inline color literal swatches for `rgb(...)`, `luma(...)`, `oklch(...)` (clickable!)
-        for sw in extract_typst_color_swatches(source).into_iter().take(64) {
-            let mut dec = EditorDecoration::default();
-            dec.range = EditorRange::new(
-                EditorPosition::new(sw.line, sw.start_col_utf16),
-                EditorPosition::new(sw.line, sw.end_col_utf16),
-            );
-            dec.class = Some(SharedString::from(format!(
-                "bg-[#{:02x}{:02x}{:02x}]/30 rounded-sm",
-                sw.r, sw.g, sw.b
-            )));
-            out.push(dec);
-        }
+        // Inline color literals are rendered cleanly via `build_pigments_decorations` as VS Code-style
+        // `12x12` inline color swatch squares (never fragmented per-token background bubbles).
 
         // Tinymist LSP Semantic Tokens mapped onto native NSH `EditorToken` highlights
         for tok in semantic_tokens.iter().take(800) {
@@ -13544,9 +14230,28 @@ mod tests {
             "expected inlay hint decoration on line 0"
         );
         assert!(
-            decs.iter()
+            !decs
+                .iter()
                 .any(|d| d.class.as_deref().is_some_and(|c| c.contains("#2563eb"))),
-            "expected clickable color swatch decoration"
+            "color literals must not emit fragmented per-token background pill classes"
+        );
+        let swatch_decs = crate::pigments::build_pigments_decorations(src);
+        assert!(
+            swatch_decs.iter().any(|d| {
+                d.range.start == EditorPosition::new(0, 8)
+                    && d.range.end == EditorPosition::new(0, 9)
+                    && d.label.as_deref() == Some(" ")
+                    && d.label_style.is_some()
+            }),
+            "expected clean 12x12 inline color swatch square on preceding space before rgb(\"#2563eb\")"
+        );
+        assert!(
+            find_color_match_at_swatch_click(src, 0, 8).is_some(),
+            "clicking the inline swatch square opens the color picker"
+        );
+        assert!(
+            find_color_match_at_swatch_click(src, 0, 16).is_none(),
+            "clicking inside rgb(\"#256|3eb\") must not hijack caret placement"
         );
     }
 

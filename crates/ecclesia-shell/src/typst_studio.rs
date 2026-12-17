@@ -39,11 +39,16 @@ use ecclesia_typst::{
 };
 use ecclesia_ui::controls::{ButtonVariant, action_button, bar_tooltip, pill_badge, search_input};
 use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized};
-use ecclesia_ui::theme::{DEFAULT_CODE_FONT_STACK, DEFAULT_MATH_FONT_STACK};
+use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, theme};
-use nsh_core::element::TouchClaim;
+use nsh_core::element::{TouchClaim, cleanup};
 use nsh_core::prelude::*;
 
+use crate::settings::{
+    TYPST_SYMBOL_BOX_SIZE_DEFAULT, TYPST_SYMBOL_BOX_SIZE_MAX, TYPST_SYMBOL_BOX_SIZE_MIN,
+    TYPST_SYMBOL_BOX_SIZE_STEP, TYPST_SYMBOL_FILL_PCT_MAX, TYPST_SYMBOL_FILL_PCT_MIN,
+    step_typst_symbol_box_size,
+};
 use crate::typst_preview::TypstLiveState;
 
 /// Upper bound for symbol search results so every symbol in the full catalog (`All` = 340+) renders.
@@ -303,6 +308,17 @@ pub(crate) struct TypstStudioContext {
     pub preview_dark: Signal<bool>,
     pub slide_mode: Signal<bool>,
     pub icon_size_px: Signal<u16>,
+    /// Independent box size (in px, `42..=128`, default `64`) for the Math & Typst Symbol tiles
+    /// so zooming symbol boxes never alters the top toolbar or activity rail heights.
+    pub symbol_box_size_px: Signal<u16>,
+    /// Show compact Typst command names beneath each symbol tile (`true` = Option A, `false` = Option B).
+    pub symbol_show_names: Signal<bool>,
+    /// Percentage (`50..=100`, default `92`) of each symbol box stage filled by the Typst SVG glyph.
+    pub symbol_fill_pct: Signal<u16>,
+    /// `true` while the pointer is hovering over the left Typst Studio Symbols drawer.
+    pub symbols_hovered: Signal<bool>,
+    /// `true` while keyboard focus resides inside the left Typst Studio Symbols pane.
+    pub symbols_focused: Signal<bool>,
     pub live_state: Signal<TypstLiveState>,
     /// Active 1-based editor caret line used to highlight the enclosing heading in Outline.
     pub current_cursor_line: Signal<u32>,
@@ -319,7 +335,6 @@ pub(crate) struct TypstStudioContext {
 /// Compact owned view model for one rendered symbol tile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SymbolTileItem {
-    unicode: String,
     typst_name: String,
     short_name: String,
     description: String,
@@ -329,13 +344,88 @@ struct SymbolTileItem {
 impl SymbolTileItem {
     fn from_symbol(s: &TypstSymbol) -> Self {
         Self {
-            unicode: s.unicode.to_owned(),
             typst_name: s.typst_name.to_owned(),
             short_name: compact_symbol_tile_label(s.typst_name),
             description: s.description.to_owned(),
             tooltip: format_symbol_tooltip(s.typst_name, s.description, s.unicode),
         }
     }
+}
+
+/// Computed tile box and SVG glyph stage dimensions for one Math & Typst symbol tile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SymbolTileGeometry {
+    pub tile_w: f32,
+    pub tile_h: f32,
+    pub svg_w: f32,
+    pub svg_h: f32,
+    pub label_font_px: f32,
+    pub label_line_h: f32,
+}
+
+/// Computes responsive symbol box and Typst SVG dimensions from the user's box size (`42..=128` px),
+/// `show_names` (Option A with compact label vs Option B glyph-only square), and `fill_pct`
+/// (`50..=100`, default `92`).
+#[must_use]
+pub(crate) fn compute_symbol_tile_geometry(
+    box_size_px: u16,
+    show_names: bool,
+    fill_pct: u16,
+) -> SymbolTileGeometry {
+    let box_px = f32::from(box_size_px.clamp(TYPST_SYMBOL_BOX_SIZE_MIN, TYPST_SYMBOL_BOX_SIZE_MAX));
+    let fill =
+        f32::from(fill_pct.clamp(TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_MAX)) / 100.0;
+    // Account for 1px border on all sides (2px) plus tight 1px inner padding (2px) = 4px total.
+    let chrome_px = 4.0_f32;
+
+    if show_names {
+        let label_font_px = (box_px * 0.148).clamp(8.5, 13.0);
+        let label_line_h = (label_font_px + 2.0).ceil();
+        let tile_w = box_px;
+        // Slight vertical headroom keeps the glyph stage near-square without changing column count.
+        let tile_h = box_px + (label_line_h * 0.45).round();
+        let stage_w = (tile_w - chrome_px).max(16.0);
+        let stage_h = (tile_h - chrome_px - label_line_h - 1.0).max(16.0);
+        let svg_w = (stage_w * fill).max(14.0);
+        let svg_h = (stage_h * fill).max(14.0);
+        SymbolTileGeometry {
+            tile_w,
+            tile_h,
+            svg_w,
+            svg_h,
+            label_font_px,
+            label_line_h,
+        }
+    } else {
+        let tile_w = box_px;
+        let tile_h = box_px;
+        let stage = (box_px - chrome_px).max(16.0);
+        let svg_dim = (stage * fill).max(14.0);
+        SymbolTileGeometry {
+            tile_w,
+            tile_h,
+            svg_w: svg_dim,
+            svg_h: svg_dim,
+            label_font_px: 0.0,
+            label_line_h: 0.0,
+        }
+    }
+}
+
+/// Stable `test_id` slug for a categorized symbol section heading (e.g. `"Sets & Logic"` ->
+/// `"symbol-section-sets-logic"`).
+#[must_use]
+fn symbol_category_section_test_id(category: &str) -> String {
+    let mut slug = String::with_capacity(category.len());
+    for ch in category.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    format!("symbol-section-{trimmed}")
 }
 
 /// Compact owned view model for one Detypify handwritten symbol recognition match.
@@ -429,6 +519,8 @@ pub(crate) fn typst_studio_view(
     on_decrease_icon_size: impl Fn() + Copy + 'static,
     on_reset_icon_size: impl Fn() + Copy + 'static,
     on_increase_icon_size: impl Fn() + Copy + 'static,
+    on_set_symbol_box_size: impl Fn(u16) + Copy + 'static,
+    on_toggle_symbol_show_names: impl Fn() + Copy + 'static,
     on_jump_to_line: impl Fn(u32, u32) + Copy + 'static,
     on_studio_action: impl Fn(TypstStudioAction) + Copy + 'static,
 ) -> impl IntoElement {
@@ -459,7 +551,15 @@ pub(crate) fn typst_studio_view(
         ))
         .child(when(
             move || cx.studio_tab.get() == TypstStudioTab::Symbols,
-            move || symbols_tab_view(cx, svg_cache_ready, on_insert_snippet),
+            move || {
+                symbols_tab_view(
+                    cx,
+                    svg_cache_ready,
+                    on_insert_snippet,
+                    on_set_symbol_box_size,
+                    on_toggle_symbol_show_names,
+                )
+            },
         ))
         .child(when(
             move || cx.studio_tab.get() == TypstStudioTab::Outline,
@@ -717,8 +817,17 @@ fn symbols_tab_view(
     cx: TypstStudioContext,
     svg_cache_ready: Signal<bool>,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
+    on_set_symbol_box_size: impl Fn(u16) + Copy + 'static,
+    on_toggle_symbol_show_names: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let total_catalog = typst_symbol_catalog().len();
+
+    let symbols_pane_ref = element_ref();
+    symbols_pane_ref.on_focus_in(move || cx.symbols_focused.set(true));
+    symbols_pane_ref.on_focus_out(move || cx.symbols_focused.set(false));
+    cleanup(move || {
+        cx.symbols_focused.set(false);
+    });
 
     let detypify_open: Signal<bool> = signal(false);
     let strokes: Signal<Vec<Vec<(f32, f32)>>> = signal(Vec::new());
@@ -758,6 +867,19 @@ fn symbols_tab_view(
         })
     });
 
+    // True when viewing the full "All" catalog with no search query, which renders Tinymist-style
+    // stacked subcategory sections (`Greek`, `Operators`, `Delimiters`, `Accents`, ...).
+    // Never depends on `symbol_box_size_px`, `symbol_show_names`, or `symbol_fill_pct` so zooming
+    // or toggling display modes performs zero list rebuilds!
+    let is_grouped_all = computed(move || {
+        if !cx.sym_query.get().trim().is_empty() {
+            return false;
+        }
+        let category = cx.sym_category.get();
+        let cat_str = category.as_str();
+        cat_str.is_empty() || cat_str.eq_ignore_ascii_case("All")
+    });
+
     let filtered_tiles = computed(move || {
         let query = cx.sym_query.get();
         let trimmed = query.trim();
@@ -776,11 +898,7 @@ fn symbols_tab_view(
         let cat_str = category.as_str();
 
         if cat_str.is_empty() || cat_str.eq_ignore_ascii_case("All") {
-            let catalog = typst_symbol_catalog();
-            let total = catalog.len();
-            let items: Vec<SymbolTileItem> =
-                catalog.iter().map(SymbolTileItem::from_symbol).collect();
-            return (items, total);
+            return (Vec::new(), total_catalog);
         }
 
         if cat_str.eq_ignore_ascii_case("Recent") {
@@ -867,6 +985,8 @@ fn symbols_tab_view(
     let anchor_move = Rc::clone(&drag_anchor);
 
     view()
+        .test_id("typst-symbols-panel")
+        .element_ref(&symbols_pane_ref)
         .flex_col()
         .gap_2()
         // Collapsible Offline Detypify Handwriting Recognizer
@@ -1068,7 +1188,6 @@ fn symbols_tab_view(
                                                 let svg_ident_cond = m.typst_name.clone();
                                                 let svg_ident_view = m.typst_name.clone();
                                                 let fallback_ident_cond = m.typst_name.clone();
-                                                let fallback_unicode = m.unicode.clone();
                                                 let tip = format!(
                                                     "{} ({}%)",
                                                     format_symbol_tooltip(
@@ -1144,20 +1263,10 @@ fn symbols_tab_view(
                                                                 )
                                                                 .is_none()
                                                         },
-                                                        {
-                                                            let glyph = display_symbol_glyph(
-                                                                &fallback_unicode,
-                                                            );
-                                                            move || {
-                                                                text(glyph.clone())
-                                                                    .text_sm()
-                                                                    .font_family(
-                                                                        DEFAULT_MATH_FONT_STACK,
-                                                                    )
-                                                                    .text_color(move || {
-                                                                        theme().foreground
-                                                                    })
-                                                            }
+                                                        move || {
+                                                            // Neutral placeholder while SVG cache warms
+                                                            // (never display Unicode fallback text).
+                                                            view().w(px(18.0)).h(px(17.0))
                                                         },
                                                     ))
                                                     .child(
@@ -1190,19 +1299,154 @@ fn symbols_tab_view(
                 .child(section_label("MATH & TYPST SYMBOLS"))
                 .child(view().flex_1())
                 .child(pill_badge(move || {
-                    let q = cx.sym_query.get();
-                    let (items, total) = filtered_tiles.get();
-                    if q.trim().is_empty()
-                        && (cx.sym_category.get().is_empty()
-                            || cx.sym_category.get().as_str().eq_ignore_ascii_case("All"))
-                    {
+                    if is_grouped_all.get() {
                         format!("{total_catalog} symbols")
-                    } else if items.len() < total {
-                        format!("{}/{} shown", items.len(), total)
                     } else {
-                        format!("{total} match(es)")
+                        let (items, total) = filtered_tiles.get();
+                        if items.len() < total {
+                            format!("{}/{} shown", items.len(), total)
+                        } else {
+                            format!("{total} match(es)")
+                        }
                     }
                 })),
+        )
+        .child(
+            // Compact zero-lag Symbol Box Zoom bar (`Ctrl+Wheel` / `Ctrl+/-` / `Ctrl+0`) +
+            // live Option A / Option B (`Names: ON` / `Names: OFF`) toggle pill.
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(
+                    button()
+                        .test_id("typst-symbol-box-decrease")
+                        .on_press(move || {
+                            let step = i16::try_from(TYPST_SYMBOL_BOX_SIZE_STEP).unwrap_or(6);
+                            let next = step_typst_symbol_box_size(
+                                cx.symbol_box_size_px.get_untracked(),
+                                -step,
+                            );
+                            on_set_symbol_box_size(next);
+                        })
+                        .accessibility_label("Shrink Symbol Boxes")
+                        .tooltip(bar_tooltip(
+                            "Shrink symbol boxes (Ctrl+- or Ctrl+Wheel down)",
+                        ))
+                        .cursor(Cursor::Pointer)
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(move || theme().radius * 0.5)
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.82))
+                        .child(text("−").text_xs().text_color(move || theme().foreground)),
+                )
+                .child(
+                    button()
+                        .test_id("typst-symbol-box-reset")
+                        .on_press(move || on_set_symbol_box_size(TYPST_SYMBOL_BOX_SIZE_DEFAULT))
+                        .accessibility_label("Reset Symbol Box Size")
+                        .tooltip(bar_tooltip(
+                            "Reset symbol box size to 64px (Ctrl+0) | Zoom with Ctrl+Wheel or Ctrl+/-",
+                        ))
+                        .cursor(Cursor::Pointer)
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(move || theme().radius * 0.5)
+                        .bg(move || theme().muted)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .child(
+                            text(move || format!("Box {}px", cx.symbol_box_size_px.get()))
+                                .text_size(px(10.5))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    button()
+                        .test_id("typst-symbol-box-increase")
+                        .on_press(move || {
+                            let step = i16::try_from(TYPST_SYMBOL_BOX_SIZE_STEP).unwrap_or(6);
+                            let next = step_typst_symbol_box_size(
+                                cx.symbol_box_size_px.get_untracked(),
+                                step,
+                            );
+                            on_set_symbol_box_size(next);
+                        })
+                        .accessibility_label("Expand Symbol Boxes")
+                        .tooltip(bar_tooltip(
+                            "Expand symbol boxes (Ctrl+= or Ctrl+Wheel up)",
+                        ))
+                        .cursor(Cursor::Pointer)
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(move || theme().radius * 0.5)
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.82))
+                        .child(text("+").text_xs().text_color(move || theme().foreground)),
+                )
+                .child(
+                    text("Ctrl+Wheel / Ctrl+/-")
+                        .text_size(px(9.5))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(view().flex_1())
+                .child(
+                    button()
+                        .test_id("typst-symbol-names-toggle")
+                        .on_press(on_toggle_symbol_show_names)
+                        .accessibility_label("Toggle Symbol Names in Typst Studio")
+                        .tooltip(bar_tooltip(
+                            "Show or hide compact Typst command names beneath each symbol tile",
+                        ))
+                        .selected(move || cx.symbol_show_names.get())
+                        .cursor(Cursor::Pointer)
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(move || theme().radius * 0.5)
+                        .bg(move || {
+                            if cx.symbol_show_names.get() {
+                                theme().primary
+                            } else {
+                                theme().secondary
+                            }
+                        })
+                        .border_1()
+                        .border_color(move || {
+                            if cx.symbol_show_names.get() {
+                                theme().primary
+                            } else {
+                                theme().border
+                            }
+                        })
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.opacity(0.82))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(
+                            text(move || {
+                                if cx.symbol_show_names.get() {
+                                    "Names: ON"
+                                } else {
+                                    "Names: OFF"
+                                }
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if cx.symbol_show_names.get() {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                        ),
+                ),
         )
         .child(search_input(
             "Search all 340 Typst & math symbols...",
@@ -1210,8 +1454,66 @@ fn symbols_tab_view(
             move |_| {},
         ))
         .child(category_bar)
+        // Tinymist-style stacked subcategory sections when viewing "All" with empty search query.
         .child(when(
-            move || filtered_tiles.with(|(items, _)| items.is_empty()),
+            move || is_grouped_all.get(),
+            move || {
+                let mut stack = view().flex_col().gap_3().w_full();
+                for category in SYMBOL_CATEGORIES {
+                    let items: Vec<SymbolTileItem> = symbols_by_category(category)
+                        .into_iter()
+                        .map(SymbolTileItem::from_symbol)
+                        .collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let count = items.len();
+                    let mut grid = view().flex_row().flex_wrap().gap(px(4.0)).w_full();
+                    for item in items {
+                        grid = grid.child(symbol_tile_view(
+                            cx,
+                            svg_cache_ready,
+                            item,
+                            on_insert_snippet,
+                        ));
+                    }
+                    stack = stack.child(
+                        view()
+                            .flex_col()
+                            .gap_1()
+                            .w_full()
+                            .child(
+                                view()
+                                    .test_id(&symbol_category_section_test_id(category))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt(px(2.0))
+                                    .pb(px(2.0))
+                                    .border_b_1()
+                                    .border_color(move || theme().border.opacity(0.6))
+                                    .child(
+                                        text(category)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(view().flex_1())
+                                    .child(
+                                        text(format!("{count}"))
+                                            .text_size(px(10.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(grid),
+                    );
+                }
+                stack
+            },
+        ))
+        // Empty state for filtered category / search / Recent view.
+        .child(when(
+            move || !is_grouped_all.get() && filtered_tiles.with(|(items, _)| items.is_empty()),
             move || {
                 view()
                     .p_3()
@@ -1238,104 +1540,168 @@ fn symbols_tab_view(
                     )
             },
         ))
-        .child(view().flex_row().flex_wrap().gap_1().child(each(
-            move || filtered_tiles.get().0,
-            |item| item.typst_name.clone(),
-            move |sym_sig, _idx| {
-                let tile = sym_sig.get_untracked();
-                let a11y = format!("Insert {} ({})", tile.typst_name, tile.description);
-                let tip = tile.tooltip;
-                let svg_ident_cond = tile.typst_name.clone();
-                let svg_ident_view = tile.typst_name.clone();
-                let fallback_ident_cond = tile.typst_name.clone();
-                let ident_for_click = tile.typst_name;
-
-                button()
-                    .on_press(move || {
-                        let ident = ident_for_click.clone();
-                        cx.recent_symbols.update(|list| {
-                            list.retain(|existing| existing != &ident);
-                            list.insert(0, ident.clone());
-                            list.truncate(MAX_RECENT_SYMBOLS);
-                        });
-                        on_insert_snippet(ident, "Inserted Typst symbol");
-                    })
-                    .accessibility_label(a11y)
-                    .tooltip(bar_tooltip(tip))
-                    .w(move || px((f32::from(cx.icon_size_px.get()) * 3.15).max(54.0)))
-                    .h(move || px((f32::from(cx.icon_size_px.get()) * 2.90).max(48.0)))
-                    .px(px(2.5))
-                    .py(px(3.0))
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(1.0))
-                    .overflow_hidden()
-                    .rounded(move || theme().radius * 0.6)
-                    .bg(move || theme().background)
-                    .border_1()
-                    .border_color(move || theme().border)
-                    .hover(|s| s.bg(move || theme().accent))
-                    .active(|s| s.opacity(0.82))
-                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .child(when(
-                                move || {
-                                    svg_cache_ready.get()
-                                        && typst_symbol_svg_data_uri(&svg_ident_cond).is_some()
-                                },
-                                move || {
-                                    let svg_uri = typst_symbol_svg_data_uri(&svg_ident_view)
-                                        .unwrap_or_default();
-                                    image(svg_uri)
-                                        .w(move || {
-                                            px((f32::from(cx.icon_size_px.get()) * 1.45).max(24.0))
-                                        })
-                                        .h(move || {
-                                            px((f32::from(cx.icon_size_px.get()) * 1.35).max(22.0))
-                                        })
-                                        .object_fit(ResizeMode::Contain)
-                                        .tint_color(move || theme().foreground)
-                                },
-                            ))
-                            .child(when(
-                                move || {
-                                    !svg_cache_ready.get()
-                                        || typst_symbol_svg_data_uri(&fallback_ident_cond).is_none()
-                                },
-                                move || {
-                                    text(move || display_symbol_glyph(&sym_sig.get().unicode))
-                                        .w_full()
-                                        .text_center()
-                                        .font_family(DEFAULT_MATH_FONT_STACK)
-                                        .text_size(move || px(f32::from(cx.icon_size_px.get())))
-                                        .line_height(move || {
-                                            px((f32::from(cx.icon_size_px.get()) * 1.15).ceil())
-                                        })
-                                        .text_color(move || theme().foreground)
-                                },
-                            )),
-                    )
-                    .child(
-                        text(move || sym_sig.get().short_name)
-                            .w_full()
-                            .text_center()
-                            .number_of_lines(1)
-                            .text_size(px(9.0))
-                            .line_height(px(11.5))
-                            .text_color(move || theme().muted_foreground),
-                    )
+        // Filtered category / search / Recent grid.
+        .child(when(
+            move || !is_grouped_all.get() && filtered_tiles.with(|(items, _)| !items.is_empty()),
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(each(
+                        move || filtered_tiles.get().0,
+                        |item| item.typst_name.clone(),
+                        move |sym_sig, _idx| {
+                            let tile = sym_sig.get_untracked();
+                            symbol_tile_view(cx, svg_cache_ready, tile, on_insert_snippet)
+                        },
+                    ))
             },
-        )))
+        ))
+}
+
+/// Renders one zero-lag Math & Typst symbol tile backed strictly by compiled Typst SVG glyphs
+/// (`New Computer Modern Math`, never raw Unicode text). Resizing the box (`symbol_box_size_px`),
+/// changing glyph fill (`symbol_fill_pct`), or toggling compact labels (`symbol_show_names`)
+/// updates only lightweight reactive properties on the already-mounted node.
+fn symbol_tile_view(
+    cx: TypstStudioContext,
+    svg_cache_ready: Signal<bool>,
+    tile: SymbolTileItem,
+    on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
+) -> impl IntoElement {
+    let a11y = format!("Insert {} ({})", tile.typst_name, tile.description);
+    let tile_test_id = format!("symbol-tile-{}", tile.typst_name);
+    let tip = tile.tooltip;
+    let svg_ident_cond = tile.typst_name.clone();
+    let svg_ident_view = tile.typst_name.clone();
+    let placeholder_ident_cond = tile.typst_name.clone();
+    let ident_for_click = tile.typst_name;
+    let short_name = tile.short_name;
+
+    button()
+        .test_id(&tile_test_id)
+        .on_press(move || {
+            let ident = ident_for_click.clone();
+            cx.recent_symbols.update(|list| {
+                list.retain(|existing| existing != &ident);
+                list.insert(0, ident.clone());
+                list.truncate(MAX_RECENT_SYMBOLS);
+            });
+            on_insert_snippet(ident, "Inserted Typst symbol");
+        })
+        .accessibility_label(a11y)
+        .tooltip(bar_tooltip(tip))
+        .cursor(Cursor::Pointer)
+        .w(move || {
+            px(compute_symbol_tile_geometry(
+                cx.symbol_box_size_px.get(),
+                cx.symbol_show_names.get(),
+                cx.symbol_fill_pct.get(),
+            )
+            .tile_w)
+        })
+        .h(move || {
+            px(compute_symbol_tile_geometry(
+                cx.symbol_box_size_px.get(),
+                cx.symbol_show_names.get(),
+                cx.symbol_fill_pct.get(),
+            )
+            .tile_h)
+        })
+        .px(px(1.0))
+        .py(px(1.0))
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(0.5))
+        .overflow_hidden()
+        .rounded(move || theme().radius * 0.6)
+        .bg(move || theme().background)
+        .border_1()
+        .border_color(move || theme().border)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.82))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            view()
+                .w_full()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(when(
+                    move || {
+                        svg_cache_ready.get()
+                            && typst_symbol_svg_data_uri(&svg_ident_cond).is_some()
+                    },
+                    move || {
+                        let svg_uri =
+                            typst_symbol_svg_data_uri(&svg_ident_view).unwrap_or_default();
+                        image(svg_uri)
+                            .w(move || {
+                                px(compute_symbol_tile_geometry(
+                                    cx.symbol_box_size_px.get(),
+                                    cx.symbol_show_names.get(),
+                                    cx.symbol_fill_pct.get(),
+                                )
+                                .svg_w)
+                            })
+                            .h(move || {
+                                px(compute_symbol_tile_geometry(
+                                    cx.symbol_box_size_px.get(),
+                                    cx.symbol_show_names.get(),
+                                    cx.symbol_fill_pct.get(),
+                                )
+                                .svg_h)
+                            })
+                            .object_fit(ResizeMode::Contain)
+                            .tint_color(move || theme().foreground)
+                    },
+                ))
+                .child(when(
+                    move || {
+                        !svg_cache_ready.get()
+                            || typst_symbol_svg_data_uri(&placeholder_ident_cond).is_none()
+                    },
+                    move || {
+                        // Neutral placeholder while compiled Typst SVG cache warms
+                        // (never falls back to raw Unicode glyph text).
+                        view().w(px(16.0)).h(px(16.0))
+                    },
+                )),
+        )
+        .child(when(
+            move || cx.symbol_show_names.get(),
+            move || {
+                text(short_name.clone())
+                    .w_full()
+                    .text_center()
+                    .number_of_lines(1)
+                    .text_size(move || {
+                        px(compute_symbol_tile_geometry(
+                            cx.symbol_box_size_px.get(),
+                            true,
+                            cx.symbol_fill_pct.get(),
+                        )
+                        .label_font_px)
+                    })
+                    .line_height(move || {
+                        px(compute_symbol_tile_geometry(
+                            cx.symbol_box_size_px.get(),
+                            true,
+                            cx.symbol_fill_pct.get(),
+                        )
+                        .label_line_h)
+                    })
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
 }
 
 /// Ensures standalone Unicode combining diacritic marks (e.g. `hat`, `tilde`, `vec`, `dot`)
-/// render centered on a dotted-circle base (`◌`) instead of drifting outside their symbol tile.
+/// render centered on a dotted-circle base (`◌`) in utility tests.
+#[cfg(test)]
 fn display_symbol_glyph(unicode: &str) -> String {
     let trimmed = unicode.trim();
     if let Some(first) = trimmed.chars().next()
@@ -1346,6 +1712,7 @@ fn display_symbol_glyph(unicode: &str) -> String {
     trimmed.to_owned()
 }
 
+#[cfg(test)]
 const fn is_combining_mark(ch: char) -> bool {
     matches!(
         ch,
@@ -3115,6 +3482,57 @@ mod tests {
         assert_eq!(
             TypstExportAction::Pdfpc.to_export_format(144, &opts),
             ExportFormat::Pdfpc
+        );
+    }
+
+    #[test]
+    fn symbol_tile_geometry_scales_smoothly_for_option_a_option_b_and_fill_pct() {
+        let opt_a = compute_symbol_tile_geometry(64, true, 92);
+        assert_eq!(opt_a.tile_w, 64.0);
+        assert!(opt_a.tile_h >= 64.0);
+        assert!(opt_a.svg_w > 50.0 && opt_a.svg_w < opt_a.tile_w);
+        assert!(opt_a.svg_h > 40.0 && opt_a.svg_h < opt_a.tile_h);
+        assert!(opt_a.label_font_px >= 9.0 && opt_a.label_font_px <= 10.0);
+
+        let opt_b = compute_symbol_tile_geometry(64, false, 92);
+        assert_eq!(opt_b.tile_w, 64.0);
+        assert_eq!(opt_b.tile_h, 64.0);
+        assert!((opt_b.svg_w - opt_b.svg_h).abs() < 0.01);
+        // At 92% fill on a 64px square box (60px inner stage), glyph reaches ~55.2px.
+        assert!(opt_b.svg_w > opt_a.svg_h);
+        assert!((opt_b.svg_w - 55.2).abs() < 0.2);
+
+        // Changing fill percentage scales the SVG proportionally without changing tile box size.
+        let fill_80 = compute_symbol_tile_geometry(64, false, 80);
+        let fill_100 = compute_symbol_tile_geometry(64, false, 100);
+        assert_eq!(fill_80.tile_w, 64.0);
+        assert_eq!(fill_100.tile_w, 64.0);
+        assert!(fill_80.svg_w < opt_b.svg_w && opt_b.svg_w < fill_100.svg_w);
+        assert!(fill_100.svg_w <= 60.0);
+
+        // Min/max clamping guards extreme inputs.
+        let min_g = compute_symbol_tile_geometry(10, true, 10);
+        assert_eq!(min_g.tile_w, f32::from(TYPST_SYMBOL_BOX_SIZE_MIN));
+        let max_g = compute_symbol_tile_geometry(400, false, 200);
+        assert_eq!(max_g.tile_w, f32::from(TYPST_SYMBOL_BOX_SIZE_MAX));
+        assert_eq!(max_g.tile_h, f32::from(TYPST_SYMBOL_BOX_SIZE_MAX));
+
+        // Category section test IDs cover all 10 Tinymist symbol categories cleanly.
+        assert_eq!(
+            symbol_category_section_test_id("Greek"),
+            "symbol-section-greek"
+        );
+        assert_eq!(
+            symbol_category_section_test_id("Sets & Logic"),
+            "symbol-section-sets-logic"
+        );
+        assert_eq!(
+            symbol_category_section_test_id("Delimiters"),
+            "symbol-section-delimiters"
+        );
+        assert_eq!(
+            symbol_category_section_test_id("Accents"),
+            "symbol-section-accents"
         );
     }
 }

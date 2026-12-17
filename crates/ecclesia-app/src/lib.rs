@@ -1,6 +1,7 @@
 //! Ecclesia Editor root NSH application module (`dev.ecclesia.editor`).
 
 pub mod app_icon;
+pub mod privacy_shield;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use ecclesia_shell::{ShellLaunchConfig, root_shell_with_config};
 use ecclesia_ui::app_icons::{
     AppIconStyle, register_os_app_icon_applier, set_active_app_icon_quiet,
 };
+use ecclesia_ui::privacy::{register_os_privacy_applier, set_privacy_shield_quiet};
 use ecclesia_ui::theme::{Density, ThemeChoice, apply as apply_theme, tokens_for};
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::Root;
@@ -122,10 +124,28 @@ fn load_saved_global_app_icon_style() -> AppIconStyle {
         .unwrap_or(AppIconStyle::Icon01)
 }
 
+fn parse_saved_prevent_screen_capture(raw_json: &str) -> Option<bool> {
+    let parsed: nsh_core::JsonValue = raw_json.parse().ok()?;
+    parsed
+        .get("prevent_screen_capture")
+        .and_then(nsh_core::JsonValue::as_bool)
+}
+
+fn load_saved_global_prevent_screen_capture() -> bool {
+    ecclesia_shell::settings::UserSettings::global_file_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| parse_saved_prevent_screen_capture(&raw))
+        .unwrap_or(false)
+}
+
 fn init_startup_app_icon() {
     register_os_app_icon_applier(app_icon::apply_style_os_wide);
     let initial_style = load_saved_global_app_icon_style();
     set_active_app_icon_quiet(initial_style);
+
+    register_os_privacy_applier(privacy_shield::apply_screen_capture_protection);
+    let initial_privacy = load_saved_global_prevent_screen_capture();
+    set_privacy_shield_quiet(initial_privacy);
 }
 
 /// The app's UI set (`nsh.json` `"rust"`).
@@ -172,12 +192,14 @@ pub fn App() -> impl IntoElement {
             let mut attrs = WindowAttributes::default();
             attrs.title_bar = Some(bar);
             current_window().set(attrs);
-            // Stamp the active embedded RT_GROUP_ICON (1..=12, #01 default) onto the OS window
-            // (taskbar + Alt+Tab + system menu + titlebar) immediately and on the first painted frame.
+            // Stamp the active embedded RT_GROUP_ICON (1..=12, #01 default) and Privacy Shield
+            // display affinity onto the OS window immediately and on the first painted frame.
             app_icon::apply_process_window_icons();
+            let _ = privacy_shield::refresh_process_windows();
             spawn(async {
                 next_frame().await;
                 app_icon::apply_process_window_icons();
+                let _ = privacy_shield::refresh_process_windows();
             });
 
             view()
@@ -2097,11 +2119,11 @@ mod tests {
             .expect("GPU Minimap mounted beside editor");
         h.press_key("alt+shift+n")
             .expect("Alt+Shift+N hides minimap");
-        h.wait_for("GPU Minimap & Overview Ruler: OFF")
+        h.wait_for("Code Map (Minimap): Hidden")
             .expect("minimap OFF toast");
         h.press_key("alt+shift+n")
             .expect("Alt+Shift+N restores minimap");
-        h.wait_for("GPU Minimap & Overview Ruler: ON (Alt+Shift+N)")
+        h.wait_for("Code Map (Minimap): Shown (Alt+Shift+N)")
             .expect("minimap ON toast");
 
         // 2. Sticky Scroll toggle (`Alt+Shift+G`).
@@ -2349,6 +2371,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_saved_prevent_screen_capture_with_false_default_fallback() {
+        assert_eq!(
+            parse_saved_prevent_screen_capture(r#"{"prevent_screen_capture":true}"#),
+            Some(true)
+        );
+        assert_eq!(
+            parse_saved_prevent_screen_capture(r#"{"prevent_screen_capture":false}"#),
+            Some(false)
+        );
+        assert_eq!(
+            parse_saved_prevent_screen_capture(r#"{"dark_mode":true}"#),
+            None
+        );
+        assert_eq!(parse_saved_prevent_screen_capture("not valid json"), None);
+    }
+
+    #[test]
     fn app_icons_colorful_rail_packs_workspace_dropdown_resizable_settings_and_typst_svg_symbols_e2e()
      {
         let _guard = HEADLESS_TEST_GUARD
@@ -2356,7 +2395,11 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = TempWorkspace::new("icons_ws_settings_symbols_e2e");
         let paper = tmp.0.join("paper.typ");
-        std::fs::write(&paper, "= Euler\n$ alpha + beta = gamma $\n").expect("write paper.typ");
+        std::fs::write(
+            &paper,
+            "#let blue1 = rgb(\"#003366\")\n= Euler\n$ alpha + beta = gamma $\n",
+        )
+        .expect("write paper.typ");
 
         set_launch_config(ShellLaunchConfig {
             workspace_root: Some(tmp.0.clone()),
@@ -2369,6 +2412,51 @@ mod tests {
         let mut h = Headless::start(engine_cfg).expect("headless boot");
 
         h.wait_for("paper.typ").expect("paper.typ tab visible");
+
+        // 0. EcclesiaPDF Full Color Picker on `rgb("#003366")` via `Ctrl+Alt+C`:
+        //    verifies zero intrusive popup while placing caret, 2D ColorArea,
+        //    HEX/RGB/HSL/HSB tabs, Reset revert, preset swatch selection & live Apply!
+        h.press("= Euler").expect("focus paper.typ editor");
+        h.press_key("ctrl+home").expect("move caret to line 1");
+        h.press_key("end")
+            .expect("move caret onto rgb(\"#003366\")");
+        h.press_key("left")
+            .expect("place caret inside rgb(\"#003366\")");
+        h.wait_for_gone(
+            "id:typst-color-picker-popover",
+            std::time::Duration::from_millis(200),
+        )
+        .expect("caret navigation inside color literal must not trigger accidental popup");
+        h.press_key("ctrl+alt+c")
+            .expect("Ctrl+Alt+C opens EcclesiaPDF Full Color Picker");
+        h.wait_for("id:typst-color-picker-popover")
+            .expect("EcclesiaPDF color picker popover visible");
+        h.wait_for("id:color-picker-area")
+            .expect("2D Saturation x Brightness ColorArea rendered");
+        h.wait_for("id:color-picker-hex-input")
+            .expect("HEX color_field input rendered");
+        h.wait_for("HEX").expect("HEX space tab rendered");
+        h.wait_for("RGB").expect("RGB space tab rendered");
+        h.wait_for("HSL").expect("HSL space tab rendered");
+        h.wait_for("HSB").expect("HSB space tab rendered");
+        h.press("RGB").expect("switch to RGB space tab");
+        h.press("HEX").expect("switch back to HEX space tab");
+        h.press("Select Emerald (#10b981)")
+            .expect("select Emerald preset swatch");
+        h.wait_for("rgb(\"#10b981\")")
+            .expect("header preview updates live to rgb(\"#10b981\")");
+        h.press("Reset")
+            .expect("Reset restores original color rgb(\"#003366\")");
+        h.wait_for("rgb(\"#003366\")")
+            .expect("Reset reverts header preview to original literal");
+        h.press("Select Emerald (#10b981)")
+            .expect("re-select Emerald preset swatch");
+        h.press("Apply").expect("apply selected color");
+        h.wait_for_gone(
+            "id:typst-color-picker-popover",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("color picker closes cleanly after Apply");
 
         // 1. EcclesiaPDF-style Workspace Dropdown: click switcher, verify header + rows + New Workspace.
         h.press("id:workspace-switcher-btn")
@@ -2410,11 +2498,13 @@ mod tests {
         h.wait_for("id:rail-icon-pack-studio_duotone")
             .expect("Design 1 Colorful Studio Duotone card visible");
         h.wait_for("id:rail-icon-pack-precision_blueprint")
-            .expect("Design 2 Neon Prism Line-Art card visible");
+            .expect("Design 2 Electric Sapphire Layered 3D card visible");
         h.wait_for("id:rail-icon-pack-sculpted_glyphs")
             .expect("Design 3 Vivid Gradient Squircle Tiles card visible");
-        h.press("id:rail-icon-pack-sculpted_glyphs")
-            .expect("select Design 3 Vivid Gradient Squircle Tiles");
+        h.wait_for("id:rail-icon-pack-classic_tactile")
+            .expect("Design 4 Classic Tactile Desktop card visible");
+        h.press("id:rail-icon-pack-classic_tactile")
+            .expect("select Design 4 Classic Tactile Desktop");
 
         // Enable "Sync Icon Colors with Active Theme" and switch theme to Dracula.
         h.wait_for("Sync Icon Colors with Active Theme")
@@ -2432,12 +2522,83 @@ mod tests {
         assert_eq!(saved.parsed_app_icon_style(), AppIconStyle::Icon08);
         assert_eq!(
             saved.parsed_rail_icon_pack(),
-            ecclesia_ui::rail_icons::RailIconPack::SculptedGlyphs
+            ecclesia_ui::rail_icons::RailIconPack::ClassicTactileAero
         );
         assert!(saved.sync_icons_with_theme);
+
+        // 2b. Privacy Shield (Prevent Screenshots & Screen Recording) in Startup & Privacy:
+        let prev_privacy = ecclesia_ui::privacy::is_privacy_shield_active();
+        h.press("Settings Category: Startup & Privacy")
+            .expect("open Startup & Privacy settings category");
+        h.wait_for("Prevent Screenshots & Screen Recording (Privacy Shield)")
+            .expect("Privacy Shield setting row visible");
+        h.press("id:privacy-shield-toggle")
+            .expect("enable Privacy Shield in Settings");
+        assert!(
+            ecclesia_ui::privacy::is_privacy_shield_active(),
+            "enabling Privacy Shield must activate OS capture protection immediately"
+        );
+        h.wait_for("Privacy Shield: ON")
+            .expect("Privacy Shield: ON badge visible in Startup & Privacy header");
+        assert!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).prevent_screen_capture,
+            "Privacy Shield preference must persist to settings.json"
+        );
+
         ecclesia_ui::icons::set_icons_follow_theme(false);
         ecclesia_ui::app_icons::set_active_app_icon_quiet(prev_active);
         h.press_key("escape").expect("Escape closes Settings");
+
+        // Status bar Privacy Shield pill + Ctrl+Shift+Alt+P instant toggle off/on/off:
+        h.wait_for("id:status-privacy-shield-pill")
+            .expect("active Privacy Shield status bar pill visible while protection is ON");
+        h.press("id:status-privacy-shield-pill")
+            .expect("clicking status bar Privacy Shield pill disables protection");
+        assert!(
+            !ecclesia_ui::privacy::is_privacy_shield_active(),
+            "clicking Privacy Shield pill must disable protection immediately"
+        );
+        h.wait_for_gone(
+            "id:status-privacy-shield-pill",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("Privacy Shield status bar pill hides when disabled");
+        h.press_key("ctrl+shift+alt+p")
+            .expect("Ctrl+Shift+Alt+P re-enables Privacy Shield");
+        h.wait_for("id:status-privacy-shield-pill")
+            .expect("Privacy Shield pill reappears on Ctrl+Shift+Alt+P");
+        assert!(ecclesia_ui::privacy::is_privacy_shield_active());
+        h.press_key("ctrl+shift+alt+p")
+            .expect("Ctrl+Shift+Alt+P disables Privacy Shield cleanly");
+        h.wait_for_gone(
+            "id:status-privacy-shield-pill",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("Privacy Shield pill dismissed cleanly");
+        assert!(!ecclesia_shell::settings::UserSettings::load(&tmp.0).prevent_screen_capture);
+        ecclesia_ui::privacy::set_privacy_shield_quiet(prev_privacy);
+
+        // Live Titlebar App Icon Badge + Document Right-Click Hide / Show Code Map.
+        h.wait_for("id:titlebar-app-icon-badge")
+            .expect("live App Icon badge visible in top-left titlebar");
+        h.wait_for("id:editor-minimap")
+            .expect("Code Map (minimap) visible by default");
+        h.press_key("shift+f10")
+            .expect("open document right-click context menu");
+        h.wait_for("Hide Code Map")
+            .expect("Hide Code Map option visible in document right-click menu");
+        h.press("id:ctx-toggle-codemap")
+            .expect("click Hide Code Map in document right-click menu");
+        h.wait_for_gone("id:editor-minimap", std::time::Duration::from_millis(500))
+            .expect("clicking Hide Code Map must hide the Code Map immediately");
+        h.press_key("shift+f10")
+            .expect("reopen document right-click context menu while Code Map is hidden");
+        h.wait_for("Show Code Map")
+            .expect("Show Code Map option visible when Code Map is hidden");
+        h.press("id:ctx-toggle-codemap")
+            .expect("click Show Code Map in document right-click menu");
+        h.wait_for("id:editor-minimap")
+            .expect("clicking Show Code Map must restore the Code Map immediately");
 
         // 3. Typst Studio Symbol Picker: authentic Typst SVG math glyphs & collision-free compact labels.
         h.press("Typst Studio").expect("open Typst Studio panel");
@@ -2445,5 +2606,251 @@ mod tests {
         h.wait_for("alpha").expect("alpha symbol tile visible");
         h.wait_for("arr.lr.dbl")
             .expect("collision-free compact arrow label rendered instead of ambiguous arrow....");
+    }
+
+    #[test]
+    fn typst_symbol_box_zoom_option_a_b_fill_pct_and_category_sections_e2e() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("typst_symbol_box_zoom_e2e");
+        let paper = tmp.0.join("symbols_test.typ");
+        std::fs::write(&paper, "= Symbols\n\n$ alpha + beta $\n").expect("write paper.typ");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![paper],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1440.0), px(900.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("symbols_test.typ").expect("tab mounted");
+
+        // 0. Establish a known 100% baseline for global zoom before focusing Typst Studio.
+        h.press_key("ctrl+0")
+            .expect("Ctrl+0 sets global zoom baseline to 100%");
+        h.wait_for("100%").expect("baseline global zoom 100%");
+
+        // 1. Open Typst Studio -> Symbols ("All" tab) and verify stacked Tinymist-style
+        //    subcategory section headers + default Option A ("Names: ON") + default Box 64px.
+        h.press("Typst Studio").expect("open Typst Studio sidebar");
+        h.press("Symbols").expect("open Symbols tab");
+        h.wait_for("Box 64px")
+            .expect("default 64px symbol box indicator");
+        h.wait_for("Names: ON")
+            .expect("default Option A Names: ON pill");
+        h.wait_for("id:symbol-section-greek")
+            .expect("Greek subcategory section heading under All");
+        h.wait_for("id:symbol-section-operators")
+            .expect("Operators subcategory section heading under All");
+        h.wait_for("id:symbol-section-delimiters")
+            .expect("Delimiters subcategory section heading under All");
+        h.wait_for("id:symbol-section-accents")
+            .expect("Accents subcategory section heading under All");
+        h.wait_for("alpha")
+            .expect("alpha label visible in Option A");
+        h.wait_for("arr.lr.dbl")
+            .expect("compact arrow label visible");
+
+        let initial_tile = h
+            .screen()
+            .layout("id:symbol-tile-alpha")
+            .expect("query initial alpha tile layout")
+            .expect("alpha tile has bounds");
+        assert!(
+            (initial_tile.bounds.size.width.0 - 64.0).abs() < 1.0,
+            "expected initial symbol tile width ~64px, got {}",
+            initial_tile.bounds.size.width.0
+        );
+
+        // 2. Hovering inside the left Symbols pane routes Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0
+        //    exclusively to symbol box sizing without changing global preview zoom or toolbar icons.
+        h.hover("id:symbol-tile-alpha")
+            .expect("hover over symbol tile in left Symbols panel");
+        h.press_key("ctrl+=")
+            .expect("Ctrl+= expands symbol boxes while hovered");
+        h.wait_for("Box 70px")
+            .expect("symbol boxes expanded to 70px");
+        h.wait_for("100%")
+            .expect("global preview zoom stayed at 100%");
+        h.wait_for("20px")
+            .expect("toolbar icon size stayed at 20px");
+        let grown_tile = h
+            .screen()
+            .layout("id:symbol-tile-alpha")
+            .expect("query grown alpha tile layout")
+            .expect("grown alpha tile has bounds");
+        assert!(
+            (grown_tile.bounds.size.width.0 - 70.0).abs() < 1.0,
+            "expected grown symbol tile width ~70px, got {}",
+            grown_tile.bounds.size.width.0
+        );
+
+        h.press_key("ctrl+shift+=")
+            .expect("Ctrl++ expands symbol boxes further");
+        h.wait_for("Box 76px")
+            .expect("symbol boxes expanded to 76px");
+        h.press_key("ctrl+-")
+            .expect("Ctrl+- shrinks symbol boxes while hovered");
+        h.wait_for("Box 70px")
+            .expect("symbol boxes shrunk back to 70px");
+        h.press_key("ctrl+0")
+            .expect("Ctrl+0 resets symbol boxes while hovered");
+        h.wait_for("Box 64px").expect("symbol boxes reset to 64px");
+
+        // 3. Ctrl + Mouse Wheel expands symbol boxes smoothly without scrolling vertically,
+        //    and persists to `.ecclesia/settings.json` after the ~300ms debounce settles.
+        let pre_wheel_y = h
+            .screen()
+            .layout("id:symbol-tile-alpha")
+            .expect("query pre-wheel alpha tile layout")
+            .expect("pre-wheel alpha tile has bounds")
+            .bounds
+            .origin
+            .y
+            .0;
+        h.hold_keys("ctrl", true).expect("hold Ctrl for wheel zoom");
+        h.wheel(
+            "id:symbol-tile-alpha",
+            nsh_core::geometry::point(px(0.0), px(-30.0)),
+        )
+        .expect("Ctrl+Wheel up step 1");
+        h.wait_for("Box 70px")
+            .expect("Ctrl+Wheel expanded boxes to 70px");
+        h.wheel(
+            "id:symbol-tile-alpha",
+            nsh_core::geometry::point(px(0.0), px(-30.0)),
+        )
+        .expect("Ctrl+Wheel up step 2");
+        h.wait_for("Box 76px")
+            .expect("Ctrl+Wheel expanded boxes to 76px");
+        h.hold_keys("ctrl", false)
+            .expect("release Ctrl after wheel zoom");
+        let post_wheel_y = h
+            .screen()
+            .layout("id:symbol-tile-alpha")
+            .expect("query post-wheel alpha tile layout")
+            .expect("post-wheel alpha tile has bounds")
+            .bounds
+            .origin
+            .y
+            .0;
+        assert!(
+            (post_wheel_y - pre_wheel_y).abs() < 2.0,
+            "Ctrl+Wheel must zoom symbol boxes without scrolling vertically (y drifted from {pre_wheel_y} to {post_wheel_y})"
+        );
+
+        // Wait for the 300ms debounced background persistence to flush to workspace settings.
+        h.wait(std::time::Duration::from_millis(450))
+            .expect("wait for debounced symbol box persistence");
+        let persisted_after_wheel = ecclesia_shell::settings::UserSettings::load(&tmp.0);
+        assert_eq!(
+            persisted_after_wheel.typst_symbol_box_size_px, 76,
+            "debounced persistence must save updated symbol box size 76px"
+        );
+
+        // 4. Moving hover outside the Symbols pane restores global Ctrl+= / Ctrl+0 zoom behavior.
+        h.hover("Explorer")
+            .expect("move pointer away from Symbols drawer onto rail");
+        h.press_key("ctrl+=")
+            .expect("Ctrl+= outside Symbols zooms globally");
+        h.wait_for("115%").expect("global zoom increased to 115%");
+        h.wait_for("Box 76px")
+            .expect("symbol boxes unchanged during global zoom");
+        h.press_key("ctrl+0")
+            .expect("Ctrl+0 outside Symbols resets global zoom");
+        h.wait_for("Zoom reset: 100% (13.0pt)")
+            .expect("global zoom reset cleanly");
+        h.wait_for("Box 76px")
+            .expect("symbol boxes still 76px after global zoom reset");
+
+        // 4b. Focusing the Symbols search input routes Ctrl+= / Ctrl+- to symbol boxes even while
+        //     the mouse pointer remains hovered outside the sidebar.
+        h.type_text("Search all 340 Typst & math symbols...", "alp")
+            .expect("type in Symbols search input to focus it");
+        h.press_key("ctrl+=")
+            .expect("Ctrl+= expands symbol boxes while Symbols search input is focused");
+        h.wait_for("Box 82px")
+            .expect("focused Symbols search routes Ctrl+= to symbol boxes (82px)");
+        h.press_key("ctrl+-")
+            .expect("Ctrl+- shrinks symbol boxes while Symbols search input is focused");
+        h.wait_for("Box 76px")
+            .expect("focused Symbols search routes Ctrl+- back to 76px");
+        h.wait_for("100%")
+            .expect("global zoom remained 100% while Symbols search had focus");
+        h.press("Filter symbols by All")
+            .expect("click All pill to clear search and return to grouped All view");
+        h.wait_for("340 symbols")
+            .expect("full 340-symbol catalog restored after clearing search");
+
+        // 5. Option A <-> Option B live toggle ("Names: ON" -> "Names: OFF") hides compact labels
+        //    and turns tiles into crisp square boxes, persisted immediately.
+        h.press("id:typst-symbol-names-toggle")
+            .expect("toggle Names OFF (Option B)");
+        h.wait_for("Names: OFF")
+            .expect("Option B pill shows Names: OFF");
+        let texts_opt_b = h.screen().texts();
+        assert!(
+            !texts_opt_b
+                .iter()
+                .any(|&t| t == "alpha" || t == "arr.lr.dbl"),
+            "compact symbol labels must be hidden in Option B"
+        );
+        let square_tile = h
+            .screen()
+            .layout("id:symbol-tile-alpha")
+            .expect("query square Option B alpha tile layout")
+            .expect("Option B alpha tile has bounds");
+        assert!(
+            (square_tile.bounds.size.width.0 - 76.0).abs() < 1.0
+                && (square_tile.bounds.size.height.0 - 76.0).abs() < 1.0,
+            "Option B tile must be a crisp 76x76 square, got {}x{}",
+            square_tile.bounds.size.width.0,
+            square_tile.bounds.size.height.0
+        );
+        assert!(
+            !ecclesia_shell::settings::UserSettings::load(&tmp.0).typst_symbol_show_names,
+            "Names OFF preference must persist to workspace settings"
+        );
+
+        // 6. Settings -> Typst & Preview exposes both "Show Symbol Names in Typst Studio" and
+        //    configurable "Symbol Box Fill (%)" (default 92%) with live persistence.
+        h.press_key("ctrl+,").expect("open Settings modal");
+        h.wait_for("Show Symbol Names in Typst Studio")
+            .expect("Show Symbol Names setting visible");
+        h.wait_for("Symbol Box Fill (%)")
+            .expect("Symbol Box Fill (%) setting visible");
+        h.wait_for("92%")
+            .expect("default 92% Symbol Box Fill visible");
+
+        h.press("id:setting-typst-symbol-names")
+            .expect("re-enable Show Symbol Names from Settings");
+        assert!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).typst_symbol_show_names,
+            "Show Symbol Names ON must persist from Settings"
+        );
+
+        h.press("id:setting-typst-symbol-fill-80")
+            .expect("set Symbol Box Fill to 80%");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).typst_symbol_fill_pct,
+            80,
+            "80% Symbol Box Fill must persist from Settings"
+        );
+        h.press("id:setting-typst-symbol-fill-92")
+            .expect("restore Symbol Box Fill to 92%");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).typst_symbol_fill_pct,
+            92,
+            "92% Symbol Box Fill must persist from Settings"
+        );
+
+        h.press_key("escape").expect("close Settings modal");
+        h.wait_for("Names: ON")
+            .expect("Typst Studio toggle synced back to Names: ON");
+        h.wait_for("alpha")
+            .expect("alpha compact label restored after re-enabling Names in Settings");
     }
 }

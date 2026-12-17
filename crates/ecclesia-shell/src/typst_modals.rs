@@ -21,8 +21,7 @@ use std::path::{Path, PathBuf};
 
 use ecclesia_typst::{
     ExportFormat, ExportOptions, LspCodeAction, LspColorInfo, LspHoverInfo, LspSignatureHelp,
-    format_typst_color_literal, generate_typst_matrix_snippet, read_png_dimensions,
-    read_svg_dimensions_pt,
+    generate_typst_matrix_snippet, read_png_dimensions, read_svg_dimensions_pt,
 };
 use ecclesia_ui::controls::{
     ButtonVariant, action_button, close_action_button, close_x_button, keycap, pill_badge,
@@ -2532,7 +2531,7 @@ const COLOR_PICKER_SWATCHES: [(&str, u8, u8, u8); 24] = [
 ];
 
 /// Reactive state backing [`color_picker_popover_view`].
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColorPickerState {
     /// Whether the interactive color picker popover is currently open.
     pub open: bool,
@@ -2544,28 +2543,70 @@ pub struct ColorPickerState {
     pub byte_start: usize,
     /// Exclusive UTF-8 byte offset of the color literal in the active buffer.
     pub byte_end: usize,
-    /// Original Typst literal text (e.g. `rgb("#2563eb")` or `oklch(62%, 0.19, 255deg)`).
+    /// Original color literal text (e.g. `rgb("#003366")`, `#003366`, `oklch(62%, 0.19, 255deg)`).
     pub original_literal: String,
-    /// Original RGB triple shown for comparison.
+    /// Original RGBA channels shown for before/after comparison.
     pub orig_rgb: (u8, u8, u8),
-    /// Currently selected RGB channels.
+    /// Original alpha channel (`0..=255`).
+    pub orig_a: u8,
+    /// Red channel (`0..=255`).
     pub r: u8,
     /// Green channel (`0..=255`).
     pub g: u8,
     /// Blue channel (`0..=255`).
     pub b: u8,
-    /// Editable `#rrggbb` hex input string.
+    /// Alpha channel (`0..=255`, default `255` opaque).
+    pub a: u8,
+    /// Editable `#rrggbb` hex string synchronized with `(r, g, b)`.
     pub hex_input: String,
 }
 
+impl Default for ColorPickerState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            x: 0.0,
+            y: 0.0,
+            byte_start: 0,
+            byte_end: 0,
+            original_literal: String::new(),
+            orig_rgb: (0, 0, 0),
+            orig_a: 255,
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+            hex_input: "#000000".to_owned(),
+        }
+    }
+}
+
 impl ColorPickerState {
-    /// Returns the formatted Typst color literal preserving the original syntax style.
+    /// Returns the formatted color literal preserving the original Typst or CSS/code syntax style.
     #[must_use]
     pub fn formatted_literal(&self) -> String {
-        format_typst_color_literal(&self.original_literal, self.r, self.g, self.b)
+        crate::pigments::format_universal_color_literal(
+            &self.original_literal,
+            self.r,
+            self.g,
+            self.b,
+            self.a,
+        )
     }
 
-    /// Parses `#rrggbb` or `rrggbb` and updates `r`, `g`, `b` when valid.
+    /// Returns the active selected color as NSH [`Hsla`] for `nsh_full_picker`.
+    #[must_use]
+    pub fn hsla(&self) -> Hsla {
+        crate::color_picker_ui::hsla_from_rgba8(self.r, self.g, self.b, self.a)
+    }
+
+    /// Updates `(r, g, b, a)` and `hex_input` from an NSH [`Hsla`] picker change event.
+    pub fn set_hsla(&mut self, next: Hsla) {
+        let (r, g, b, a) = crate::color_picker_ui::rgba8_from_hsla(next);
+        self.set_rgba(r, g, b, a);
+    }
+
+    /// Parses `#rrggbb` or `rrggbb` (or 8-digit `#rrggbbaa`) and updates channels when valid.
     pub fn apply_hex_text(&mut self, raw: &str) {
         self.hex_input = raw.to_owned();
         let trimmed = raw.trim().trim_start_matches('#');
@@ -2579,20 +2620,44 @@ impl ColorPickerState {
             self.r = r;
             self.g = g;
             self.b = b;
+        } else if trimmed.len() == 8
+            && let (Ok(r), Ok(g), Ok(b), Ok(a)) = (
+                u8::from_str_radix(&trimmed[0..2], 16),
+                u8::from_str_radix(&trimmed[2..4], 16),
+                u8::from_str_radix(&trimmed[4..6], 16),
+                u8::from_str_radix(&trimmed[6..8], 16),
+            )
+        {
+            self.r = r;
+            self.g = g;
+            self.b = b;
+            self.a = a;
         }
     }
 
-    /// Sets `(r, g, b)` and synchronizes `hex_input`.
+    /// Sets opaque `(r, g, b)` and synchronizes `hex_input`.
     pub fn set_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.set_rgba(r, g, b, self.a);
+    }
+
+    /// Sets `(r, g, b, a)` and synchronizes `hex_input`.
+    pub fn set_rgba(&mut self, r: u8, g: u8, b: u8, a: u8) {
         self.r = r;
         self.g = g;
         self.b = b;
-        self.hex_input = format!("#{r:02x}{g:02x}{b:02x}");
+        self.a = a;
+        self.hex_input = if a == u8::MAX {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        };
     }
 }
 
-/// Interactive Typst color picker popover editing `rgb(...)`, `luma(...)`, and `oklch(...)`
-/// literals in-place with curated swatches, RGB channel steppers, and live hex editing.
+/// Interactive `EcclesiaPDF`-style Full NSH Color Picker popover editing Typst (`rgb`, `luma`,
+/// `oklch`) and universal (`#hex`, `rgb`, `rgba`, `hsl`, `hsla`) color literals in-place with a
+/// 2D Saturation x Brightness area, rainbow Hue slider, checkerboard Alpha slider,
+/// `HEX | RGB | HSL | HSB` mode tabs, direct channel inputs, and curated preset swatches.
 pub(crate) fn color_picker_popover_view(
     state: Signal<ColorPickerState>,
     on_apply: impl Fn(usize, usize, String) + Copy + 'static,
@@ -2600,8 +2665,8 @@ pub(crate) fn color_picker_popover_view(
 ) -> impl IntoElement {
     bind_escape_close(on_close);
     let snap = state.get_untracked();
-    let left_x = snap.x.clamp(24.0, 760.0);
-    let top_y = snap.y.clamp(56.0, 340.0);
+    let left_x = snap.x.clamp(24.0, 960.0);
+    let top_y = snap.y.clamp(48.0, 260.0);
 
     let commit = move || {
         let (bs, be, replacement) =
@@ -2609,88 +2674,51 @@ pub(crate) fn color_picker_popover_view(
         on_apply(bs, be, replacement);
     };
 
-    let mut palette_rows = view().flex_col().gap(px(4.0));
-    for chunk in COLOR_PICKER_SWATCHES.chunks(8) {
-        let mut row = view().flex_row().gap(px(4.0));
-        for &(name, r, g, b) in chunk {
-            let swatch_rgba = Rgba {
-                r: f32::from(r) / 255.0,
-                g: f32::from(g) / 255.0,
-                b: f32::from(b) / 255.0,
-                a: 1.0,
-            };
-            row = row.child(
-                button()
-                    .accessibility_label(format!("Select {name} (#{r:02x}{g:02x}{b:02x})"))
-                    .on_press(move || {
-                        state.update(|s| s.set_rgb(r, g, b));
-                    })
-                    .w(px(30.0))
-                    .h(px(22.0))
-                    .rounded(px(4.0))
-                    .bg(swatch_rgba)
-                    .border_1()
-                    .border_color(move || theme().border)
-                    .hover(|s| s.opacity(0.85)),
-            );
+    let preset_swatches = move || {
+        let mut grid = view().flex_col().gap(px(4.0)).pt(px(2.0));
+        for chunk in COLOR_PICKER_SWATCHES.chunks(8) {
+            let mut row = view().flex_row().gap(px(4.0));
+            for &(name, r, g, b) in chunk {
+                let swatch_hsla = crate::color_picker_ui::hsla_from_rgba8(r, g, b, 255);
+                let is_selected = move || state.with(|s| s.r == r && s.g == g && s.b == b);
+                row = row.child(
+                    button()
+                        .accessibility_label(format!("Select {name} (#{r:02x}{g:02x}{b:02x})"))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            state.update(|s| s.set_rgba(r, g, b, 255));
+                        })
+                        .flex_1()
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .bg(swatch_hsla)
+                        .border_1()
+                        .border_color(move || {
+                            if is_selected() {
+                                theme().primary
+                            } else {
+                                theme().border
+                            }
+                        })
+                        .hover(|s| s.opacity(0.86)),
+                );
+            }
+            grid = grid.child(row);
         }
-        palette_rows = palette_rows.child(row);
-    }
-
-    let channel_row = move |label: &'static str, channel_idx: u8| {
-        let get_val = move || {
-            state.with(|s| match channel_idx {
-                0 => s.r,
-                1 => s.g,
-                _ => s.b,
-            })
-        };
-        let nudge = move |delta: i16| {
-            state.update(|s| {
-                let cur = match channel_idx {
-                    0 => s.r,
-                    1 => s.g,
-                    _ => s.b,
-                };
-                let next = (i16::from(cur) + delta).clamp(0, 255) as u8;
-                match channel_idx {
-                    0 => s.set_rgb(next, s.g, s.b),
-                    1 => s.set_rgb(s.r, next, s.b),
-                    _ => s.set_rgb(s.r, s.g, next),
-                }
-            });
-        };
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                text(label)
-                    .w(px(16.0))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(stepper_button("-16", "Decrease channel by 16", move || {
-                nudge(-16);
-            }))
-            .child(stepper_button("-", "Decrease channel by 1", move || {
-                nudge(-1);
-            }))
-            .child(
-                text(move || format!("{:3}", get_val()))
-                    .w(px(34.0))
-                    .text_xs()
-                    .font_family(DEFAULT_CODE_FONT_STACK)
-                    .text_color(move || theme().foreground),
-            )
-            .child(stepper_button("+", "Increase channel by 1", move || {
-                nudge(1);
-            }))
-            .child(stepper_button("+16", "Increase channel by 16", move || {
-                nudge(16);
-            }))
+        grid.into_element()
     };
+
+    let picker_body = crate::color_picker_ui::nsh_full_picker(
+        crate::color_picker_ui::FullPickerConfig {
+            area_height: 136.0,
+            show_alpha: true,
+        },
+        move || state.with(ColorPickerState::hsla),
+        move |next_hsla| {
+            state.update(|s| s.set_hsla(next_hsla));
+        },
+        preset_swatches,
+    );
 
     view()
         .test_id("typst-color-picker-popover")
@@ -2705,14 +2733,16 @@ pub(crate) fn color_picker_popover_view(
                 .absolute()
                 .left(px(left_x))
                 .top(px(top_y))
-                .w(px(304.0))
+                .w(px(332.0))
                 .p_3()
-                .gap_2()
+                .gap_2p5()
                 .rounded(px(12.0))
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
+                .shadow_lg()
                 .flex_col()
+                // Header: before/after swatch chip + live formatted literal preview + Esc
                 .child(
                     view()
                         .flex_row()
@@ -2720,19 +2750,27 @@ pub(crate) fn color_picker_popover_view(
                         .gap_2()
                         .child(
                             view()
-                                .w(px(28.0))
-                                .h(px(20.0))
-                                .rounded(px(4.0))
+                                .flex_row()
+                                .overflow_hidden()
+                                .rounded(px(5.0))
                                 .border_1()
                                 .border_color(move || theme().border)
-                                .bg(move || {
-                                    state.with(|s| Rgba {
-                                        r: f32::from(s.r) / 255.0,
-                                        g: f32::from(s.g) / 255.0,
-                                        b: f32::from(s.b) / 255.0,
-                                        a: 1.0,
+                                .child(view().w(px(16.0)).h(px(20.0)).bg(move || {
+                                    state.with(|s| {
+                                        crate::color_picker_ui::hsla_from_rgba8(
+                                            s.orig_rgb.0,
+                                            s.orig_rgb.1,
+                                            s.orig_rgb.2,
+                                            s.orig_a,
+                                        )
                                     })
-                                }),
+                                }))
+                                .child(
+                                    view()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .bg(move || state.with(ColorPickerState::hsla)),
+                                ),
                         )
                         .child(
                             text(move || state.with(ColorPickerState::formatted_literal))
@@ -2740,52 +2778,43 @@ pub(crate) fn color_picker_popover_view(
                                 .font_family(DEFAULT_CODE_FONT_STACK)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().foreground)
+                                .truncate()
                                 .flex_1(),
-                        ),
-                )
-                .child(palette_rows)
-                .child(channel_row("R", 0))
-                .child(channel_row("G", 1))
-                .child(channel_row("B", 2))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text("Hex")
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
                         )
                         .child(
-                            input()
-                                .test_id("color-picker-hex-input")
-                                .value(move || state.with(|s| s.hex_input.clone()))
-                                .on_change(move |v: &str| {
-                                    state.update(|s| s.apply_hex_text(v));
+                            button()
+                                .accessibility_label("Revert to original color")
+                                .cursor(Cursor::Pointer)
+                                .on_press(move || {
+                                    state.update(|s| {
+                                        let (r, g, b) = s.orig_rgb;
+                                        let a = s.orig_a;
+                                        s.set_rgba(r, g, b, a);
+                                    });
                                 })
-                                .on_submit(move |_: &str| commit())
-                                .placeholder("#2563eb")
-                                .placeholder_color(|| color(theme().muted_foreground))
-                                .caret_color(|| color(theme().primary))
-                                .flex_1()
-                                .h(px(26.0))
-                                .px(px(8.0))
-                                .rounded(px(5.0))
-                                .bg(move || theme().background)
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .text_xs()
-                                .font_family(DEFAULT_CODE_FONT_STACK)
-                                .text_color(move || theme().foreground),
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(
+                                    text("Reset")
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
                         ),
                 )
+                // Full EcclesiaPDF NSH Color Picker (2D ColorArea + Hue + Alpha + HEX/RGB/HSL/HSB + Presets)
+                .child(picker_body)
+                // Footer: Cancel + Apply
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .justify_end()
                         .gap_2()
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(move || theme().border)
                         .child(close_action_button("Cancel", "Cancel (Esc)", on_close))
                         .child(action_button("Apply", ButtonVariant::Primary, commit)),
                 ),

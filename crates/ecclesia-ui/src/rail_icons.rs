@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Three razor-sharp, vivid, high-clarity colorful vector SVG icon packs for Ecclesia Editor's
+//! Four razor-sharp, vivid, high-clarity colorful vector SVG icon packs for Ecclesia Editor's
 //! Left Activity Rail:
 //!
 //! 1. [`RailIconPack::StudioDuotone`] (`"studio_duotone"`, Default): **Design 1: Vivid Multi-Color Layered 3D**
@@ -13,10 +13,13 @@
 //! 3. [`RailIconPack::SculptedGlyphs`] (`"sculpted_glyphs"`): **Design 3: Vivid Gradient Squircle Tiles**
 //!    pairing rich two-stop vertical `<linearGradient>` rounded squircle tiles (`rx="5"`) with a
 //!    single large, ultra-crisp `#FFFFFF` foreground glyph (macOS / iOS Settings badge style).
+//! 4. [`RailIconPack::ClassicTactileAero`] (`"classic_tactile"`): **Design 4: Classic Tactile Desktop (Aero / Silk)**
+//!    crafted in the classic Windows Aero / Silk / XYplorer desktop toolbar tradition with crisp
+//!    `1px` dark material contours, multi-stop gradients, golden-manila folders, dog-eared paper
+//!    sheets, walnut clipboards, brushed-steel gears, and glossy cyan LCD glass.
 //!
-//! Every icon across all three packs avoids thin wireframe clutter, uses solid geometric slabs
-//! with pure `#FFFFFF` foreground marks for crisp contrast on both Dark (`#14151A`) and Light
-//! (`#F5F7FA`) activity rails, and undergoes `84%` optical `viewBox` normalization.
+//! Every icon across all four packs renders crisply on both Dark (`#14151A`) and Light
+//! (`#F5F7FA`) activity rails and undergoes `84%` optical `viewBox` normalization.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,18 +60,22 @@ pub enum RailIconPack {
     PrecisionBlueprint,
     /// Design 3: Rich gradient rounded squircle tiles (`rx=5`) with bold `#FFFFFF` vector symbols.
     SculptedGlyphs,
+    /// Design 4: Classic tactile desktop toolbar icons (Aero / Silk / XYplorer style) with crisp
+    /// `1px` material contours, multi-stop gradients, paper/wood/metal/glass textures, and sub-badges.
+    ClassicTactileAero,
 }
 
 impl RailIconPack {
-    /// All 3 selectable left-rail icon designs in Settings & preview order.
-    pub const ALL: [Self; 3] = [
+    /// All 4 selectable left-rail icon designs in Settings & preview order.
+    pub const ALL: [Self; 4] = [
         Self::StudioDuotone,
         Self::PrecisionBlueprint,
         Self::SculptedGlyphs,
+        Self::ClassicTactileAero,
     ];
 
     /// Total number of selectable rail icon packs.
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 4;
 
     /// Dense 0-based index (`0..Self::COUNT`).
     #[must_use]
@@ -77,6 +84,7 @@ impl RailIconPack {
             Self::StudioDuotone => 0,
             Self::PrecisionBlueprint => 1,
             Self::SculptedGlyphs => 2,
+            Self::ClassicTactileAero => 3,
         }
     }
 
@@ -87,10 +95,11 @@ impl RailIconPack {
             Self::StudioDuotone => "studio_duotone",
             Self::PrecisionBlueprint => "precision_blueprint",
             Self::SculptedGlyphs => "sculpted_glyphs",
+            Self::ClassicTactileAero => "classic_tactile",
         }
     }
 
-    /// Parses a persisted pack identifier (accepting numbers `"1".."3"` and slug aliases).
+    /// Parses a persisted pack identifier (accepting numbers `"1".."4"` and slug aliases).
     #[must_use]
     pub fn from_id(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -106,6 +115,8 @@ impl RailIconPack {
             | "line" => Some(Self::PrecisionBlueprint),
             "3" | "03" | "sculpted_glyphs" | "sculpted-glyphs" | "sculpted" | "tiles"
             | "gradient" | "solid" => Some(Self::SculptedGlyphs),
+            "4" | "04" | "classic_tactile" | "classic-tactile" | "aero" | "silk" | "tactile"
+            | "classic" => Some(Self::ClassicTactileAero),
             _ => None,
         }
     }
@@ -117,6 +128,7 @@ impl RailIconPack {
             Self::StudioDuotone => "Design 1: Vivid Multi-Color Layered 3D",
             Self::PrecisionBlueprint => "Design 2: Electric Sapphire Layered 3D",
             Self::SculptedGlyphs => "Design 3: Vivid Gradient Squircle Tiles",
+            Self::ClassicTactileAero => "Design 4: Classic Tactile Desktop (Aero / Silk)",
         }
     }
 
@@ -132,6 +144,9 @@ impl RailIconPack {
             }
             Self::SculptedGlyphs => {
                 "Rounded vivid gradient squircle badges with bold pure-white symbols (macOS / iOS style)"
+            }
+            Self::ClassicTactileAero => {
+                "Crisp 1px dark material borders, glossy Aero gradients, golden folders, paper sheets & LCD glass"
             }
         }
     }
@@ -231,6 +246,7 @@ impl RailIcon {
             RailIconPack::StudioDuotone => self.vivid_multicolor_3d_body(),
             RailIconPack::PrecisionBlueprint => self.sapphire_3d_body(),
             RailIconPack::SculptedGlyphs => self.gradient_tile_body(),
+            RailIconPack::ClassicTactileAero => self.classic_tactile_body(),
         }
     }
 
@@ -356,6 +372,49 @@ impl RailIcon {
             }
             Self::Settings => {
                 r##"<defs><linearGradient id="gt" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#0369A1"/></linearGradient></defs><rect x="2.4" y="2.4" width="19.2" height="19.2" rx="5.2" fill="url(#gt)"/><line x1="6.8" y1="8.6" x2="17.2" y2="8.6" stroke="#BAE6FD" stroke-width="2"/><circle cx="10" cy="8.6" r="1.9" fill="#FFFFFF"/><line x1="6.8" y1="12.2" x2="17.2" y2="12.2" stroke="#BAE6FD" stroke-width="2"/><circle cx="14.4" cy="12.2" r="1.9" fill="#FFFFFF"/><line x1="6.8" y1="15.8" x2="17.2" y2="15.8" stroke="#BAE6FD" stroke-width="2"/><circle cx="10.8" cy="15.8" r="1.9" fill="#FFFFFF"/>"##
+            }
+        }
+    }
+
+    /// Design 4: Classic Tactile Desktop (Windows Aero / Silk / XYplorer miniature-object style
+    /// with crisp `~1px` dark material contours, multi-stop gradients, and specular glass highlights).
+    const fn classic_tactile_body(self) -> &'static str {
+        match self {
+            Self::Home => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#DCE6F2"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FF8A65"/><stop offset="55%" stop-color="#DC2626"/><stop offset="100%" stop-color="#991B1B"/></linearGradient><linearGradient id="ct3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#D99B52"/><stop offset="100%" stop-color="#8B5320"/></linearGradient><linearGradient id="ct4" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#BAE6FD"/><stop offset="100%" stop-color="#0284C7"/></linearGradient></defs><rect x="15.4" y="4.1" width="2.7" height="4.8" rx="0.4" fill="url(#ct2)" stroke="#7F1D1D" stroke-width="0.95"/><path d="M4.6 10.6h14.8v9.4a1 1 0 0 1-1 1H5.6a1 1 0 0 1-1-1v-9.4Z" fill="url(#ct1)" stroke="#64748B" stroke-width="1"/><rect x="5.1" y="10.9" width="13.8" height="1.3" fill="#94A3B8" fill-opacity="0.35"/><path d="M2.3 11.4 12 3.1l9.7 8.3-1.5 1.7L12 6.0l-8.2 7.1-1.5-1.7Z" fill="url(#ct2)" stroke="#7F1D1D" stroke-width="1"/><path d="M4.2 10.9 12 4.3l7.8 6.6" stroke="#FECACA" stroke-width="0.7" fill="none"/><rect x="6.7" y="13.2" width="4.4" height="7.8" rx="0.5" fill="url(#ct3)" stroke="#5C330E" stroke-width="0.95"/><circle cx="10.0" cy="17.2" r="0.55" fill="#FDE047"/><rect x="12.9" y="13.2" width="4.4" height="4.2" rx="0.5" fill="url(#ct4)" stroke="#1E40AF" stroke-width="0.95"/><line x1="15.1" y1="13.6" x2="15.1" y2="17.0" stroke="#FFFFFF" stroke-width="0.8"/><line x1="13.3" y1="15.3" x2="16.9" y2="15.3" stroke="#FFFFFF" stroke-width="0.8"/>"##
+            }
+            Self::Explorer => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FDE68A"/><stop offset="100%" stop-color="#D99314"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFBEB"/><stop offset="35%" stop-color="#F7CB46"/><stop offset="100%" stop-color="#DE9B18"/></linearGradient><linearGradient id="ct3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#E2ECF7"/></linearGradient><linearGradient id="ct4" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#93C5FD"/><stop offset="45%" stop-color="#2563EB"/><stop offset="100%" stop-color="#1249B5"/></linearGradient></defs><path d="M2.6 5.6A1.3 1.3 0 0 1 3.9 4.3h4.8l1.6 1.8h9.2a1.3 1.3 0 0 1 1.3 1.3v11.2H2.6V5.6Z" fill="url(#ct1)" stroke="#8F5E0A" stroke-width="1"/><rect x="4.9" y="5.4" width="12.6" height="7.4" rx="0.6" fill="url(#ct3)" stroke="#6E7F94" stroke-width="0.9"/><line x1="6.4" y1="7.3" x2="13.4" y2="7.3" stroke="#3B82F6" stroke-width="1"/><line x1="6.4" y1="9.1" x2="11.8" y2="9.1" stroke="#64748B" stroke-width="0.95"/><path d="M2.1 9.5h19.6l-1.1 10.1a1.3 1.3 0 0 1-1.3 1.2H4.5a1.3 1.3 0 0 1-1.3-1.2L2.1 9.5Z" fill="url(#ct2)" stroke="#8F5E0A" stroke-width="1"/><line x1="3.1" y1="10.5" x2="20.7" y2="10.5" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="0.9"/><path d="M15.6 4.8 21.0 10.1h-3.0c-.3 4.3-2.2 7.1-6.1 8.4 1.9-2.2 2.7-4.9 2.6-8.4h-2.9L15.6 4.8Z" fill="url(#ct4)" stroke="#0E3484" stroke-width="0.95"/>"##
+            }
+            Self::Workspaces => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#F8FAFC"/><stop offset="100%" stop-color="#CBD5E1"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#0284C7"/></linearGradient><linearGradient id="ct3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#E6EEF8"/></linearGradient><linearGradient id="ct4" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#60A5FA"/><stop offset="100%" stop-color="#1D4ED8"/></linearGradient></defs><rect x="2.3" y="2.8" width="14.4" height="12.2" rx="1.3" fill="url(#ct1)" stroke="#64748B" stroke-width="0.95"/><path d="M2.3 4.1A1.3 1.3 0 0 1 3.6 2.8h11.8a1.3 1.3 0 0 1 1.3 1.3v2.2H2.3V4.1Z" fill="url(#ct2)" stroke="#0369A1" stroke-width="0.9"/><rect x="5.3" y="6.6" width="16.3" height="14.4" rx="1.4" fill="url(#ct3)" stroke="#475569" stroke-width="1"/><path d="M5.3 8.0A1.4 1.4 0 0 1 6.7 6.6h13.5A1.4 1.4 0 0 1 21.6 8.0v2.8H5.3V8.0Z" fill="url(#ct4)" stroke="#1E3A8A" stroke-width="1"/><line x1="6.7" y1="7.5" x2="17.2" y2="7.5" stroke="#BFDBFE" stroke-opacity="0.8" stroke-width="0.75"/><rect x="18.7" y="7.7" width="1.6" height="1.5" rx="0.3" fill="#EF4444"/><rect x="7.5" y="12.1" width="5.1" height="3.2" rx="0.5" fill="#EF4444" stroke="#991B1B" stroke-width="0.8"/><rect x="14.3" y="12.1" width="5.1" height="3.2" rx="0.5" fill="#2563EB" stroke="#1E3A8A" stroke-width="0.8"/><rect x="7.5" y="16.3" width="5.1" height="3.2" rx="0.5" fill="#16A34A" stroke="#14532D" stroke-width="0.8"/><rect x="14.3" y="16.3" width="5.1" height="3.2" rx="0.5" fill="#F59E0B" stroke="#92400E" stroke-width="0.8"/>"##
+            }
+            Self::BufferNotes => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#D49454"/><stop offset="100%" stop-color="#8F531E"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#94A3B8"/></linearGradient><linearGradient id="ct3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EBF2FA"/></linearGradient><linearGradient id="ct4" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FEF08A"/><stop offset="100%" stop-color="#EAB308"/></linearGradient></defs><rect x="2.8" y="4.2" width="14.8" height="17.2" rx="1.5" fill="url(#ct1)" stroke="#5A320F" stroke-width="1.05"/><rect x="4.6" y="6.4" width="11.2" height="13.2" rx="0.6" fill="url(#ct3)" stroke="#7A8B9E" stroke-width="0.85"/><line x1="6.2" y1="9.4" x2="14.0" y2="9.4" stroke="#2563EB" stroke-width="1.1"/><line x1="6.2" y1="12.0" x2="13.6" y2="12.0" stroke="#64748B" stroke-width="1"/><line x1="6.2" y1="14.6" x2="12.4" y2="14.6" stroke="#64748B" stroke-width="1"/><line x1="6.2" y1="17.2" x2="10.6" y2="17.2" stroke="#64748B" stroke-width="1"/><path d="M7.1 3.7a1.1 1.1 0 0 1 1.1-1.1h4.0a1.1 1.1 0 0 1 1.1 1.1v1.0h1.1a.8.8 0 0 1 .8.8v1.5H5.2V5.5a.8.8 0 0 1 .8-.8h1.1V3.7Z" fill="url(#ct2)" stroke="#475569" stroke-width="0.95"/><path d="m18.6 11.0 2.5 2.5-5.8 5.8-2.5-2.5 5.8-5.8Z" fill="url(#ct4)" stroke="#854D0E" stroke-width="0.85"/><path d="m19.6 10.0.8-.8a1.2 1.2 0 0 1 1.7 0l.8.8a1.2 1.2 0 0 1 0 1.7l-.8.8-2.5-2.5Z" fill="#F472B6" stroke="#9D174D" stroke-width="0.8"/><path d="m12.8 16.8 2.5 2.5-3.6 1.1 1.1-3.6Z" fill="#FDE68A" stroke="#78350F" stroke-width="0.8"/><path d="m12.2 18.7 1.2 1.2-1.7.5.5-1.7Z" fill="#1E293B"/>"##
+            }
+            Self::Search => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#E2ECF7"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#60A5FA"/><stop offset="100%" stop-color="#1E3A8A"/></linearGradient></defs><path d="M3.0 3.6A1 1 0 0 1 4.0 2.6h8.8l3.6 3.6v12.2a1 1 0 0 1-1 1H4.0a1 1 0 0 1-1-1V3.6Z" fill="url(#ct1)" stroke="#6E7F94" stroke-width="1"/><path d="M12.8 2.6v3.6h3.6Z" fill="#CBD5E1" stroke="#6E7F94" stroke-width="0.9"/><line x1="4.9" y1="6.8" x2="11.0" y2="6.8" stroke="#2563EB" stroke-width="1.05"/><rect x="4.7" y="9.3" width="7.3" height="2.2" rx="0.4" fill="#FEF08A" stroke="#CA8A04" stroke-width="0.65"/><line x1="5.2" y1="10.4" x2="11.2" y2="10.4" stroke="#1D4ED8" stroke-width="1.05"/><line x1="4.9" y1="13.5" x2="9.6" y2="13.5" stroke="#64748B" stroke-width="1"/><line x1="4.9" y1="16.2" x2="8.8" y2="16.2" stroke="#64748B" stroke-width="1"/><path d="m15.7 14.9 5.3 5.3a1.3 1.3 0 0 1-1.8 1.8l-5.3-5.3 1.8-1.8Z" fill="url(#ct2)" stroke="#0F172A" stroke-width="0.95"/><path d="m14.8 14.0 1.7 1.7-1.4 1.4-1.7-1.7 1.4-1.4Z" fill="#E2E8F0" stroke="#475569" stroke-width="0.8"/><circle cx="12.2" cy="11.6" r="4.8" fill="#BAE6FD" fill-opacity="0.62" stroke="#334155" stroke-width="1.3"/><circle cx="12.2" cy="11.6" r="3.85" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="0.7" fill="none"/><path d="M9.6 10.2A2.9 2.9 0 0 1 13.4 8.9" stroke="#FFFFFF" stroke-width="1.2" fill="none"/>"##
+            }
+            Self::SourceControl => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#86EFAC"/><stop offset="55%" stop-color="#16A34A"/><stop offset="100%" stop-color="#15803D"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#93C5FD"/><stop offset="55%" stop-color="#2563EB"/><stop offset="100%" stop-color="#1D4ED8"/></linearGradient><linearGradient id="ct3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FDE047"/><stop offset="55%" stop-color="#F97316"/><stop offset="100%" stop-color="#C2410C"/></linearGradient></defs><path d="M17.2 8.0v2.5a3.8 3.8 0 0 1-3.8 3.8H7.0" stroke="#475569" stroke-width="3.2" fill="none"/><path d="M17.2 8.0v2.5a3.8 3.8 0 0 1-3.8 3.8H7.0" stroke="#E2E8F0" stroke-width="1.4" fill="none"/><line x1="7.0" y1="6.0" x2="7.0" y2="18.0" stroke="#475569" stroke-width="3.2"/><line x1="7.0" y1="6.0" x2="7.0" y2="18.0" stroke="#F1F5F9" stroke-width="1.4"/><circle cx="7.0" cy="5.8" r="3.3" fill="url(#ct1)" stroke="#14532D" stroke-width="1"/><ellipse cx="6.1" cy="4.8" rx="1.2" ry="0.75" fill="#FFFFFF" fill-opacity="0.78"/><circle cx="17.2" cy="7.4" r="3.3" fill="url(#ct2)" stroke="#1E3A8A" stroke-width="1"/><ellipse cx="16.3" cy="6.4" rx="1.2" ry="0.75" fill="#FFFFFF" fill-opacity="0.78"/><circle cx="7.0" cy="18.2" r="3.3" fill="url(#ct3)" stroke="#7C2D12" stroke-width="1"/><ellipse cx="6.1" cy="17.2" rx="1.2" ry="0.75" fill="#FFFFFF" fill-opacity="0.78"/>"##
+            }
+            Self::TypstStudio => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2DD4BF"/><stop offset="100%" stop-color="#0F766E"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#E2ECF7"/></linearGradient><linearGradient id="ct3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EDF3FA"/></linearGradient></defs><rect x="2.1" y="4.5" width="19.8" height="14.6" rx="1.6" fill="url(#ct1)" stroke="#134E4A" stroke-width="1"/><path d="M3.6 5.2c3.4-.3 6.2.1 8.4 1.3v11.6c-2.2-1.1-5.0-1.5-8.4-1.2V5.2Z" fill="url(#ct2)" stroke="#64748B" stroke-width="0.9"/><path d="M20.4 5.2c-3.4-.3-6.2.1-8.4 1.3v11.6c2.2-1.1 5.0-1.5 8.4-1.2V5.2Z" fill="url(#ct3)" stroke="#64748B" stroke-width="0.9"/><path d="M10.9 17.6h2.2v4.0l-1.1-1.0-1.1 1.0v-4.0Z" fill="#EF4444" stroke="#991B1B" stroke-width="0.8"/><line x1="5.2" y1="8.3" x2="9.8" y2="8.3" stroke="#2563EB" stroke-width="1.15"/><line x1="5.2" y1="11.1" x2="9.8" y2="11.1" stroke="#64748B" stroke-width="1.05"/><line x1="5.2" y1="13.9" x2="8.2" y2="13.9" stroke="#64748B" stroke-width="1.05"/><polyline points="18.6 8.2 14.3 8.2 16.8 11.3 14.3 14.4 18.6 14.4" stroke="#1D4ED8" stroke-width="1.55" fill="none"/>"##
+            }
+            Self::Outline => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#E6EEF8"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#60A5FA"/><stop offset="100%" stop-color="#2563EB"/></linearGradient></defs><rect x="2.6" y="2.6" width="18.8" height="18.8" rx="1.8" fill="url(#ct1)" stroke="#64748B" stroke-width="1.05"/><path d="M2.6 4.4A1.8 1.8 0 0 1 4.4 2.6h15.2a1.8 1.8 0 0 1 1.8 1.8v1.7H2.6V4.4Z" fill="url(#ct2)" stroke="#1E3A8A" stroke-width="0.95"/><path d="M6.4 9.8v8.0h2.2M6.4 13.6h2.2" stroke="#64748B" stroke-width="1.05" fill="none"/><rect x="4.6" y="7.4" width="3.7" height="2.6" rx="0.5" fill="#FBBF24" stroke="#92400E" stroke-width="0.85"/><line x1="9.8" y1="8.7" x2="18.6" y2="8.7" stroke="#1E293B" stroke-width="1.4"/><rect x="8.6" y="12.3" width="3.5" height="2.5" rx="0.5" fill="#3B82F6" stroke="#1E3A8A" stroke-width="0.85"/><line x1="13.5" y1="13.55" x2="18.8" y2="13.55" stroke="#334155" stroke-width="1.25"/><rect x="8.6" y="16.5" width="3.5" height="2.5" rx="0.5" fill="#22C55E" stroke="#14532D" stroke-width="0.85"/><line x1="13.5" y1="17.75" x2="18.2" y2="17.75" stroke="#334155" stroke-width="1.25"/>"##
+            }
+            Self::Diagnostics => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#F8FAFC"/><stop offset="100%" stop-color="#94A3B8"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FCA5A5"/><stop offset="45%" stop-color="#EF4444"/><stop offset="100%" stop-color="#991B1B"/></linearGradient></defs><path d="M3.2 10.2 6.8 11.2M20.8 10.2 17.2 11.2M2.6 14.4h4.2M17.2 14.4h4.2M3.6 18.6l3.4-1.2M20.4 18.6l-3.4-1.2M7.6 3.4l2.2 2.4M16.4 3.4l-2.2 2.4" stroke="#64748B" stroke-width="1.8" fill="none"/><path d="M8.6 8.2a3.4 3.4 0 0 1 6.8 0v1.4H8.6V8.2Z" fill="url(#ct1)" stroke="#334155" stroke-width="0.95"/><rect x="6.4" y="8.2" width="11.2" height="12.8" rx="5.6" fill="url(#ct2)" stroke="#7F1D1D" stroke-width="1.05"/><line x1="6.7" y1="11.4" x2="17.3" y2="11.4" stroke="#7F1D1D" stroke-width="0.95"/><line x1="12.0" y1="11.4" x2="12.0" y2="20.8" stroke="#7F1D1D" stroke-width="0.95"/><ellipse cx="9.6" cy="13.6" rx="1.4" ry="2.4" fill="#FFFFFF" fill-opacity="0.45"/><circle cx="17.8" cy="17.8" r="3.2" fill="#FDE047" stroke="#92400E" stroke-width="0.9"/><line x1="17.8" y1="16.3" x2="17.8" y2="18.0" stroke="#78350F" stroke-width="1.2"/><circle cx="17.8" cy="19.4" r="0.55" fill="#78350F"/>"##
+            }
+            Self::Sessions => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#BAE6FD"/><stop offset="45%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#0284C7"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="45%" stop-color="#FEF08A"/><stop offset="100%" stop-color="#F59E0B"/></linearGradient></defs><circle cx="10.8" cy="12.6" r="8.0" fill="url(#ct1)" stroke="#1E3A8A" stroke-width="1.05"/><ellipse cx="9.6" cy="8.2" rx="4.6" ry="2.2" fill="#FFFFFF" fill-opacity="0.35"/><path d="M7.0 12.6a3.8 3.8 0 1 1 1.2 2.8" stroke="#FFFFFF" stroke-width="1.4" fill="none"/><polyline points="6.6 12.4 7.0 15.2 9.6 14.8" stroke="#FFFFFF" stroke-width="1.25" fill="none"/><path d="M15.4 2.4 9.2 11.4h4.3l-1.5 9.2 7.8-10.4h-4.4l1.6-7.8Z" fill="url(#ct2)" stroke="#451A03" stroke-width="1.05"/>"##
+            }
+            Self::Terminal => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#F8FAFC"/><stop offset="100%" stop-color="#94A3B8"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#E2E8F0"/><stop offset="100%" stop-color="#64748B"/></linearGradient><linearGradient id="ct3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="55%" stop-color="#0284C7"/><stop offset="100%" stop-color="#0369A1"/></linearGradient></defs><rect x="9.8" y="16.4" width="4.4" height="3.2" fill="url(#ct1)" stroke="#475569" stroke-width="0.95"/><path d="M6.4 19.3h11.2a.9.9 0 0 1 .9.9v.7H5.5v-.7a.9.9 0 0 1 .9-.9Z" fill="url(#ct1)" stroke="#475569" stroke-width="0.95"/><rect x="2.1" y="2.9" width="19.8" height="14.0" rx="1.6" fill="url(#ct2)" stroke="#334155" stroke-width="1"/><rect x="3.1" y="3.9" width="17.8" height="12.0" rx="1.0" fill="#1E293B"/><rect x="3.9" y="4.7" width="16.2" height="10.4" rx="0.5" fill="url(#ct3)"/><polygon points="3.9,4.7 13.6,4.7 8.4,15.1 3.9,15.1" fill="#FFFFFF" fill-opacity="0.24"/><polyline points="6.1 7.9 9.0 10.0 6.1 12.1" stroke="#FFFFFF" stroke-width="1.65" fill="none"/><line x1="10.5" y1="12.2" x2="14.6" y2="12.2" stroke="#FEF08A" stroke-width="1.65"/>"##
+            }
+            Self::Settings => {
+                r##"<defs><linearGradient id="ct1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="55%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#94A3B8"/></linearGradient><linearGradient id="ct2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#60A5FA"/><stop offset="100%" stop-color="#1D4ED8"/></linearGradient></defs><path d="M21.38 10.51 21.38 13.49 19.08 13.77 18.26 15.76 19.69 17.58 17.58 19.69 15.76 18.26 13.77 19.08 13.49 21.38 10.51 21.38 10.23 19.08 8.24 18.26 6.42 19.69 4.31 17.58 5.74 15.76 4.92 13.77 2.62 13.49 2.62 10.51 4.92 10.23 5.74 8.24 4.31 6.42 6.42 4.31 8.24 5.74 10.23 4.92 10.51 2.62 13.49 2.62 13.77 4.92 15.76 5.74 17.58 4.31 19.69 6.42 18.26 8.24 19.08 10.23Z" fill="url(#ct1)" stroke="#475569" stroke-width="1.05"/><circle cx="12.0" cy="12.0" r="5.1" fill="url(#ct2)" stroke="#1E3A8A" stroke-width="0.95"/><ellipse cx="11.1" cy="9.4" rx="2.5" ry="1.1" fill="#FFFFFF" fill-opacity="0.38"/><circle cx="12.0" cy="12.0" r="2.2" fill="#F8FAFC" stroke="#475569" stroke-width="0.9"/>"##
             }
         }
     }
@@ -682,6 +741,37 @@ impl ThemeIconPalette {
                 ("#FB7185", self.rose),
                 ("#BE123C", self.rose_deep),
             ],
+            RailIconPack::ClassicTactileAero => &[
+                ("#60A5FA", self.bright),
+                ("#38BDF8", self.bright),
+                ("#3B82F6", self.bright),
+                ("#2563EB", self.bright),
+                ("#93C5FD", self.soft),
+                ("#BAE6FD", self.soft),
+                ("#1D4ED8", self.deep),
+                ("#1249B5", self.deep),
+                ("#0284C7", self.deep),
+                ("#0369A1", self.mint_deep),
+                ("#1E3A8A", self.deep),
+                ("#1E40AF", self.deep),
+                ("#0E3484", self.deep),
+                ("#F7CB46", self.warm),
+                ("#FBBF24", self.warm),
+                ("#F59E0B", self.warm),
+                ("#EAB308", self.warm),
+                ("#F97316", self.warm),
+                ("#DE9B18", self.warm_deep),
+                ("#D99314", self.warm_deep),
+                ("#C2410C", self.warm_deep),
+                ("#16A34A", self.mint),
+                ("#22C55E", self.mint),
+                ("#2DD4BF", self.mint),
+                ("#15803D", self.mint_deep),
+                ("#0F766E", self.mint_deep),
+                ("#EF4444", self.rose),
+                ("#DC2626", self.rose_deep),
+                ("#991B1B", self.rose_deep),
+            ],
         };
 
         let mut staged = base_svg.to_owned();
@@ -764,10 +854,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_three_rail_icon_packs_round_trip_and_render_colorful_svgs() {
+    fn all_four_rail_icon_packs_round_trip_and_render_colorful_svgs() {
         assert_eq!(RailIconPack::default(), RailIconPack::StudioDuotone);
         for pack in RailIconPack::ALL {
             assert_eq!(RailIconPack::from_id(pack.id()), Some(pack));
+        }
+        for alias in [
+            "4",
+            "04",
+            "classic_tactile",
+            "classic-tactile",
+            "aero",
+            "silk",
+        ] {
+            assert_eq!(
+                RailIconPack::from_id(alias),
+                Some(RailIconPack::ClassicTactileAero),
+                "alias {alias:?} must parse as ClassicTactileAero"
+            );
         }
 
         for icon in RailIcon::ALL {
@@ -777,7 +881,10 @@ mod tests {
                 // the signature Electric Sapphire 3-tier palette while sibling panels vary by hue in Design 1.
                 let uri = icon.data_uri(pack);
                 assert!(uri.starts_with("data:image/svg+xml;base64,"));
-                if pack == RailIconPack::SculptedGlyphs {
+                if matches!(
+                    pack,
+                    RailIconPack::SculptedGlyphs | RailIconPack::ClassicTactileAero
+                ) {
                     assert!(!pack_uris.contains(&uri));
                 }
                 pack_uris.insert(uri);

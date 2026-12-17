@@ -231,6 +231,7 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "mod+alt+a",
     "alt+shift+d",
     "mod+shift+alt+d",
+    "mod+shift+alt+p",
     "alt+f12",
     "alt+f3",
     "mod+alt+v",
@@ -442,6 +443,7 @@ pub(crate) fn register_shell_shortcuts(
     bind("mod+alt+a", CommandId::ToggleMiniAnimate);
     bind("alt+shift+d", CommandId::OpenInsertDateTimeModal);
     bind("mod+shift+alt+d", CommandId::QuickInsertDateTime);
+    bind("mod+shift+alt+p", CommandId::ToggleScreenCaptureProtection);
 
     // --- 5c. VS Code, Atom & Zed Power Features (Peek, Inline/Split Diff, Timeline, Minimap,
     // Sticky Scroll, Project Color Palette, Editable Multibuffer & Workspace Tasks) ---

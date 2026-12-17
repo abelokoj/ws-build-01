@@ -12,14 +12,18 @@ pub enum CommandId {
     TogglePanelFloating,
     /// Toggle Light / Dark appearance.
     ToggleAppearance,
-    /// Cycle through the 5 starter OKLCH theme families.
+    /// Cycle through the built-in OKLCH theme families.
     CycleThemeFamily,
+    /// Cycle through the 4 Left Sidebar Toolbar Icon designs (`Design 1` -> `Design 2` -> `Design 3` -> `Design 4`).
+    CycleSidebarIconStyle,
     /// Toggle the detailed Document Word Count & Readability Summary popover.
     ToggleWordCountSummary,
     /// Toggle Vivaldi Break Mode (instant calm pause veil, `Ctrl+.`).
     ToggleBreakMode,
     /// Toggle Air-Gapped Offline Mode (`NetGate`).
     ToggleOfflineMode,
+    /// Toggle Privacy Shield: prevent screenshots & screen recording across all open windows.
+    ToggleScreenCaptureProtection,
     /// Toggle Unified Start Page / Dashboard.
     ToggleStartPage,
     /// Toggle Integrated Terminal bottom drawer (`Ctrl+\``).
@@ -608,6 +612,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: "",
     },
     CommandSpec {
+        id: CommandId::ToggleScreenCaptureProtection,
+        title: "Privacy: Toggle Prevent Screenshots & Screen Recording (Privacy Shield)",
+        category: "Privacy",
+        shortcut: "Ctrl+Shift+Alt+P",
+    },
+    CommandSpec {
         id: CommandId::ToggleAppearance,
         title: "Toggle Light / Dark Appearance",
         category: "Theme",
@@ -618,6 +628,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Cycle OKLCH Theme Family",
         category: "Theme",
         shortcut: "Ctrl+K Ctrl+T",
+    },
+    CommandSpec {
+        id: CommandId::CycleSidebarIconStyle,
+        title: "Cycle Left Sidebar Icon Style (4 Designs)",
+        category: "Theme",
+        shortcut: "",
     },
     CommandSpec {
         id: CommandId::SaveSessionSnapshot,
@@ -2001,6 +2017,7 @@ mod tests {
             CommandId::CycleCursorAnimationStyle,
             CommandId::OpenInsertDateTimeModal,
             CommandId::QuickInsertDateTime,
+            CommandId::ToggleScreenCaptureProtection,
         ];
         for id in expected {
             assert!(seen_ids.contains(&id), "missing {id:?} in COMMANDS");

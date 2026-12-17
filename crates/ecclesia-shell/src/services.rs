@@ -797,6 +797,34 @@ impl ShellServices {
         clamped
     }
 
+    /// Updates the in-memory Typst Studio symbol box size (clamped to `42..=128` px) and returns a
+    /// snapshot `(clamped_px, settings, workspace_root, use_global)` for off-thread debounced
+    /// background persistence without blocking the UI thread.
+    pub fn stage_typst_symbol_box_size(
+        &mut self,
+        size_px: u16,
+    ) -> (u16, UserSettings, PathBuf, bool) {
+        let clamped = size_px.clamp(
+            crate::settings::TYPST_SYMBOL_BOX_SIZE_MIN,
+            crate::settings::TYPST_SYMBOL_BOX_SIZE_MAX,
+        );
+        self.user_settings.typst_symbol_box_size_px = clamped;
+        (
+            clamped,
+            self.user_settings.clone(),
+            self.workspace_root.clone(),
+            self.use_global_settings,
+        )
+    }
+
+    /// Persists whether compact Typst command names are shown beneath each math symbol tile in
+    /// Typst Studio (Option A vs Option B).
+    pub fn save_typst_symbol_show_names(&mut self, show: bool) -> bool {
+        self.user_settings.typst_symbol_show_names = show;
+        self.persist_user_settings();
+        show
+    }
+
     /// Persists the user's selected flagship [`AppIconStyle`] to workspace settings (when active
     /// or hermetic) and to OS-global `settings.json` (when `use_global_settings` is enabled so
     /// `ecclesia-app` restores the chosen icon on startup).
@@ -814,6 +842,19 @@ impl ShellServices {
     /// or hermetic) and to OS-global `settings.json` (when `use_global_settings` is enabled).
     pub fn save_rail_icon_pack(&mut self, pack: RailIconPack) {
         self.user_settings.rail_icon_pack = pack.id().to_owned();
+        if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
+            let _ = self.user_settings.save(&self.workspace_root);
+        }
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
+    }
+
+    /// Persists Privacy Shield (`prevent_screen_capture`) to workspace settings (when active or
+    /// hermetic) and to OS-global `settings.json` (when `use_global_settings` is enabled so
+    /// `ecclesia-app` activates capture protection on startup before first paint).
+    pub fn save_prevent_screen_capture(&mut self, enabled: bool) {
+        self.user_settings.prevent_screen_capture = enabled;
         if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
             let _ = self.user_settings.save(&self.workspace_root);
         }
@@ -2788,12 +2829,16 @@ files = ["chapters/ch1.typ"]
 
         svc.save_app_icon_style(AppIconStyle::Icon10);
         svc.save_rail_icon_pack(RailIconPack::SculptedGlyphs);
+        svc.save_prevent_screen_capture(true);
         let reloaded = UserSettings::load(&ws);
         assert_eq!(reloaded.parsed_app_icon_style(), AppIconStyle::Icon10);
         assert_eq!(
             reloaded.parsed_rail_icon_pack(),
             RailIconPack::SculptedGlyphs
         );
+        assert!(reloaded.prevent_screen_capture);
+        svc.save_prevent_screen_capture(false);
+        assert!(!UserSettings::load(&ws).prevent_screen_capture);
         let _ = fs::remove_dir_all(&ws);
     }
 }

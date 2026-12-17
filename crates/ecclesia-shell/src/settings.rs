@@ -21,6 +21,59 @@ pub const TYPST_ICON_SIZE_DEFAULT: u16 = 20;
 /// Increment/decrement step (in px) for Typst icon size controls.
 pub const TYPST_ICON_SIZE_STEP: u16 = 2;
 
+/// Minimum user-selectable box size (in px) for left Typst Studio math symbol tiles.
+pub const TYPST_SYMBOL_BOX_SIZE_MIN: u16 = 42;
+/// Maximum user-selectable box size (in px) for left Typst Studio math symbol tiles.
+pub const TYPST_SYMBOL_BOX_SIZE_MAX: u16 = 128;
+/// Default box size (in px) for left Typst Studio math symbol tiles.
+pub const TYPST_SYMBOL_BOX_SIZE_DEFAULT: u16 = 64;
+/// Step size (in px) per keyboard or mouse wheel notch when zooming Typst Studio symbol boxes.
+pub const TYPST_SYMBOL_BOX_SIZE_STEP: u16 = 6;
+
+/// Minimum user-selectable glyph fill percentage inside each Typst Studio symbol box.
+pub const TYPST_SYMBOL_FILL_PCT_MIN: u16 = 50;
+/// Maximum user-selectable glyph fill percentage inside each Typst Studio symbol box.
+pub const TYPST_SYMBOL_FILL_PCT_MAX: u16 = 100;
+/// Default glyph fill percentage inside each Typst Studio symbol box.
+pub const TYPST_SYMBOL_FILL_PCT_DEFAULT: u16 = 92;
+/// Step size (in percentage points) for Symbol Box Fill stepper buttons.
+pub const TYPST_SYMBOL_FILL_PCT_STEP: u16 = 4;
+
+/// Applies a signed pixel delta to a Typst Studio symbol box size and clamps to `42..=128` px.
+#[must_use]
+pub fn step_typst_symbol_box_size(current_px: u16, delta_px: i16) -> u16 {
+    let next = i32::from(current_px) + i32::from(delta_px);
+    let clamped = next.clamp(
+        i32::from(TYPST_SYMBOL_BOX_SIZE_MIN),
+        i32::from(TYPST_SYMBOL_BOX_SIZE_MAX),
+    );
+    u16::try_from(clamped).unwrap_or(TYPST_SYMBOL_BOX_SIZE_DEFAULT)
+}
+
+/// Maps a vertical wheel delta (`dy < 0` = scroll up / expand, `dy > 0` = scroll down / shrink)
+/// into a smooth symbol box size step in pixels.
+#[must_use]
+pub fn symbol_box_wheel_delta_px(delta: nsh_core::WheelDelta) -> i16 {
+    let (_, dy) = delta.xy();
+    if !dy.is_finite() || dy.abs() < 0.01 {
+        return 0;
+    }
+    let step = i16::try_from(TYPST_SYMBOL_BOX_SIZE_STEP).unwrap_or(6);
+    match delta {
+        nsh_core::WheelDelta::Lines(_) => {
+            if dy < 0.0 {
+                step
+            } else {
+                -step
+            }
+        }
+        nsh_core::WheelDelta::Points(_) => {
+            let mag = (dy.abs() * 0.2).round().clamp(2.0, 12.0) as i16;
+            if dy < 0.0 { mag } else { -mag }
+        }
+    }
+}
+
 /// Persisted user configuration for Ecclesia Editor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,9 +93,18 @@ pub struct UserSettings {
     /// Selected Typst preview reading-theme background (`"original"`, `"soft_paper"`, `"sepia"`,
     /// `"dark"`, `"charcoal"`, `"espresso"`, `"oled"`, `"contrast"`).
     pub typst_preview_bg_theme: String,
-    /// User-configurable size in pixels (`12..=36`, default `18`) for Typst math symbols and
-    /// Typst Studio / Preview toolbar icons.
+    /// User-configurable size in pixels (`12..=36`, default `20`) for Typst Studio / Preview
+    /// toolbar icons and activity rail controls.
     pub typst_icon_size_px: u16,
+    /// User-configurable box size in pixels (`42..=128`, default `64`) for left Typst Studio
+    /// Math & Typst symbol tiles (`Ctrl+Wheel` / `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
+    pub typst_symbol_box_size_px: u16,
+    /// Show compact Typst command names beneath each math symbol tile in Typst Studio
+    /// (`true` = Option A with compact label, `false` = Option B glyph-only square boxes).
+    pub typst_symbol_show_names: bool,
+    /// Percentage (`50..=100`, default `92`) of each Typst Studio symbol box stage filled by the
+    /// rendered Typst SVG math glyph.
+    pub typst_symbol_fill_pct: u16,
     /// Automatically open side-by-side NSH Markdown preview when opening `.md` files.
     pub markdown_auto_preview: bool,
     /// Selected built-in theme family ID (e.g. `"ecclesia-neutral"`, `"dracula"`).
@@ -128,11 +190,16 @@ pub struct UserSettings {
     /// Selected flagship Main Application Icon edition (`"01"` through `"12"`, default `"01"`).
     pub app_icon_style: String,
     /// Selected Left Activity Rail SVG icon pack (`"studio_duotone"`, `"precision_blueprint"`,
-    /// or `"sculpted_glyphs"`, default `"studio_duotone"`).
+    /// `"sculpted_glyphs"`, or `"classic_tactile"`, default `"studio_duotone"`).
     pub rail_icon_pack: String,
     /// When `true`, dynamically recolors left-sidebar, toolbar, and workspace icons whenever the
     /// active theme preset (`Dracula`, `Material`, `Tokyo Night`, `Catppuccin`, etc.) changes.
     pub sync_icons_with_theme: bool,
+    /// When `true`, activates OS-level screen-capture protection ("Privacy Shield", desktop
+    /// equivalent of mobile `FLAG_SECURE`): blocks screenshots and screen recording across all
+    /// open Ecclesia Editor windows (`SetWindowDisplayAffinity` on Windows, `NSWindowSharingNone`
+    /// on macOS).
+    pub prevent_screen_capture: bool,
 }
 
 impl Default for UserSettings {
@@ -145,6 +212,9 @@ impl Default for UserSettings {
             typst_preview_dark_mode: false,
             typst_preview_bg_theme: "original".to_owned(),
             typst_icon_size_px: TYPST_ICON_SIZE_DEFAULT,
+            typst_symbol_box_size_px: TYPST_SYMBOL_BOX_SIZE_DEFAULT,
+            typst_symbol_show_names: true,
+            typst_symbol_fill_pct: TYPST_SYMBOL_FILL_PCT_DEFAULT,
             markdown_auto_preview: true,
             theme_family_id: "ecclesia-neutral".to_owned(),
             dark_mode: false,
@@ -187,6 +257,7 @@ impl Default for UserSettings {
             app_icon_style: "01".to_owned(),
             rail_icon_pack: "studio_duotone".to_owned(),
             sync_icons_with_theme: false,
+            prevent_screen_capture: false,
         }
     }
 }
@@ -318,6 +389,20 @@ impl UserSettings {
     pub fn clamped_typst_icon_size(&self) -> u16 {
         self.typst_icon_size_px
             .clamp(TYPST_ICON_SIZE_MIN, TYPST_ICON_SIZE_MAX)
+    }
+
+    /// Returns the user's Typst Studio symbol tile box size clamped to `42..=128` px.
+    #[must_use]
+    pub fn clamped_typst_symbol_box_size(&self) -> u16 {
+        self.typst_symbol_box_size_px
+            .clamp(TYPST_SYMBOL_BOX_SIZE_MIN, TYPST_SYMBOL_BOX_SIZE_MAX)
+    }
+
+    /// Returns the user's Typst Studio symbol box glyph fill percentage clamped to `50..=100`.
+    #[must_use]
+    pub fn clamped_typst_symbol_fill_pct(&self) -> u16 {
+        self.typst_symbol_fill_pct
+            .clamp(TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_MAX)
     }
 
     /// Parses [`Self::app_icon_style`] into a flagship [`AppIconStyle`], defaulting to `#01`.
@@ -680,6 +765,9 @@ mod tests {
             typst_preview_dark_mode: true,
             typst_preview_bg_theme: "sepia".to_owned(),
             typst_icon_size_px: 24,
+            typst_symbol_box_size_px: 82,
+            typst_symbol_show_names: false,
+            typst_symbol_fill_pct: 88,
             markdown_auto_preview: true,
             theme_family_id: "material".to_owned(),
             dark_mode: true,
@@ -723,8 +811,9 @@ mod tests {
             scratch_home_dir: r"C:\Users\demo\Documents\MyScratch".to_owned(),
             explorer_hide_binaries: false,
             app_icon_style: "08".to_owned(),
-            rail_icon_pack: "precision_blueprint".to_owned(),
+            rail_icon_pack: "classic_tactile".to_owned(),
             sync_icons_with_theme: true,
+            prevent_screen_capture: true,
         };
         settings.save(&dir).expect("save settings");
         let loaded = UserSettings::load(&dir);
@@ -732,7 +821,7 @@ mod tests {
         assert_eq!(loaded.parsed_app_icon_style(), AppIconStyle::Icon08);
         assert_eq!(
             loaded.parsed_rail_icon_pack(),
-            RailIconPack::PrecisionBlueprint
+            RailIconPack::ClassicTactileAero
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -752,6 +841,7 @@ mod tests {
         assert!(!parsed.typst_prose_shortcuts);
         assert!(!parsed.typst_auto_expand_math_snippets);
         assert!(parsed.typst_hover_periscope);
+        assert!(!parsed.prevent_screen_capture);
         assert!(parsed.typst_preserve_images_in_dark);
         assert!(parsed.typst_smooth_scrolling);
         assert_eq!(parsed.typst_on_paste_dir, "$root/assets");
@@ -917,6 +1007,128 @@ mod tests {
         s.scratch_home_dir = user_ws.display().to_string();
         assert_eq!(s.resolved_scratch_home_dir(), user_ws);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn symbol_box_size_fill_and_show_names_defaults_clamping_and_wheel_stepping() {
+        let defaults = UserSettings::default();
+        assert_eq!(
+            defaults.typst_symbol_box_size_px,
+            TYPST_SYMBOL_BOX_SIZE_DEFAULT
+        );
+        assert_eq!(defaults.clamped_typst_symbol_box_size(), 64);
+        assert!(defaults.typst_symbol_show_names);
+        assert_eq!(defaults.typst_symbol_fill_pct, 92);
+        assert_eq!(defaults.clamped_typst_symbol_fill_pct(), 92);
+
+        // Legacy JSON missing new fields deserializes cleanly to exact defaults.
+        let legacy: UserSettings =
+            serde_json::from_str(r#"{"typst_icon_size_px": 20}"#).expect("legacy json");
+        assert_eq!(legacy.typst_symbol_box_size_px, 64);
+        assert!(legacy.typst_symbol_show_names);
+        assert_eq!(legacy.typst_symbol_fill_pct, 92);
+
+        // Clamping guards extreme out-of-range values.
+        let low = UserSettings {
+            typst_symbol_box_size_px: 10,
+            typst_symbol_fill_pct: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            low.clamped_typst_symbol_box_size(),
+            TYPST_SYMBOL_BOX_SIZE_MIN
+        );
+        assert_eq!(
+            low.clamped_typst_symbol_fill_pct(),
+            TYPST_SYMBOL_FILL_PCT_MIN
+        );
+
+        let high = UserSettings {
+            typst_symbol_box_size_px: 999,
+            typst_symbol_fill_pct: 250,
+            ..Default::default()
+        };
+        assert_eq!(
+            high.clamped_typst_symbol_box_size(),
+            TYPST_SYMBOL_BOX_SIZE_MAX
+        );
+        assert_eq!(
+            high.clamped_typst_symbol_fill_pct(),
+            TYPST_SYMBOL_FILL_PCT_MAX
+        );
+
+        // Signed stepping clamps cleanly at both ends.
+        assert_eq!(step_typst_symbol_box_size(64, 6), 70);
+        assert_eq!(step_typst_symbol_box_size(64, -6), 58);
+        assert_eq!(
+            step_typst_symbol_box_size(TYPST_SYMBOL_BOX_SIZE_MIN, -20),
+            TYPST_SYMBOL_BOX_SIZE_MIN
+        );
+        assert_eq!(
+            step_typst_symbol_box_size(TYPST_SYMBOL_BOX_SIZE_MAX, 20),
+            TYPST_SYMBOL_BOX_SIZE_MAX
+        );
+
+        // Wheel delta mapping: negative dy (wheel up) expands, positive dy (wheel down) shrinks.
+        assert_eq!(
+            symbol_box_wheel_delta_px(nsh_core::WheelDelta::Lines(nsh_core::geometry::point(
+                0.0, -3.0
+            ))),
+            6
+        );
+        assert_eq!(
+            symbol_box_wheel_delta_px(nsh_core::WheelDelta::Lines(nsh_core::geometry::point(
+                0.0, 3.0
+            ))),
+            -6
+        );
+        assert_eq!(
+            symbol_box_wheel_delta_px(nsh_core::WheelDelta::Points(nsh_core::geometry::point(
+                nsh_core::geometry::px(0.0),
+                nsh_core::geometry::px(-30.0)
+            ))),
+            6
+        );
+        assert_eq!(
+            symbol_box_wheel_delta_px(nsh_core::WheelDelta::Points(nsh_core::geometry::point(
+                nsh_core::geometry::px(0.0),
+                nsh_core::geometry::px(30.0)
+            ))),
+            -6
+        );
+        assert_eq!(
+            symbol_box_wheel_delta_px(nsh_core::WheelDelta::Points(nsh_core::geometry::point(
+                nsh_core::geometry::px(0.0),
+                nsh_core::geometry::px(0.0)
+            ))),
+            0
+        );
+        assert_eq!(
+            symbol_box_wheel_delta_px(nsh_core::WheelDelta::Points(nsh_core::geometry::point(
+                nsh_core::geometry::px(0.0),
+                nsh_core::geometry::px(f32::NAN)
+            ))),
+            0
+        );
+
+        // Round-trip workspace persistence.
+        let base = std::env::temp_dir().join(format!(
+            "ecclesia_symbol_box_settings_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let custom = UserSettings {
+            typst_symbol_box_size_px: 96,
+            typst_symbol_show_names: false,
+            typst_symbol_fill_pct: 80,
+            ..Default::default()
+        };
+        custom.save(&base).expect("save custom symbol settings");
+        let loaded = UserSettings::load(&base);
+        assert_eq!(loaded.typst_symbol_box_size_px, 96);
+        assert!(!loaded.typst_symbol_show_names);
+        assert_eq!(loaded.typst_symbol_fill_pct, 80);
         let _ = fs::remove_dir_all(&base);
     }
 }

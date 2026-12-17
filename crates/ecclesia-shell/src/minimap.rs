@@ -482,13 +482,14 @@ pub fn centered_minimap_scroll_offset_y(
     (center_frac * content_h - safe_vh * 0.5).clamp(0.0, max_scroll_y)
 }
 
-/// Renders the toggleable `68 px` GPU Minimap + Overview Ruler rail with click-to-jump and
-/// 1:1 responder-captured left-drag viewport scrubbing.
+/// Renders the toggleable `68 px` GPU Minimap + Overview Ruler (Code Map) rail with click-to-jump,
+/// 1:1 responder-captured left-drag viewport scrubbing, and a right-click `Hide Code Map` menu.
 pub(crate) fn minimap_view(
     snapshot: Memo<MinimapSnapshot>,
     enabled: Signal<bool>,
     on_jump_line: impl Fn(u32) + Copy + 'static,
     on_scrub_y: impl Fn(f32, f32) + Copy + 'static,
+    on_hide_codemap: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     when(
         move || enabled.get(),
@@ -503,7 +504,7 @@ pub(crate) fn minimap_view(
                 on_jump_line(target);
             };
 
-            view()
+            let rail = view()
                 .test_id("editor-minimap")
                 .label("Document Minimap and Overview Ruler")
                 .w(px(MINIMAP_WIDTH_PX))
@@ -565,6 +566,36 @@ pub(crate) fn minimap_view(
                     .left_0()
                     .right_0()
                     .pointer_events(PointerEvents::None),
+                );
+
+            nsh_base::context_menu()
+                .trigger(rail)
+                .popup_class("p-1 rounded-xl border border-border bg-popover shadow-lg")
+                .popup_style(|s| s.min_w(px(196.0)).max_w(px(260.0)))
+                .child(
+                    nsh_base::menu_item()
+                        .on_select(on_hide_codemap)
+                        .accessibility_label("Hide Code Map")
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .min_h(px(30.0))
+                        .py(px(5.0))
+                        .px_2p5()
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(move || theme().accent))
+                        .focus(|s| s.bg(move || theme().accent))
+                        .child(
+                            text("Hide Code Map")
+                                .flex_auto()
+                                .text_size(px(12.5))
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .child(
+                            text("Alt+Shift+N")
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 )
         },
     )

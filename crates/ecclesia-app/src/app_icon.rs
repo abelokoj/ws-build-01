@@ -132,16 +132,24 @@ mod win {
     const SM_CYSMICON: i32 = 50;
     const GCLP_HICON: i32 = -14;
     const GCLP_HICONSM: i32 = -34;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const ICON_RES_VER: u32 = 0x0003_0000;
 
     const COINIT_APARTMENTTHREADED: u32 = 0x0000_0002;
     const CLSCTX_INPROC_SERVER: u32 = 0x0000_0001;
     const STGM_READWRITE: u32 = 0x0000_0002;
-    const VT_LPWSTR: u16 = 31;
+    const VT_EMPTY: u16 = 0;
 
     const SHCNE_UPDATEITEM: i32 = 0x0000_2000;
+    const SHCNE_UPDATEDIR: i32 = 0x0000_1000;
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
     const SHCNF_IDLIST: u32 = 0x0000;
     const SHCNF_PATHW: u32 = 0x0005;
+    const SHCNF_FLUSHNOWAIT: u32 = 0x2000;
 
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
@@ -166,6 +174,8 @@ mod win {
 
     /// Serializes background `.ico`, `.lnk`, and registry updates across rapid clicks in Settings.
     static SHELL_SYNC_LOCK: Mutex<()> = Mutex::new(());
+    /// Process-lifetime cache of decoded fallback `HICON` handles (`(style, cx, cy, raw_hicon)`).
+    static DECODED_HICONS: Mutex<Vec<(AppIconStyle, i32, i32, usize)>> = Mutex::new(Vec::new());
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -345,6 +355,32 @@ mod win {
             cy: i32,
             load_flags: u32,
         ) -> Handle;
+        fn LookupIconIdFromDirectoryEx(
+            presbits: *const u8,
+            ficon: Bool,
+            cxdesired: i32,
+            cydesired: i32,
+            flags: u32,
+        ) -> i32;
+        fn CreateIconFromResourceEx(
+            presbits: *const u8,
+            dwressize: u32,
+            ficon: Bool,
+            dwver: u32,
+            cxdesired: i32,
+            cydesired: i32,
+            flags: u32,
+        ) -> Handle;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            hwnd_insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> Bool;
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
         #[cfg(target_pointer_width = "64")]
         fn SetClassLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> usize;
@@ -506,8 +542,7 @@ mod win {
     struct EnumCtx {
         pid: u32,
         hinst: Hinstance,
-        res_id: u16,
-        relaunch_icon_w: Option<Vec<u16>>,
+        style: AppIconStyle,
     }
 
     fn wide_nul(s: &OsStr) -> Vec<u16> {
@@ -518,23 +553,125 @@ mod win {
         std::ptr::without_provenance_mut(HKEY_CURRENT_USER_RAW)
     }
 
+    /// Loads the `HICON` for `(style, cx, cy)` from the executable's embedded `RT_GROUP_ICON`
+    /// resource (`LoadImageW` with `LR_SHARED`, matching `EcclesiaPDF`), falling back to decoding
+    /// the embedded `.ico` bytes directly in memory (`CreateIconFromResourceEx`) so every build and
+    /// host runner resolves a crisp non-null `HICON`.
+    pub(super) fn resolve_hicon(hinst: Hinstance, style: AppIconStyle, cx: i32, cy: i32) -> Handle {
+        let resource_ordinal =
+            std::ptr::without_provenance::<u16>(usize::from(style.resource_id()));
+        if !hinst.is_null() {
+            // SAFETY: `LoadImageW` with `LR_SHARED` loads a module-owned shared `HICON` valid for
+            // the lifetime of the process (must not be passed to `DestroyIcon`).
+            let shared =
+                unsafe { LoadImageW(hinst, resource_ordinal, IMAGE_ICON, cx, cy, LR_SHARED) };
+            if !shared.is_null() {
+                return shared;
+            }
+        }
+
+        if let Ok(cache) = DECODED_HICONS.lock()
+            && let Some(&(_, _, _, raw)) = cache
+                .iter()
+                .find(|&&(s, w, h, _)| s == style && w == cx && h == cy)
+        {
+            return std::ptr::without_provenance_mut(raw);
+        }
+
+        let ico = ico_bytes(style);
+        if ico.len() < 22 {
+            return std::ptr::null_mut();
+        }
+        // Parse the standard `.ico` ICONDIR directly to pick the closest frame >= `cx` (or largest
+        // available) and pass its raw PNG/DIB bytes to `CreateIconFromResourceEx`.
+        let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+        if ico.len() < 6 + count * 16 {
+            return std::ptr::null_mut();
+        }
+        let mut best_entry: Option<(i32, usize, usize)> = None;
+        for idx in 0..count {
+            let base = 6 + idx * 16;
+            let raw_w = ico[base];
+            let side = if raw_w == 0 { 256 } else { i32::from(raw_w) };
+            let size =
+                u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                    as usize;
+            let offset = u32::from_le_bytes([
+                ico[base + 12],
+                ico[base + 13],
+                ico[base + 14],
+                ico[base + 15],
+            ]) as usize;
+            if size == 0 || offset.saturating_add(size) > ico.len() {
+                continue;
+            }
+            let replace = match best_entry {
+                None => true,
+                Some((best_side, _, _)) => {
+                    if best_side < cx && side > best_side {
+                        true
+                    } else {
+                        side >= cx && best_side >= cx && side < best_side
+                    }
+                }
+            };
+            if replace {
+                best_entry = Some((side, offset, size));
+            }
+        }
+
+        let created = if let Some((_, offset, size)) = best_entry
+            && let Ok(size_u32) = u32::try_from(size)
+        {
+            // SAFETY: `ico[offset..offset + size]` is a validated bounds-checked subslice of static
+            // `.ico` frame data (`PNG` or `BITMAPINFOHEADER` DIB) valid for `CreateIconFromResourceEx`.
+            unsafe {
+                let h = CreateIconFromResourceEx(
+                    ico.as_ptr().add(offset),
+                    size_u32,
+                    1,
+                    ICON_RES_VER,
+                    cx,
+                    cy,
+                    0,
+                );
+                if !h.is_null() {
+                    h
+                } else {
+                    let dir_off = LookupIconIdFromDirectoryEx(ico.as_ptr(), 1, cx, cy, 0);
+                    if dir_off > 0 && (dir_off as usize) < ico.len() {
+                        let rem = ico.len() - (dir_off as usize);
+                        CreateIconFromResourceEx(
+                            ico.as_ptr().add(dir_off as usize),
+                            u32::try_from(rem).unwrap_or(0),
+                            1,
+                            ICON_RES_VER,
+                            cx,
+                            cy,
+                            0,
+                        )
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                }
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+
+        if !created.is_null()
+            && let Ok(mut cache) = DECODED_HICONS.lock()
+        {
+            cache.push((style, cx, cy, created as usize));
+        }
+        created
+    }
+
     pub(super) fn apply_to_all_process_windows(style: AppIconStyle) {
         // SAFETY: `GetModuleHandleW(null)` and `GetCurrentProcessId()` are pure Win32 queries on
         // the running executable image.
         let (hinst, pid) = unsafe { (GetModuleHandleW(std::ptr::null()), GetCurrentProcessId()) };
-        if hinst.is_null() {
-            return;
-        }
-        let relaunch_icon_w = std::env::current_exe().ok().map(|exe| {
-            let formatted = format_icon_resource_location(&exe, style);
-            wide_nul(OsStr::new(&formatted))
-        });
-        let mut ctx = EnumCtx {
-            pid,
-            hinst,
-            res_id: style.resource_id(),
-            relaunch_icon_w,
-        };
+        let mut ctx = EnumCtx { pid, hinst, style };
         // SAFETY: `ctx` lives on this stack frame for the entire synchronous `EnumWindows` call,
         // and `enum_proc` only borrows it shared on this thread.
         unsafe {
@@ -557,12 +694,17 @@ mod win {
             let _ = GetWindowThreadProcessId(hwnd, &raw mut win_pid);
         }
         if win_pid == ctx.pid {
-            apply_to_hwnd(hwnd, ctx.hinst, ctx.res_id, ctx.relaunch_icon_w.as_deref());
+            apply_to_hwnd(hwnd, ctx.hinst, ctx.style);
         }
         1
     }
 
-    fn apply_to_hwnd(hwnd: Hwnd, hinst: Hinstance, res_id: u16, relaunch_icon_w: Option<&[u16]>) {
+    fn apply_to_hwnd(hwnd: Hwnd, hinst: Hinstance, style: AppIconStyle) {
+        // Clear any stale `PKEY_AppUserModel_RelaunchIconResource` property so Windows 10/11
+        // Taskbar renders the live `WM_SETICON` (`ICON_BIG` & `ICON_SMALL`) handle immediately
+        // (matching `EcclesiaPDF`).
+        clear_window_relaunch_icon_override(hwnd);
+
         // SAFETY: `hwnd` belongs to the current process (`GetDpiForWindow` returns 0 on failure).
         let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
         let dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
@@ -577,47 +719,43 @@ mod win {
             )
         };
 
-        let resource_ordinal = std::ptr::without_provenance::<u16>(usize::from(res_id));
-        // SAFETY: `LoadImageW` with `LR_SHARED` loads shared module-owned icon handles valid for
-        // the process lifetime (must not be destroyed via `DestroyIcon`).
-        let (hicon_big, hicon_small) = unsafe {
-            (
-                LoadImageW(
-                    hinst,
-                    resource_ordinal,
-                    IMAGE_ICON,
-                    big_cx,
-                    big_cy,
-                    LR_SHARED,
-                ),
-                LoadImageW(hinst, resource_ordinal, IMAGE_ICON, sm_cx, sm_cy, LR_SHARED),
-            )
-        };
+        let hicon_big = resolve_hicon(hinst, style, big_cx, big_cy);
+        let hicon_small = resolve_hicon(hinst, style, sm_cx, sm_cy);
 
-        if !hicon_big.is_null() {
-            // SAFETY: `hwnd` belongs to our process and `hicon_big` is a valid shared `HICON`.
-            unsafe {
-                let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big as isize);
-                let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hicon_big as isize);
-            }
-        }
         if !hicon_small.is_null() {
-            // SAFETY: `hwnd` belongs to our process and `hicon_small` is a valid shared `HICON`.
+            // SAFETY: `hwnd` belongs to our process and `hicon_small` is a process-lifetime `HICON`.
             unsafe {
-                let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small as isize);
                 let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon_small as isize);
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small as isize);
+            }
+        }
+        if !hicon_big.is_null() {
+            // SAFETY: `hwnd` belongs to our process and `hicon_big` is a process-lifetime `HICON`.
+            unsafe {
+                let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hicon_big as isize);
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big as isize);
             }
         }
 
-        if let Some(icon_res_w) = relaunch_icon_w {
-            update_window_relaunch_icon_property(hwnd, icon_res_w);
+        // SAFETY: `IsWindowVisible` and `SetWindowPos` with `SWP_FRAMECHANGED | SWP_NOACTIVATE`
+        // ask DWM and Explorer's Taskbar button controller to flush cached non-client icon state
+        // immediately without moving, resizing, or stealing focus.
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
         }
     }
 
-    fn update_window_relaunch_icon_property(hwnd: Hwnd, icon_res_w: &[u16]) {
-        if icon_res_w.last() != Some(&0) {
-            return;
-        }
+    fn clear_window_relaunch_icon_override(hwnd: Hwnd) {
         let mut raw_store: *mut c_void = std::ptr::null_mut();
         // SAFETY: `hwnd` is a live process window, `IID_I_PROPERTY_STORE` matches `IPropertyStore`,
         // and `raw_store` receives an owned interface pointer on `hr >= 0`.
@@ -632,22 +770,22 @@ mod win {
         else {
             return;
         };
-        let propvar = PropVariant {
-            _vt: VT_LPWSTR,
+        let empty_propvar = PropVariant {
+            _vt: VT_EMPTY,
             _w_reserved1: 0,
             _w_reserved2: 0,
             _w_reserved3: 0,
-            _pwsz_val: icon_res_w.as_ptr(),
+            _pwsz_val: std::ptr::null(),
             _pad: 0,
         };
         let store = store_guard.as_ptr();
-        // SAFETY: `store` is a valid `IPropertyStore`; `propvar` and `icon_res_w` stay alive across
-        // both `SetValue` (which copies the `VT_LPWSTR` string internally) and `Commit`.
+        // SAFETY: Setting `VT_EMPTY` removes any pinned `RelaunchIconResource` override so Explorer
+        // respects dynamic `WM_SETICON` updates.
         unsafe {
             let set_hr = ((*(*store).vtbl).set_value)(
                 store,
                 &raw const PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE,
-                &raw const propvar,
+                &raw const empty_propvar,
             );
             if set_hr >= 0 {
                 let _ = ((*(*store).vtbl).commit)(store);
@@ -670,22 +808,50 @@ mod win {
             });
     }
 
+    /// Materializes a distinct per-style `.ico` file under `%LOCALAPPDATA%\EcclesiaEditor\icons\`
+    /// (`app-icon-01-v3.ico` .. `app-icon-12-v3.ico`). Giving each edition its own distinct `.ico`
+    /// path guarantees Windows 11 Start Menu, Desktop, and Pinned Taskbar shortcuts bypass any
+    /// stale path-keyed `IconCache` entry instantaneously, even when `{app}` is under `Program Files`.
+    fn materialize_user_local_style_ico(style: AppIconStyle) -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(PathBuf::from)?;
+        let icons_dir = base.join("EcclesiaEditor").join("icons");
+        std::fs::create_dir_all(&icons_dir).ok()?;
+        let ico_file = icons_dir.join(format!("app-icon-{}-v3.ico", style.id()));
+        let expected = ico_bytes(style);
+        let already_matches = std::fs::metadata(&ico_file)
+            .map(|m| m.len() == expected.len() as u64)
+            .unwrap_or(false);
+        if !already_matches {
+            let tmp = icons_dir.join(format!("app-icon-{}-v3.ico.tmp", style.id()));
+            std::fs::write(&tmp, expected).ok()?;
+            if std::fs::rename(&tmp, &ico_file).is_err() {
+                let _ = std::fs::copy(&tmp, &ico_file);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        ico_file.is_file().then_some(ico_file)
+    }
+
     fn sync_shell_artifacts(style: AppIconStyle) {
         let Ok(exe_path) = std::env::current_exe() else {
             return;
         };
+        let distinct_ico = materialize_user_local_style_ico(style);
         sync_installed_ico_file(&exe_path, style);
 
         let _com = ComApartmentGuard::init();
-        sync_shell_shortcuts(&exe_path, style);
-        sync_existing_hkcu_registry_icons(&exe_path, style);
+        sync_shell_shortcuts(&exe_path, distinct_ico.as_deref(), style);
+        sync_existing_hkcu_registry_icons(&exe_path, distinct_ico.as_deref(), style);
 
-        // SAFETY: `SHCNE_ASSOCCHANGED` with `SHCNF_IDLIST` takes null item pointers and asks
-        // Windows Explorer to flush and repaint cached shortcut, verb, and association icons.
+        // SAFETY: `SHCNE_ASSOCCHANGED` with `SHCNF_IDLIST | SHCNF_FLUSHNOWAIT` takes null item
+        // pointers and asks Windows Explorer, Taskbar, and Start Menu to flush and repaint cached
+        // shortcut, verb, and association icons immediately without blocking.
         unsafe {
             SHChangeNotify(
                 SHCNE_ASSOCCHANGED,
-                SHCNF_IDLIST,
+                SHCNF_IDLIST | SHCNF_FLUSHNOWAIT,
                 std::ptr::null(),
                 std::ptr::null(),
             );
@@ -770,14 +936,16 @@ mod win {
         out
     }
 
-    fn sync_shell_shortcuts(exe_path: &Path, style: AppIconStyle) {
+    fn sync_shell_shortcuts(exe_path: &Path, distinct_ico: Option<&Path>, style: AppIconStyle) {
         let Some(exe_name) = exe_path.file_name().and_then(OsStr::to_str) else {
             return;
         };
-        let exe_w = wide_nul(exe_path.as_os_str());
-        let icon_index = style.shortcut_icon_index();
+        let (icon_target_w, icon_index) = match distinct_ico {
+            Some(ico_path) => (wide_nul(ico_path.as_os_str()), 0),
+            None => (wide_nul(exe_path.as_os_str()), style.shortcut_icon_index()),
+        };
         for lnk in shortcut_candidates() {
-            update_one_shortcut(&lnk, exe_name, &exe_w, icon_index);
+            update_one_shortcut(&lnk, exe_name, &icon_target_w, icon_index);
         }
     }
 
@@ -860,20 +1028,38 @@ mod win {
             icon_hr >= 0 && ((*(*persist).vtbl).save)(persist, std::ptr::null(), 1) >= 0
         };
         if saved {
-            // SAFETY: `lnk_w` is a live NUL-terminated UTF-16 path matching `SHCNF_PATHW`.
+            // SAFETY: `lnk_w` (and optional parent directory) are live NUL-terminated UTF-16 paths
+            // matching `SHCNF_PATHW`, flushing both the `.lnk` item and its containing Start Menu /
+            // Pinned Taskbar folder immediately.
             unsafe {
                 SHChangeNotify(
                     SHCNE_UPDATEITEM,
-                    SHCNF_PATHW,
+                    SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
                     lnk_w.as_ptr().cast::<c_void>(),
                     std::ptr::null(),
                 );
+                if let Some(parent) = lnk.parent() {
+                    let parent_w = wide_nul(parent.as_os_str());
+                    SHChangeNotify(
+                        SHCNE_UPDATEDIR,
+                        SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                        parent_w.as_ptr().cast::<c_void>(),
+                        std::ptr::null(),
+                    );
+                }
             }
         }
     }
 
-    fn sync_existing_hkcu_registry_icons(exe_path: &Path, style: AppIconStyle) {
-        let location = format_icon_resource_location(exe_path, style);
+    fn sync_existing_hkcu_registry_icons(
+        exe_path: &Path,
+        distinct_ico: Option<&Path>,
+        style: AppIconStyle,
+    ) {
+        let location = match distinct_ico {
+            Some(ico_path) => format!("{},0", ico_path.display()),
+            None => format_icon_resource_location(exe_path, style),
+        };
         let data_w = wide_nul(OsStr::new(&location));
         let Some(cb_data) =
             u32::try_from(data_w.len().saturating_mul(std::mem::size_of::<u16>())).ok()
@@ -946,8 +1132,8 @@ mod tests {
             );
             let entry_count = u16::from_le_bytes([bytes[4], bytes[5]]);
             assert!(
-                entry_count >= 6,
-                "ICO payload for {style:?} must embed >= 6 sizes, got {entry_count}"
+                entry_count >= 11,
+                "ICO payload for {style:?} must embed all 11 Windows DPI sizes, got {entry_count}"
             );
             let min_dir_bytes = 6 + 16 * usize::from(entry_count);
             assert!(
@@ -955,6 +1141,53 @@ mod tests {
                 "ICO payload for {style:?} truncated ({} <= {min_dir_bytes})",
                 bytes.len()
             );
+            let mut sizes = Vec::with_capacity(usize::from(entry_count));
+            for idx in 0..usize::from(entry_count) {
+                let base = 6 + idx * 16;
+                let side = if bytes[base] == 0 {
+                    256u16
+                } else {
+                    u16::from(bytes[base])
+                };
+                let size = u32::from_le_bytes([
+                    bytes[base + 8],
+                    bytes[base + 9],
+                    bytes[base + 10],
+                    bytes[base + 11],
+                ]) as usize;
+                let offset = u32::from_le_bytes([
+                    bytes[base + 12],
+                    bytes[base + 13],
+                    bytes[base + 14],
+                    bytes[base + 15],
+                ]) as usize;
+                assert!(
+                    offset + size <= bytes.len(),
+                    "ICO frame {side}px out of bounds for {style:?}"
+                );
+                let frame = &bytes[offset..offset + size];
+                if side <= 64 {
+                    // Small/medium Windows Task Manager & Shell frames must be native 32-bit DIBs.
+                    assert!(
+                        frame.len() >= 40
+                            && u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) == 40
+                            && u16::from_le_bytes([frame[14], frame[15]]) == 32,
+                        "ICO {side}px frame for {style:?} must be a 32-bit BITMAPINFOHEADER DIB"
+                    );
+                } else {
+                    assert!(
+                        frame.starts_with(b"\x89PNG\r\n\x1a\n"),
+                        "ICO {side}px frame for {style:?} must be lossless PNG"
+                    );
+                }
+                sizes.push(side);
+            }
+            for required in [16u16, 20, 24, 28, 32, 40, 48, 56, 64, 128, 256] {
+                assert!(
+                    sizes.contains(&required),
+                    "ICO payload for {style:?} missing Windows DPI size {required}px (found {sizes:?})"
+                );
+            }
             assert!(
                 distinct_payloads.insert(bytes),
                 "duplicate ICO payload detected for {style:?}"
@@ -1019,5 +1252,24 @@ mod tests {
         assert_eq!(std::mem::size_of::<win::PropVariant>(), 24);
         #[cfg(target_pointer_width = "32")]
         assert_eq!(std::mem::size_of::<win::PropVariant>(), 16);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn all_twelve_styles_resolve_valid_non_null_win32_hicons_at_small_and_big_metrics() {
+        for side in [16, 20, 24, 28, 32, 40, 48] {
+            let mut seen = HashSet::new();
+            for style in AppIconStyle::ALL {
+                let hicon = win::resolve_hicon(std::ptr::null_mut(), style, side, side);
+                assert!(
+                    !hicon.is_null(),
+                    "resolve_hicon({side}x{side}) returned null for {style:?}"
+                );
+                assert!(
+                    seen.insert(hicon as usize),
+                    "duplicate {side}x{side} HICON handle for {style:?}"
+                );
+            }
+        }
     }
 }

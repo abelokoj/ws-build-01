@@ -305,6 +305,9 @@ pub struct EditorTab {
     pub dirty: bool,
     /// Hibernated tabs release caches until re-focused.
     pub hibernated: bool,
+    /// Optional per-tab accent color swatch (`EcclesiaPDF` "Change Tab Color" parity).
+    #[serde(default)]
+    pub tab_color: Option<StackColor>,
 }
 
 /// A colored group of related tabs (Vivaldi Tab Stack).
@@ -541,6 +544,7 @@ impl WorkbenchState {
                 pinned: false,
                 dirty: false,
                 hibernated: false,
+                tab_color: None,
             },
             EditorTab {
                 id: py_tab,
@@ -553,6 +557,7 @@ impl WorkbenchState {
                 pinned: false,
                 dirty: false,
                 hibernated: false,
+                tab_color: None,
             },
             EditorTab {
                 id: typst_tab,
@@ -565,6 +570,7 @@ impl WorkbenchState {
                 pinned: true,
                 dirty: false,
                 hibernated: false,
+                tab_color: None,
             },
         ];
 
@@ -907,6 +913,7 @@ impl WorkbenchState {
             pinned: false,
             dirty: false,
             hibernated: false,
+            tab_color: None,
         });
         self.activate_tab(id);
         id
@@ -962,6 +969,192 @@ impl WorkbenchState {
         self.tabs.push(copy);
         self.activate_tab(new_id);
         Some(new_id)
+    }
+
+    /// Looks up an open [`EditorTab`] by `tab_id`.
+    #[must_use]
+    pub fn tab_by_id(&self, tab_id: TabId) -> Option<&EditorTab> {
+        self.tabs.iter().find(|t| t.id == tab_id)
+    }
+
+    /// Sets or clears the per-tab accent color swatch on `tab_id`.
+    pub fn set_tab_color(&mut self, tab_id: TabId, color: Option<StackColor>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.tab_color = color;
+        }
+    }
+
+    /// Returns `true` when at least one other unpinned tab exists in `tab_id`'s workspace.
+    #[must_use]
+    pub fn can_close_others(&self, tab_id: TabId) -> bool {
+        let Some(ws_id) = self.tab_by_id(tab_id).map(|t| t.workspace_id) else {
+            return false;
+        };
+        self.tabs
+            .iter()
+            .any(|t| t.workspace_id == ws_id && t.id != tab_id && !t.pinned)
+    }
+
+    /// Closes every unpinned tab in `tab_id`'s workspace except `tab_id`, activates `tab_id`,
+    /// and returns the closed [`TabId`]s.
+    pub fn close_other_tabs(&mut self, tab_id: TabId) -> Vec<TabId> {
+        let Some(ws_id) = self.tab_by_id(tab_id).map(|t| t.workspace_id) else {
+            return Vec::new();
+        };
+        let to_close: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.workspace_id == ws_id && t.id != tab_id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        let mut closed = Vec::with_capacity(to_close.len());
+        for cid in to_close {
+            if self.close_tab(cid) {
+                closed.push(cid);
+            }
+        }
+        self.activate_tab(tab_id);
+        closed
+    }
+
+    /// Returns `true` when at least one unpinned tab appears to the right of `tab_id` in strip order.
+    #[must_use]
+    pub fn can_close_right(&self, tab_id: TabId) -> bool {
+        let Some(ws_id) = self.tab_by_id(tab_id).map(|t| t.workspace_id) else {
+            return false;
+        };
+        let ordered = self.workspace_tabs(ws_id);
+        let Some(idx) = ordered.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        ordered[idx + 1..].iter().any(|t| !t.pinned)
+    }
+
+    /// Closes all unpinned tabs to the right of `tab_id` in visual strip order.
+    pub fn close_tabs_to_right(&mut self, tab_id: TabId) -> Vec<TabId> {
+        let Some(ws_id) = self.tab_by_id(tab_id).map(|t| t.workspace_id) else {
+            return Vec::new();
+        };
+        let to_close: Vec<TabId> = {
+            let ordered = self.workspace_tabs(ws_id);
+            let Some(idx) = ordered.iter().position(|t| t.id == tab_id) else {
+                return Vec::new();
+            };
+            ordered[idx + 1..]
+                .iter()
+                .filter(|t| !t.pinned)
+                .map(|t| t.id)
+                .collect()
+        };
+        let mut closed = Vec::with_capacity(to_close.len());
+        for cid in to_close {
+            if self.close_tab(cid) {
+                closed.push(cid);
+            }
+        }
+        closed
+    }
+
+    /// Returns `true` when at least one unpinned tab appears to the left of `tab_id` in strip order.
+    #[must_use]
+    pub fn can_close_left(&self, tab_id: TabId) -> bool {
+        let Some(ws_id) = self.tab_by_id(tab_id).map(|t| t.workspace_id) else {
+            return false;
+        };
+        let ordered = self.workspace_tabs(ws_id);
+        let Some(idx) = ordered.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        ordered[..idx].iter().any(|t| !t.pinned)
+    }
+
+    /// Closes all unpinned tabs to the left of `tab_id` in visual strip order.
+    pub fn close_tabs_to_left(&mut self, tab_id: TabId) -> Vec<TabId> {
+        let Some(ws_id) = self.tab_by_id(tab_id).map(|t| t.workspace_id) else {
+            return Vec::new();
+        };
+        let to_close: Vec<TabId> = {
+            let ordered = self.workspace_tabs(ws_id);
+            let Some(idx) = ordered.iter().position(|t| t.id == tab_id) else {
+                return Vec::new();
+            };
+            ordered[..idx]
+                .iter()
+                .filter(|t| !t.pinned)
+                .map(|t| t.id)
+                .collect()
+        };
+        let mut closed = Vec::with_capacity(to_close.len());
+        for cid in to_close {
+            if self.close_tab(cid) {
+                closed.push(cid);
+            }
+        }
+        closed
+    }
+
+    /// Closes all unpinned tabs in `ws_id` and returns their [`TabId`]s.
+    pub fn close_all_unpinned_in_workspace(&mut self, ws_id: WorkspaceId) -> Vec<TabId> {
+        let to_close: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.workspace_id == ws_id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        let mut closed = Vec::with_capacity(to_close.len());
+        for cid in to_close {
+            if self.close_tab(cid) {
+                closed.push(cid);
+            }
+        }
+        closed
+    }
+
+    /// Moves `tab_id` into existing workspace `target_ws`, detaching it from any old stack/tile
+    /// slot and focusing it inside `target_ws` (`EcclesiaPDF` "Move to Workspace" parity).
+    pub fn move_tab_to_workspace(&mut self, tab_id: TabId, target_ws: WorkspaceId) -> bool {
+        if !self.workspaces.iter().any(|w| w.id == target_ws) {
+            return false;
+        }
+        let Some(old_ws) = self.tab_by_id(tab_id).map(|t| t.workspace_id) else {
+            return false;
+        };
+        if old_ws == target_ws {
+            return false;
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.workspace_id = target_ws;
+            tab.stack_id = None;
+            tab.hibernated = false;
+        }
+        let fallback_old = self
+            .tabs
+            .iter()
+            .find(|t| t.workspace_id == old_ws)
+            .map(|t| t.id);
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == old_ws) {
+            ws.tiled_tabs.retain(|&id| id != tab_id);
+            if ws.active_tab == Some(tab_id) {
+                ws.active_tab = fallback_old;
+            }
+        }
+        if let Some(dest) = self.workspaces.iter_mut().find(|w| w.id == target_ws) {
+            dest.active_tab = Some(tab_id);
+        }
+        true
+    }
+
+    /// Creates a new Workspace, moves `tab_id` into it, and switches to that new Workspace.
+    pub fn move_tab_to_new_workspace(&mut self, tab_id: TabId) -> Option<WorkspaceId> {
+        self.tab_by_id(tab_id)?;
+        let n = self.workspaces.len() + 1;
+        let color = StackColor::ALL[(n - 1) % StackColor::ALL.len()];
+        let prev_ws = self.active_workspace;
+        let new_ws = self.create_workspace(format!("Workspace {n}"), color);
+        self.active_workspace = prev_ws;
+        let _ = self.move_tab_to_workspace(tab_id, new_ws);
+        self.switch_workspace(new_ws);
+        Some(new_ws)
     }
 
     /// Closes a tab (unless pinned) and pushes it to the Recently Closed Trash.
@@ -1318,5 +1511,58 @@ mod tests {
         assert_eq!(wb.workspaces.len(), 3);
         assert!(wb.restore_session(0));
         assert_eq!(wb.workspaces.len(), 2);
+    }
+
+    #[test]
+    fn tab_context_menu_close_others_left_right_color_and_move_workspace_work() {
+        let mut wb = WorkbenchState::starter("fn main() {}", "= Title", "print(1)");
+        // Default Workspace starts with TabId(100) ("main.rs") and TabId(101) ("script.py").
+        let t3 = wb.open_tab(
+            "notes.md",
+            "markdown",
+            "# Notes",
+            TabKind::File { path: None },
+            false,
+        );
+        let t4 = wb.open_tab(
+            "extra.rs",
+            "rust",
+            "pub fn f() {}",
+            TabKind::File { path: None },
+            false,
+        );
+        // Strip order in Default Workspace: [100, 101, t3, t4]
+        assert!(wb.can_close_left(t3));
+        assert!(wb.can_close_right(t3));
+        assert!(wb.can_close_others(t3));
+
+        wb.set_tab_color(t3, Some(StackColor::Emerald));
+        assert_eq!(
+            wb.tab_by_id(t3).and_then(|t| t.tab_color),
+            Some(StackColor::Emerald)
+        );
+
+        let closed_right = wb.close_tabs_to_right(t3);
+        assert_eq!(closed_right, vec![t4]);
+        assert!(!wb.can_close_right(t3));
+
+        let closed_left = wb.close_tabs_to_left(TabId(101));
+        assert_eq!(closed_left, vec![TabId(100)]);
+
+        let closed_others = wb.close_other_tabs(t3);
+        assert_eq!(closed_others, vec![TabId(101)]);
+        assert!(!wb.can_close_others(t3));
+
+        // Move t3 to WorkspaceId(2) ("Typst Papers"), then to a brand-new workspace.
+        assert!(wb.move_tab_to_workspace(t3, WorkspaceId(2)));
+        assert_eq!(
+            wb.tab_by_id(t3).map(|t| t.workspace_id),
+            Some(WorkspaceId(2))
+        );
+        let new_ws = wb
+            .move_tab_to_new_workspace(t3)
+            .expect("create new workspace");
+        assert_eq!(wb.active_workspace, new_ws);
+        assert_eq!(wb.tab_by_id(t3).map(|t| t.workspace_id), Some(new_ws));
     }
 }

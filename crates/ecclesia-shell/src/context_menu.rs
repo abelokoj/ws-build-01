@@ -47,6 +47,8 @@ pub(crate) struct EditorContextMenuState {
     /// Whether the active editor buffer is a Markdown (`.md`) document, enabling the
     /// `MARKDOWN FORMAT & TOOLS` section in the context menu.
     pub is_markdown: bool,
+    /// Whether the right-edge Code Map (GPU Minimap & Overview Ruler) is currently visible.
+    pub codemap_visible: bool,
 }
 
 /// Action emitted when the user clicks an item in the editor right-click context menu.
@@ -124,6 +126,7 @@ pub(crate) fn editor_context_menu_view(
     let left_x = snap.x.clamp(12.0, 1480.0);
     let top_y = snap.y.clamp(42.0, 380.0);
     let has_sel = snap.has_selection;
+    let codemap_on = snap.codemap_visible;
     let scope_badge = if snap.is_typst {
         if has_sel {
             format!(
@@ -319,6 +322,41 @@ pub(crate) fn editor_context_menu_view(
                             .child(menu_item("Select Line", "Ctrl+L", move || {
                                 on_action(ContextMenuAction::EditorCmd(EditorCommand::SelectLine));
                             }))
+                            .child(
+                                button()
+                                    .test_id("ctx-toggle-codemap")
+                                    .accessibility_label(if codemap_on {
+                                        "Hide Code Map"
+                                    } else {
+                                        "Show Code Map"
+                                    })
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move || {
+                                        on_action(ContextMenuAction::ShellCmd(
+                                            CommandId::ToggleMinimap,
+                                        ));
+                                    })
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(
+                                        text(if codemap_on {
+                                            "Hide Code Map"
+                                        } else {
+                                            "Show Code Map"
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().popover_foreground),
+                                    )
+                                    .child(view().flex_1())
+                                    .child(keycap("Alt+Shift+N")),
+                            )
                             // 3. Selection Search, Multi-Cursor & Smart Range (VS Code + Zed + Notepad++)
                             .child(menu_divider())
                             .child(menu_heading("SELECTION & SEARCH"))
@@ -1028,6 +1066,15 @@ pub(crate) fn editor_context_menu_view(
                             .child(menu_divider())
                             .child(menu_heading("INSERT, FILE & VIEW"))
                             .child(menu_item(
+                                "Pick Color at Cursor...",
+                                "Ctrl+Alt+C",
+                                move || {
+                                    on_action(ContextMenuAction::ShellCmd(
+                                        CommandId::TypstPickColor,
+                                    ));
+                                },
+                            ))
+                            .child(menu_item(
                                 "Insert Date, Time & Week...",
                                 "Alt+Shift+D",
                                 move || {
@@ -1054,6 +1101,19 @@ pub(crate) fn editor_context_menu_view(
                             .child(menu_item("Toggle Word Wrap", "Alt+Z", move || {
                                 on_action(ContextMenuAction::ShellCmd(CommandId::ToggleWordWrap));
                             }))
+                            .child(menu_item(
+                                if codemap_on {
+                                    "Hide Code Map (Minimap)"
+                                } else {
+                                    "Show Code Map (Minimap)"
+                                },
+                                "Alt+Shift+N",
+                                move || {
+                                    on_action(ContextMenuAction::ShellCmd(
+                                        CommandId::ToggleMinimap,
+                                    ));
+                                },
+                            ))
                             .child(menu_item(
                                 "Word & Selection Count",
                                 "Ctrl+Shift+C",

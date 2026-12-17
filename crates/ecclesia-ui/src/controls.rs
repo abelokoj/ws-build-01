@@ -3,10 +3,27 @@
 //! Feature views import these controls rather than styling raw `nsh_base` primitives directly.
 
 use nsh_base::{TooltipElement, button, input, theme, tooltip};
-use nsh_core::element::{AdaptiveColor, ClaimRequest, TouchClaim};
+use nsh_core::element::{AdaptiveColor, BorderCurve, ClaimRequest, Spring, TouchClaim, View};
 use nsh_core::prelude::*;
 
 use crate::icons::{Icon, icon_view_tinted};
+
+/// Desktop pill switch width in points (modeled on `nsh-src/examples/gallery-rs` `Toggle`).
+pub const SWITCH_WIDTH_PX: f32 = 38.0;
+/// Desktop pill switch height in points.
+pub const SWITCH_HEIGHT_PX: f32 = 22.0;
+/// Circular sliding switch thumb diameter in points.
+pub const SWITCH_THUMB_PX: f32 = 16.0;
+/// Horizontal thumb travel distance in points (`width - padding*2 - thumb`).
+pub const SWITCH_TRAVEL_PX: f32 = 16.0;
+/// Shared spring physics for sliding switch thumbs (`nsh-src/examples/gallery-rs` settle preset).
+pub const SWITCH_SPRING: Spring = Spring {
+    stiffness: 340.0,
+    damping: 30.0,
+    mass: 1.0,
+    velocity: None,
+    frame_rate: None,
+};
 
 /// Renders a styled hover/focus tooltip bubble at `placement` beside an icon or control,
 /// matching `EcclesiaPDF`'s crisp popover tooltip design.
@@ -216,21 +233,27 @@ pub fn action_button(
 ) -> impl IntoElement {
     let base = button()
         .on_press(on_press)
+        .cursor(Cursor::Pointer)
         .h(px(28.0))
-        .px(px(10.0))
+        .px(px(11.0))
         .items_center()
         .justify_center()
         .rounded(move || theme().radius * 0.75)
+        .border_curve(BorderCurve::Continuous)
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .active(|s| s.opacity(0.85))
         .disabled_style(|s| s.opacity(0.45));
 
     match variant {
-        ButtonVariant::Primary => base.bg(move || theme().primary).child(
-            text(label)
-                .text_xs()
-                .text_color(move || theme().primary_foreground),
-        ),
+        ButtonVariant::Primary => base
+            .bg(move || theme().primary)
+            .hover(|s| s.opacity(0.92))
+            .child(
+                text(label)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().primary_foreground),
+            ),
         ButtonVariant::Secondary => base
             .bg(move || theme().secondary)
             .border_1()
@@ -239,6 +262,7 @@ pub fn action_button(
             .child(
                 text(label)
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(move || theme().secondary_foreground),
             ),
         ButtonVariant::Ghost => base
@@ -259,20 +283,25 @@ pub fn action_button_with_tooltip(
         .on_press(on_press)
         .cursor(Cursor::Pointer)
         .h(px(28.0))
-        .px(px(10.0))
+        .px(px(11.0))
         .items_center()
         .justify_center()
         .rounded(move || theme().radius * 0.75)
+        .border_curve(BorderCurve::Continuous)
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .active(|s| s.opacity(0.85))
         .disabled_style(|s| s.opacity(0.45));
 
     match variant {
-        ButtonVariant::Primary => base.bg(move || theme().primary).child(
-            text(label)
-                .text_xs()
-                .text_color(move || theme().primary_foreground),
-        ),
+        ButtonVariant::Primary => base
+            .bg(move || theme().primary)
+            .hover(|s| s.opacity(0.92))
+            .child(
+                text(label)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().primary_foreground),
+            ),
         ButtonVariant::Secondary => base
             .bg(move || theme().secondary)
             .border_1()
@@ -281,6 +310,7 @@ pub fn action_button_with_tooltip(
             .child(
                 text(label)
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(move || theme().secondary_foreground),
             ),
         ButtonVariant::Ghost => base
@@ -297,35 +327,42 @@ pub fn sidebar_button(
 ) -> impl IntoElement {
     let base = button()
         .on_press(on_press)
+        .cursor(Cursor::Pointer)
         .w_full()
         .min_h(px(28.0))
-        .px(px(8.0))
-        .py(px(4.0))
+        .px(px(9.0))
+        .py(px(5.0))
         .flex_row()
         .items_center()
         .justify_start()
-        .rounded(move || theme().radius * 0.75)
+        .rounded(px(6.0))
+        .border_curve(BorderCurve::Continuous)
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .active(|s| s.opacity(0.85))
         .disabled_style(|s| s.opacity(0.45));
 
     match variant {
-        ButtonVariant::Primary => base.bg(move || theme().primary).child(
-            text(label)
-                .text_xs()
-                .text_left()
-                .text_color(move || theme().primary_foreground),
-        ),
+        ButtonVariant::Primary => base
+            .bg(move || theme().primary)
+            .hover(|s| s.opacity(0.92))
+            .child(
+                text(label)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_left()
+                    .text_color(move || theme().primary_foreground),
+            ),
         ButtonVariant::Secondary => base
-            .bg(move || theme().secondary)
+            .bg(move || theme().card)
             .border_1()
             .border_color(move || theme().border)
             .hover(|s| s.bg(move || theme().accent))
             .child(
                 text(label)
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_left()
-                    .text_color(move || theme().secondary_foreground),
+                    .text_color(move || theme().foreground),
             ),
         ButtonVariant::Ghost => base.hover(|s| s.bg(move || theme().accent)).child(
             text(label)
@@ -588,6 +625,170 @@ pub fn search_input_with_focus(
         .text_color(move || theme().foreground)
 }
 
+/// VS Code-inspired search input with a leading magnifying-glass icon, focus-within primary ring,
+/// continuous corners, and an inline red-on-hover clear button whenever the query is non-empty.
+pub fn search_input_with_clear(
+    placeholder: &'static str,
+    value: Signal<String>,
+    on_submit: impl Fn(&str) + 'static,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .h(px(32.0))
+        .px(px(9.0))
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_curve(BorderCurve::Continuous)
+        .bg(move || theme().background)
+        .border_1()
+        .border_color(move || theme().input)
+        .focus_within(|s| s.border_color(move || theme().primary))
+        .flex_row()
+        .items_center()
+        .child(icon_view_tinted(Icon::Search, 13.0, move || {
+            theme().muted_foreground
+        }))
+        .child(
+            input()
+                .value(move || value.get())
+                .on_change(move |next: &str| value.set(next.to_owned()))
+                .on_submit(on_submit)
+                .placeholder(placeholder)
+                .placeholder_color(|| color(theme().muted_foreground))
+                .caret_color(|| color(theme().primary))
+                .auto_focus(false)
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(28.0))
+                .text_xs()
+                .text_color(move || theme().foreground),
+        )
+        .child(when(
+            move || !value.with(String::is_empty),
+            move || {
+                close_x_button("Clear Search", 18.0, 10.0, 4.0, move || {
+                    value.set(String::new());
+                })
+            },
+        ))
+}
+
+/// Native spring-animated desktop pill switch modeled on `nsh-src/examples/gallery-rs` `Toggle`.
+///
+/// Slides a crisp circular thumb across the track using [`SWITCH_SPRING`] (snapping immediately
+/// when `reduce_motion()` is active), preserves full keyboard & screen-reader semantics via
+/// `nsh_base::button` + `selected`, and supports an optional `test_id`.
+pub fn toggle_switch(
+    test_id: Option<&'static str>,
+    a11y_label: &'static str,
+    checked: Signal<bool>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let thumb_pos = animated_value(if checked.get_untracked() { 1.0 } else { 0.0 });
+    let last_state = stored(checked.get_untracked());
+    effect(move || {
+        let is_on = checked.get();
+        if last_state.replace(is_on) != is_on {
+            let target = if is_on { 1.0 } else { 0.0 };
+            if reduce_motion() {
+                thumb_pos.set(target);
+            } else {
+                thumb_pos.spring(target, SWITCH_SPRING);
+            }
+        }
+    });
+
+    let mut switch_btn = button()
+        .accessibility_label(a11y_label)
+        .selected(move || checked.get())
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .w(px(SWITCH_WIDTH_PX))
+        .h(px(SWITCH_HEIGHT_PX))
+        .p(px(2.0))
+        .flex_shrink(0.0)
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .rounded(px(SWITCH_HEIGHT_PX * 0.5))
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(move || {
+            if checked.get() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if checked.get() {
+                theme().primary
+            } else {
+                theme().muted
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            view()
+                .w(px(SWITCH_THUMB_PX))
+                .h(px(SWITCH_THUMB_PX))
+                .rounded_full()
+                .bg(move || {
+                    if checked.get() {
+                        theme().primary_foreground
+                    } else {
+                        theme().background
+                    }
+                })
+                .border_1()
+                .border_color(move || {
+                    if checked.get() {
+                        AdaptiveColor::TRANSPARENT
+                    } else {
+                        theme().border
+                    }
+                })
+                .shadow_sm()
+                .bind_translate_x(&thumb_pos.interpolate(&[0.0, 1.0], &[0.0, SWITCH_TRAVEL_PX])),
+        );
+    if let Some(id) = test_id {
+        switch_btn = switch_btn.test_id(id);
+    }
+    switch_btn
+}
+
+/// Crisp vertical left accent indicator pill (`3px` wide) modeled on VS Code's Activity Bar /
+/// Explorer active row and `nsh-src/examples/gallery-rs` `shell.rs`.
+pub fn left_accent_bar(
+    active: impl Fn() -> bool + Copy + 'static,
+    height_px: f32,
+) -> impl IntoElement {
+    view()
+        .w(px(3.0))
+        .h(px(height_px))
+        .flex_shrink(0.0)
+        .rounded(px(1.5))
+        .bg(move || theme().primary)
+        .opacity(move || if active() { 1.0_f32 } else { 0.0_f32 })
+}
+
+/// Elevated grouped surface card (`theme().card`, continuous 10px corners, crisp 1px border)
+/// providing clean visual hierarchy for Settings groups and sidebar panel sections.
+#[must_use]
+pub fn surface_card() -> View {
+    view()
+        .w_full()
+        .flex_col()
+        .rounded(px(10.0))
+        .border_curve(BorderCurve::Continuous)
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .overflow_hidden()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,5 +806,15 @@ mod tests {
         );
         // Ensure `close_hover_fg()` parses cleanly as crisp white.
         let _fg = close_hover_fg();
+    }
+
+    #[test]
+    fn toggle_switch_geometry_keeps_thumb_centered_within_track() {
+        // 1px border on each side + 2px horizontal padding on each side = 6px total inset.
+        const {
+            let inner_track = SWITCH_WIDTH_PX - 2.0 - 4.0;
+            assert!((inner_track - SWITCH_THUMB_PX - SWITCH_TRAVEL_PX).abs() < f32::EPSILON);
+            assert!(SWITCH_HEIGHT_PX >= SWITCH_THUMB_PX + 6.0);
+        }
     }
 }

@@ -25,23 +25,32 @@ use typst_svg::SvgOptions;
 use crate::in_process::{run_on_large_stack, shared_font_store, shared_library};
 use crate::tools::{SymbolCategory, SymbolEntry, typst_symbol_catalog};
 
-/// Uniform Typst canvas width in points (`pt`) for every symbol tile so glyph proportions
-/// (`dot.op` vs `alpha` vs `Gamma` vs `integral` vs `arrow.l.r.double.long`) stay true to scale.
-const SYMBOL_PAGE_WIDTH_PT: f32 = 32.0;
+/// Uniform square Typst SVG canvas size in points (`pt`) for every symbol tile.
+///
+/// The compiled vector artwork fills up to `95%` (`22.8pt` inside `24pt`) so the UI's user-configurable
+/// `Symbol Fill (%)` setting (default `92%`, range `50%..=100%`) controls visual box fill live on the GPU
+/// without ever recompiling SVGs, while keeping true relative typographic proportions (`dot.op` vs
+/// `alpha` vs `Gamma` vs `integral` vs `arrow.l.r.double.long`).
+const SYMBOL_PAGE_SIZE_PT: f32 = 24.0;
 
-/// Uniform Typst canvas height in points (`pt`) for every symbol tile.
-const SYMBOL_PAGE_HEIGHT_PT: f32 = 29.0;
+/// Base Typst math font size in points (`pt`) inside the `24pt x 24pt` square canvas.
+const SYMBOL_FONT_SIZE_PT: f32 = 20.5;
 
-/// Base Typst math font size in points (`pt`) inside the `32pt x 29pt` em-box canvas.
-const SYMBOL_FONT_SIZE_PT: f32 = 17.0;
+/// Safe maximum width inside the `24pt x 24pt` canvas (`2.4pt` horizontal margin per side so
+/// italic swashes on double/surface integrals and wide long arrows never touch the SVG edge).
+const SYMBOL_FIT_LIMIT_W_PT: f32 = 19.2;
 
-/// Typographic em-strut height in points (`0.75em` ascent + `0.25em` descent = `17.0pt`, centered
-/// on the `0.25em` OpenType `MATH` axis) so Greek letters share a consistent baseline while
-/// operators, arrows, relations, and `degree` vs `compose` preserve true vertical positions.
-const SYMBOL_STRUT_HEIGHT_PT: f32 = 17.0;
+/// Safe maximum height inside the `24pt x 24pt` canvas (`3.0pt` vertical margin per side so
+/// tall integrals and stacked accents never touch the top or bottom SVG edge).
+const SYMBOL_FIT_LIMIT_H_PT: f32 = 18.0;
 
-/// Typographic em-strut baseline descent in points (`0.25em` at `17.0pt`).
-const SYMBOL_STRUT_BASELINE_PT: f32 = 4.25;
+/// Typographic em-strut height in points (`0.75em` ascent + `0.25em` descent centered on the
+/// OpenType `MATH` axis) matching `SYMBOL_FONT_SIZE_PT` so Greek letters share a consistent
+/// baseline while `degree` vs `compose` preserve distinct vertical positions.
+const SYMBOL_STRUT_HEIGHT_PT: f32 = 20.5;
+
+/// Typographic em-strut baseline descent in points (`0.25em` of `SYMBOL_STRUT_HEIGHT_PT`).
+const SYMBOL_STRUT_BASELINE_PT: f32 = 5.125;
 
 /// Pre-rendered vector `<svg>` markup and inline `data:image/svg+xml;base64,...` URI for one symbol.
 #[derive(Debug, Clone)]
@@ -289,17 +298,29 @@ fn build_symbol_svg_catalog() -> HashMap<&'static str, SymbolSvgAsset> {
 }
 
 fn build_batch_typst_source(catalog: &[SymbolEntry]) -> String {
-    let mut src = String::with_capacity(catalog.len() * 112 + 256);
+    let mut src = String::with_capacity(catalog.len() * 48 + 768);
     let _ = writeln!(
         src,
         "#set text(font: (\"New Computer Modern Math\", \"New Computer Modern\"), size: {SYMBOL_FONT_SIZE_PT}pt, fill: rgb(\"#000000\"))"
     );
+    let _ = writeln!(
+        src,
+        "#let sym-tile(raw, dy: 0pt, shrink: 1.0) = page(width: {SYMBOL_PAGE_SIZE_PT}pt, height: {SYMBOL_PAGE_SIZE_PT}pt, margin: 0pt, fill: none)[#context {{\n  let m = measure(raw)\n  let sx = if m.width > {SYMBOL_FIT_LIMIT_W_PT}pt {{ {SYMBOL_FIT_LIMIT_W_PT}pt / m.width }} else {{ 1.0 }}\n  let sy = if m.height > {SYMBOL_FIT_LIMIT_H_PT}pt {{ {SYMBOL_FIT_LIMIT_H_PT}pt / m.height }} else {{ 1.0 }}\n  let factor = calc.min(sx, sy) * shrink\n  if factor < 0.999 {{\n    place(center + horizon, dy: dy, scale(x: factor * 100%, y: factor * 100%, reflow: true, raw))\n  }} else {{\n    place(center + horizon, dy: dy)[#box(width: 0pt, height: {SYMBOL_STRUT_HEIGHT_PT}pt, baseline: {SYMBOL_STRUT_BASELINE_PT}pt)#raw]\n  }}\n}}]"
+    );
     for entry in catalog {
         let expr = symbol_typst_math_expr(entry);
-        let _ = writeln!(
-            src,
-            "#page(width: {SYMBOL_PAGE_WIDTH_PT}pt, height: {SYMBOL_PAGE_HEIGHT_PT}pt, margin: 0pt, fill: none)[#place(center + horizon)[#box(width: 0pt, height: {SYMBOL_STRUT_HEIGHT_PT}pt, baseline: {SYMBOL_STRUT_BASELINE_PT}pt)${expr}$]]"
-        );
+        if matches!(entry.typst_name, "cedilla" | "ogonek") {
+            let _ = writeln!(src, "#sym-tile(${expr}$, dy: -1.0pt, shrink: 0.90)");
+        } else if entry.category == SymbolCategory::Accent || entry.typst_name == "angstrom" {
+            let _ = writeln!(src, "#sym-tile(${expr}$, dy: 2.0pt, shrink: 0.90)");
+        } else if matches!(
+            entry.typst_name,
+            "integral.double" | "integral.surf" | "product" | "product.co"
+        ) {
+            let _ = writeln!(src, "#sym-tile(${expr}$, shrink: 0.88)");
+        } else {
+            let _ = writeln!(src, "#sym-tile(${expr}$)");
+        }
     }
     src
 }
