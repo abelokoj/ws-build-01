@@ -8,10 +8,14 @@
 
 #![forbid(unsafe_code)]
 
-use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
-use nsh_core::element::Style as InlineStyle;
-use nsh_core::prelude::{Hsla, SharedString, hsla};
+use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange, EditorStyles};
+use nsh_base::text_view::PartStyle;
+use nsh_base::theme;
+use nsh_core::element::{AdaptiveColor, BorderCurve, Style as InlineStyle, StyleRefinement};
+use nsh_core::prelude::{FontWeight, Hsla, SharedString, Styled, hsla, px};
 use nsh_core::{Color, PropertyValue, StyleKey};
+
+use crate::settings::CurrentLineStyle;
 
 /// Upper byte bound for automatic matching-word highlighting to keep large files responsive.
 const MAX_AUTO_WORD_HIGHLIGHT_BYTES: usize = 256 * 1024;
@@ -27,6 +31,177 @@ const MIN_WORD_QUERY_CHARS: usize = 2;
 
 /// Maximum trimmed length (in Unicode scalar values) allowed for auto-word highlighting.
 const MAX_WORD_QUERY_CHARS: usize = 64;
+
+/// Parses a static `#RRGGBB` color string into [`Hsla`].
+fn static_hex(hex: &str) -> Hsla {
+    Hsla::parse_hex(hex).expect("valid static hex color")
+}
+
+/// Builds native NSH [`EditorStyles`] for the active (current) editor line band and framed
+/// rounded-square active line-number gutter badge according to [`CurrentLineStyle`].
+///
+/// - **Option 1 (`AccentBand`, Default)**: Theme-adaptive soft `primary` tint band + `3px` left
+///   accent bar + subtle top/bottom hairlines + theme-tinted rounded-square framed line number.
+/// - **Option 2 (`WarmAmber`)**: Warm editorial amber spotlight + warm left bar + warm framed
+///   rounded-square line number (separates cleanly from cool code keywords and blue selections).
+/// - **Option 3 (`NeutralFramed`)**: Crisp neutral slate band + top/bottom borders (zero color cast
+///   over syntax or color swatches) + tactile slate rounded-square framed line number badge.
+/// - **`Off`**: Returns empty [`EditorStyles::default`].
+#[must_use]
+pub fn build_current_line_editor_styles(style: CurrentLineStyle, dark_mode: bool) -> EditorStyles {
+    if matches!(style, CurrentLineStyle::AccentBand) {
+        let t = theme();
+        build_current_line_editor_styles_with_colors(style, dark_mode, t.primary, t.foreground)
+    } else {
+        build_current_line_editor_styles_with_colors(
+            style,
+            dark_mode,
+            AdaptiveColor::TRANSPARENT,
+            AdaptiveColor::TRANSPARENT,
+        )
+    }
+}
+
+/// Pure color-parameterized builder for [`build_current_line_editor_styles`] so all four modes can
+/// be deterministically tested without a live reactive NSH runtime.
+#[must_use]
+fn build_current_line_editor_styles_with_colors(
+    style: CurrentLineStyle,
+    dark_mode: bool,
+    primary: AdaptiveColor,
+    foreground: AdaptiveColor,
+) -> EditorStyles {
+    let mut out = EditorStyles::default();
+    if !style.is_enabled() {
+        return out;
+    }
+
+    match style {
+        CurrentLineStyle::AccentBand => {
+            let line_bg = primary.opacity(if dark_mode { 0.17 } else { 0.11 });
+            let border_tb = primary.opacity(if dark_mode { 0.34 } else { 0.24 });
+            let left_bar = primary;
+            let badge_bg = primary.opacity(if dark_mode { 0.28 } else { 0.18 });
+            let badge_border = primary.opacity(if dark_mode { 0.65 } else { 0.55 });
+
+            out.active_line = Some(PartStyle(
+                StyleRefinement::default()
+                    .bg(line_bg)
+                    .border_t_1()
+                    .border_b_1()
+                    .border_l(px(3.0))
+                    .border_t_color(border_tb)
+                    .border_b_color(border_tb)
+                    .border_l_color(left_bar)
+                    .into(),
+            ));
+            out.active_line_number = Some(PartStyle(
+                StyleRefinement::default()
+                    .bg(badge_bg)
+                    .border(px(1.5))
+                    .border_color(badge_border)
+                    .rounded(px(5.5))
+                    .border_curve(BorderCurve::Continuous)
+                    .px(px(3.0))
+                    .text_center()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(foreground)
+                    .into(),
+            ));
+        }
+        CurrentLineStyle::WarmAmber => {
+            let (line_bg, border_tb, left_bar, badge_bg, badge_border, num_fg) = if dark_mode {
+                (
+                    static_hex("#3a2f18"),
+                    static_hex("#6b5523"),
+                    static_hex("#f59e0b"),
+                    static_hex("#4f3e1d"),
+                    static_hex("#b68d3b"),
+                    static_hex("#fffbeb"),
+                )
+            } else {
+                (
+                    static_hex("#fff5cc"),
+                    static_hex("#f2d379"),
+                    static_hex("#d97706"),
+                    static_hex("#f3df9b"),
+                    static_hex("#b88c32"),
+                    static_hex("#1c1917"),
+                )
+            };
+
+            out.active_line = Some(PartStyle(
+                StyleRefinement::default()
+                    .bg(line_bg)
+                    .border_t_1()
+                    .border_b_1()
+                    .border_l(px(3.0))
+                    .border_t_color(border_tb)
+                    .border_b_color(border_tb)
+                    .border_l_color(left_bar)
+                    .into(),
+            ));
+            out.active_line_number = Some(PartStyle(
+                StyleRefinement::default()
+                    .bg(badge_bg)
+                    .border(px(1.5))
+                    .border_color(badge_border)
+                    .rounded(px(5.5))
+                    .border_curve(BorderCurve::Continuous)
+                    .px(px(3.0))
+                    .text_center()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(num_fg)
+                    .into(),
+            ));
+        }
+        CurrentLineStyle::NeutralFramed => {
+            let (line_bg, border_tb, badge_bg, badge_border, num_fg) = if dark_mode {
+                (
+                    static_hex("#242b38"),
+                    static_hex("#4b5870"),
+                    static_hex("#353b4b"),
+                    static_hex("#7a8296"),
+                    static_hex("#ffffff"),
+                )
+            } else {
+                (
+                    static_hex("#eef2f7"),
+                    static_hex("#b8c4d4"),
+                    static_hex("#d1cfd9"),
+                    static_hex("#9c9ba3"),
+                    static_hex("#000000"),
+                )
+            };
+
+            out.active_line = Some(PartStyle(
+                StyleRefinement::default()
+                    .bg(line_bg)
+                    .border_t_1()
+                    .border_b_1()
+                    .border_t_color(border_tb)
+                    .border_b_color(border_tb)
+                    .into(),
+            ));
+            out.active_line_number = Some(PartStyle(
+                StyleRefinement::default()
+                    .bg(badge_bg)
+                    .border(px(1.5))
+                    .border_color(badge_border)
+                    .rounded(px(5.5))
+                    .border_curve(BorderCurve::Continuous)
+                    .px(px(3.0))
+                    .text_center()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(num_fg)
+                    .into(),
+            ));
+        }
+        CurrentLineStyle::Off => {}
+    }
+
+    out
+}
 
 /// Summary of auto-highlighted word occurrences in the active buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -868,5 +1043,50 @@ fn pair<'a, 'b>(x: &'a str, y: &'b str) -> &'a [u8] {
         assert_eq!(extract_fg(&decs[1]), Some(red));
         assert_eq!(extract_fg(&decs[2]), Some(Color::from(palette[0])));
         assert_eq!(extract_fg(&decs[3]), Some(red));
+    }
+
+    #[test]
+    fn current_line_editor_styles_populate_active_line_and_framed_number_for_all_options() {
+        let primary: AdaptiveColor = static_hex("#2563eb").into();
+        let foreground: AdaptiveColor = static_hex("#0f172a").into();
+        for dark in [false, true] {
+            let off = build_current_line_editor_styles_with_colors(
+                CurrentLineStyle::Off,
+                dark,
+                primary,
+                foreground,
+            );
+            assert!(off.active_line.is_none());
+            assert!(off.active_line_number.is_none());
+
+            let opt1 = build_current_line_editor_styles_with_colors(
+                CurrentLineStyle::AccentBand,
+                dark,
+                primary,
+                foreground,
+            );
+            let opt2 = build_current_line_editor_styles_with_colors(
+                CurrentLineStyle::WarmAmber,
+                dark,
+                primary,
+                foreground,
+            );
+            let opt3 = build_current_line_editor_styles_with_colors(
+                CurrentLineStyle::NeutralFramed,
+                dark,
+                primary,
+                foreground,
+            );
+            for st in [&opt1, &opt2, &opt3] {
+                assert!(st.active_line.is_some(), "active_line must be styled");
+                assert!(
+                    st.active_line_number.is_some(),
+                    "active_line_number framed badge must be styled"
+                );
+            }
+            assert_ne!(opt1.active_line, opt2.active_line);
+            assert_ne!(opt2.active_line, opt3.active_line);
+            assert_ne!(opt2.active_line_number, opt3.active_line_number);
+        }
     }
 }

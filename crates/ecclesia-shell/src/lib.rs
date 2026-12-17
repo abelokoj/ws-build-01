@@ -36,6 +36,7 @@ pub mod split_diff;
 pub mod start_page;
 pub mod sticky_scroll;
 mod tab_context_menu;
+pub mod tab_list_dropdown;
 pub mod tasks_runner;
 mod trouble_ui;
 pub mod typst_assist;
@@ -126,7 +127,8 @@ use ecclesia_ui::theme::{
     apply as apply_theme, code_font_stack_for,
 };
 use editor_visuals::{
-    WordMatchSummary, compute_auto_word_highlight_decorations, compute_rainbow_bracket_decorations,
+    WordMatchSummary, build_current_line_editor_styles, compute_auto_word_highlight_decorations,
+    compute_rainbow_bracket_decorations,
 };
 use file_drop::{
     DroppedFileKind, MAX_DROPPED_FILE_BYTES, classify_dropped_file, format_typst_dropped_asset,
@@ -214,6 +216,9 @@ use split_diff::{
 };
 use start_page::start_page_view;
 use sticky_scroll::{compute_sticky_scopes, sticky_scroll_bar_view};
+use tab_list_dropdown::{
+    TITLEBAR_DROPDOWN_LEFT_SPACER_PX, tab_list_dropdown_overlay, tab_list_trigger_button,
+};
 use tasks_runner::{
     TasksModalAction, TasksModalState, WorkspaceTask, discover_workspace_tasks, tasks_modal_view,
 };
@@ -510,6 +515,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let spell_check_enabled = signal(services.with(|s| s.user_settings.spell_check_enabled));
     let show_whitespaces = signal(services.with(|s| s.user_settings.show_whitespaces));
     let show_line_numbers = signal(services.with(|s| s.user_settings.show_line_numbers));
+    let current_line_style = signal(services.with(|s| s.user_settings.parsed_current_line_style()));
+    let tab_list_open = signal(false);
     let spell_rev = signal(0_u64);
     let style_token_rev = signal(0_u64);
     let selected_text_sig = signal(String::new());
@@ -2369,6 +2376,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             s.user_settings.pigments_enabled = pigments_enabled.get_untracked();
             s.user_settings.local_history_enabled = local_history_enabled.get_untracked();
             s.user_settings.explorer_hide_binaries = explorer_hide_binaries.get_untracked();
+            s.user_settings.current_line_style =
+                current_line_style.get_untracked().as_id().to_owned();
             s.save_editor_preferences(
                 word_wrap.get_untracked(),
                 spell_check_enabled.get_untracked(),
@@ -4602,6 +4611,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             || summary_open.get_untracked()
             || ws_dialog_state.get_untracked() != WorkspaceDialogState::Closed
             || ws_popover_open.get_untracked()
+            || tab_list_open.get_untracked()
             || break_mode.get_untracked()
             || fuzzy_picker.with_untracked(|f| f.open)
             || grug_far.with_untracked(|g| g.open)
@@ -4632,6 +4642,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         CommandId::ToggleQuickCommands => {
             quick_query.set(String::new());
             quick_open.update(|v| *v = !*v);
+        }
+        CommandId::ToggleTabList => {
+            close_ws_dialogs();
+            tab_list_open.update(|v| *v = !*v);
         }
         CommandId::ToggleSidePanel => {
             trigger_panel_resize_animation(resolve_motion_mode());
@@ -6938,6 +6952,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 editor_font_size,
                 word_wrap,
                 show_line_numbers,
+                current_line_style,
                 show_whitespaces,
                 spell_check_enabled,
                 auto_pairs_enabled,
@@ -7148,6 +7163,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 editor_font_family.set(defaults.editor_font_family);
                 word_wrap.set(defaults.word_wrap);
                 show_line_numbers.set(defaults.show_line_numbers);
+                current_line_style.set(settings::CurrentLineStyle::from_id(
+                    &defaults.current_line_style,
+                ));
                 show_whitespaces.set(defaults.show_whitespaces);
                 spell_check_enabled.set(defaults.spell_check_enabled);
                 auto_pairs_enabled.set(defaults.auto_pairs_enabled);
@@ -7277,6 +7295,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             || summary_open.get_untracked()
             || ws_dialog_state.get_untracked() != WorkspaceDialogState::Closed
             || ws_popover_open.get_untracked()
+            || tab_list_open.get_untracked()
             || break_mode.get_untracked()
             || fuzzy_picker.with_untracked(|f| f.open)
             || grug_far.with_untracked(|g| g.open)
@@ -7336,6 +7355,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             }
             if ws_dialog_state.get_untracked() != WorkspaceDialogState::Closed {
                 close_ws_dialogs();
+                return true;
+            }
+            if tab_list_open.get_untracked() {
+                tab_list_open.set(false);
                 return true;
             }
             if fuzzy_picker.with_untracked(|f| f.open) {
@@ -7547,6 +7570,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             || summary_open.get()
             || ws_dialog_state.get() != WorkspaceDialogState::Closed
             || ws_popover_open.get()
+            || tab_list_open.get()
             || break_mode.get()
             || fuzzy_picker.with(|f| f.open)
             || grug_far.with(|g| g.open)
@@ -7599,6 +7623,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             || summary_open.get()
             || ws_dialog_state.get() != WorkspaceDialogState::Closed
             || ws_popover_open.get()
+            || tab_list_open.get()
             || break_mode.get()
             || fuzzy_picker.with(|f| f.open)
             || grug_far.with(|g| g.open)
@@ -8839,7 +8864,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         .flex_1()
                         .min_w(px(0.0))
                         .overflow_hidden()
-                        .px(px(8.0))
+                        .pl(px(8.0))
+                        .pr(px(4.0))
                         .flex_row()
                         .items_center()
                         .gap_1()
@@ -8908,6 +8934,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         )
                         // EcclesiaPDF-style Workspace Switcher Button (Phosphor vector / custom emoji icon)
                         .child(workspace_switcher_button(wb, ws_dialog_state, move || {
+                            tab_list_open.set(false);
                             ws_dialog_state.update(|cur| {
                                 *cur = if *cur == WorkspaceDialogState::Switcher {
                                     WorkspaceDialogState::Closed
@@ -9156,14 +9183,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 move || dispatch(CommandId::CycleThemeFamily),
                             ),
                         ))
-                        // Clear >=2 cm (~80 logical px) draggable buffer before window minimize/maximize/close (1)
+                        // Fixed 2 cm (~76 logical px) draggable buffer strictly to the left of the
+                        // top-right Tab List dropdown icon, keeping the dropdown seated right beside
+                        // the 3 native window caption icons on the right (forming a 4-icon cluster).
                         .child(
                             view()
                                 .test_id("titlebar-caption-spacer")
-                                .w(px(80.0))
+                                .w(px(TITLEBAR_DROPDOWN_LEFT_SPACER_PX))
+                                .min_w(px(TITLEBAR_DROPDOWN_LEFT_SPACER_PX))
+                                .max_w(px(TITLEBAR_DROPDOWN_LEFT_SPACER_PX))
                                 .h_full()
                                 .flex_shrink(0.0),
-                        ),
+                        )
+                        .child(tab_list_trigger_button(tab_list_open, move || {
+                            dispatch(CommandId::ToggleTabList);
+                        })),
                 ),
         )
         // 1b. Two-Level Colored Tab Stack Secondary Sub-Row (Vivaldi signature feature!)
@@ -9995,7 +10029,22 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     }
                                                                                 })
                                                                                 .indent_guides(true)
-                                                                                .active_line(true)
+                                                                                .active_line(move || {
+                                                                                    current_line_style
+                                                                                        .get()
+                                                                                        .is_enabled()
+                                                                                })
+                                                                                .styles(move || {
+                                                                                    let _fam =
+                                                                                        family_idx
+                                                                                            .get();
+                                                                                    build_current_line_editor_styles(
+                                                                                        current_line_style
+                                                                                            .get(),
+                                                                                        dark_mode
+                                                                                            .get(),
+                                                                                    )
+                                                                                })
                                                                                 .search(move || {
                                                                                     find_bar.with(
                                                                                         EditorFindBarState::to_editor_search,
@@ -11725,6 +11774,37 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 }
             },
             close_ws_dialogs,
+        ))
+        // 4b. Top-Right Searchable Tab List Dropdown (Open Tabs by Workspace + Recently Closed)
+        .child(tab_list_dropdown_overlay(
+            tab_list_open,
+            wb,
+            metrics.title_bar_height,
+            {
+                let cx_tab_list = panel_cx;
+                move |ws_id: WorkspaceId, tid: TabId| {
+                    home_open.set(false);
+                    hex_mode.set(false);
+                    cx_tab_list.wb.update(|w| {
+                        if w.active_workspace != ws_id {
+                            w.switch_workspace(ws_id);
+                        }
+                    });
+                    activate_tab_in_context(&cx_tab_list, tid);
+                }
+            },
+            {
+                let cx_tab_close = panel_cx;
+                move |tid: TabId| {
+                    close_preview_tab(tid);
+                    cx_tab_close.wb.update(|w| {
+                        w.close_tab(tid);
+                    });
+                    sync_active_tab_into_signals(&cx_tab_close);
+                }
+            },
+            move || dispatch(CommandId::RestoreLastClosed),
+            move || tab_list_open.set(false),
         ))
         // 5. Floating Document Word Count & Prose Readability Summary Popover
         .child(when(

@@ -74,6 +74,83 @@ pub fn symbol_box_wheel_delta_px(delta: nsh_core::WheelDelta) -> i16 {
     }
 }
 
+/// Configurable visual style for the active (current) line highlight and framed active line-number
+/// gutter badge inside the editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurrentLineStyle {
+    /// Option 1 (Default): Theme-adaptive soft primary accent band + 3px left bar + tinted framed line number.
+    #[default]
+    AccentBand,
+    /// Option 2: Warm amber editorial spotlight + warm framed line number.
+    WarmAmber,
+    /// Option 3: Crisp neutral slate framed band + tactile gray framed line number badge.
+    NeutralFramed,
+    /// Disable current-line highlighting completely.
+    Off,
+}
+
+impl CurrentLineStyle {
+    /// Ordered options displayed in Settings > Editor.
+    pub const ALL: [Self; 4] = [
+        Self::AccentBand,
+        Self::WarmAmber,
+        Self::NeutralFramed,
+        Self::Off,
+    ];
+
+    /// Parses a persisted string identifier into a [`CurrentLineStyle`], defaulting to Option 1.
+    #[must_use]
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "warm-amber" | "warm_amber" | "amber" | "option2" | "2" => Self::WarmAmber,
+            "neutral-framed" | "neutral_framed" | "neutral" | "option3" | "3" => {
+                Self::NeutralFramed
+            }
+            "off" | "none" | "disabled" => Self::Off,
+            _ => Self::AccentBand,
+        }
+    }
+
+    /// Stable persisted identifier stored in `settings.json`.
+    #[must_use]
+    pub const fn as_id(self) -> &'static str {
+        match self {
+            Self::AccentBand => "accent-band",
+            Self::WarmAmber => "warm-amber",
+            Self::NeutralFramed => "neutral-framed",
+            Self::Off => "off",
+        }
+    }
+
+    /// Human-readable option label for Settings UI buttons and accessibility labels.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AccentBand => "Option 1: Accent Band",
+            Self::WarmAmber => "Option 2: Warm Amber",
+            Self::NeutralFramed => "Option 3: Neutral Framed",
+            Self::Off => "Off",
+        }
+    }
+
+    /// Stable `test_id` for this option button inside `Settings > Editor`.
+    #[must_use]
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::AccentBand => "setting-current-line-accent-band",
+            Self::WarmAmber => "setting-current-line-warm-amber",
+            Self::NeutralFramed => "setting-current-line-neutral-framed",
+            Self::Off => "setting-current-line-off",
+        }
+    }
+
+    /// Whether active-line rendering should be enabled on the editor.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Persisted user configuration for Ecclesia Editor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -119,6 +196,9 @@ pub struct UserSettings {
     pub show_whitespaces: bool,
     /// Show gutter line numbers.
     pub show_line_numbers: bool,
+    /// Visual style for the active (current) line highlight and framed gutter line-number badge
+    /// (`"accent-band"` = Option 1 default, `"warm-amber"` = Option 2, `"neutral-framed"` = Option 3, `"off"`).
+    pub current_line_style: String,
     /// Preferred editor code font family (default `"Maple Mono NF"`: bundled with Regular, Bold,
     /// true cursive Italic, and Bold Italic).
     pub editor_font_family: String,
@@ -222,6 +302,7 @@ impl Default for UserSettings {
             spell_check_enabled: true,
             show_whitespaces: false,
             show_line_numbers: true,
+            current_line_style: CurrentLineStyle::AccentBand.as_id().to_owned(),
             editor_font_family: "Maple Mono NF".to_owned(),
             editor_font_size_x10: 130,
             auto_pairs_enabled: true,
@@ -415,6 +496,13 @@ impl UserSettings {
     #[must_use]
     pub fn parsed_rail_icon_pack(&self) -> RailIconPack {
         RailIconPack::from_id(&self.rail_icon_pack).unwrap_or_default()
+    }
+
+    /// Parses [`Self::current_line_style`] into a [`CurrentLineStyle`], defaulting to Option 1
+    /// ([`CurrentLineStyle::AccentBand`]).
+    #[must_use]
+    pub fn parsed_current_line_style(&self) -> CurrentLineStyle {
+        CurrentLineStyle::from_id(&self.current_line_style)
     }
 
     /// Builds an [`ecclesia_typst::MathConcealConfig`] from the user's persisted Typst math
@@ -775,6 +863,7 @@ mod tests {
             spell_check_enabled: true,
             show_whitespaces: true,
             show_line_numbers: true,
+            current_line_style: "warm-amber".to_owned(),
             editor_font_family: "JetBrains Mono".to_owned(),
             editor_font_size_x10: 150,
             auto_pairs_enabled: false,
@@ -823,7 +912,39 @@ mod tests {
             loaded.parsed_rail_icon_pack(),
             RailIconPack::ClassicTactileAero
         );
+        assert_eq!(
+            loaded.parsed_current_line_style(),
+            CurrentLineStyle::WarmAmber
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_line_style_parses_all_variants_with_option1_default() {
+        assert_eq!(CurrentLineStyle::default(), CurrentLineStyle::AccentBand);
+        assert_eq!(
+            UserSettings::default().parsed_current_line_style(),
+            CurrentLineStyle::AccentBand
+        );
+        assert_eq!(
+            CurrentLineStyle::from_id("accent-band"),
+            CurrentLineStyle::AccentBand
+        );
+        assert_eq!(
+            CurrentLineStyle::from_id("warm-amber"),
+            CurrentLineStyle::WarmAmber
+        );
+        assert_eq!(
+            CurrentLineStyle::from_id("neutral-framed"),
+            CurrentLineStyle::NeutralFramed
+        );
+        assert_eq!(CurrentLineStyle::from_id("off"), CurrentLineStyle::Off);
+        assert_eq!(
+            CurrentLineStyle::from_id("unknown-legacy-value"),
+            CurrentLineStyle::AccentBand
+        );
+        assert!(CurrentLineStyle::AccentBand.is_enabled());
+        assert!(!CurrentLineStyle::Off.is_enabled());
     }
 
     #[test]

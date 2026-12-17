@@ -232,6 +232,7 @@ const GLOBAL_SHORTCUT_KEYS: &[&str] = &[
     "alt+shift+d",
     "mod+shift+alt+d",
     "mod+shift+alt+p",
+    "mod+shift+a",
     "alt+f12",
     "alt+f3",
     "mod+alt+v",
@@ -274,6 +275,7 @@ pub(crate) fn register_shell_shortcuts(
     bind("f1", CommandId::ToggleQuickCommands);
     bind("f2", CommandId::ToggleQuickCommands);
     bind("mod+shift+p", CommandId::ToggleQuickCommands);
+    bind("mod+shift+a", CommandId::ToggleTabList);
     // Standard VS Code / Zed `Ctrl+P`: Quick Open File Picker (`Ctrl+Shift+P` / `F1` / `F2` = Command Palette).
     bind("mod+p", CommandId::OpenFuzzyPickerFiles);
     // Document-aware `Ctrl+B`: Bold while typing inside Markdown/Typst, Sidebar toggle otherwise

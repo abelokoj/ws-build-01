@@ -2853,4 +2853,119 @@ mod tests {
         h.wait_for("alpha")
             .expect("alpha compact label restored after re-enabling Names in Settings");
     }
+
+    #[test]
+    fn current_line_styles_and_top_right_tab_list_dropdown_work_end_to_end() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("ecclesia_curline_tablist_e2e");
+        let doc = tmp.0.join("notes.typ");
+        std::fs::write(&doc, "= Heading\n\nLine two\nLine three\n").expect("write test doc");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![doc],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1440.0), px(900.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("notes.typ").expect("tab mounted");
+
+        // 1. Default Current Line Highlight is Option 1 (Accent Band), and Settings > Editor lets
+        //    the user switch cleanly to Option 2 (Warm Amber), Option 3 (Neutral Framed), and back.
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).parsed_current_line_style(),
+            ecclesia_shell::settings::CurrentLineStyle::AccentBand
+        );
+
+        h.press_key("ctrl+,").expect("open Settings modal");
+        h.press("Settings Category: Editor")
+            .expect("focus Editor category");
+        h.wait_for("Current Line Highlight")
+            .expect("Current Line Highlight selector visible in Settings > Editor");
+
+        h.press("id:setting-current-line-warm-amber")
+            .expect("select Option 2: Warm Amber");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).parsed_current_line_style(),
+            ecclesia_shell::settings::CurrentLineStyle::WarmAmber
+        );
+
+        h.press("id:setting-current-line-neutral-framed")
+            .expect("select Option 3: Neutral Framed");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).parsed_current_line_style(),
+            ecclesia_shell::settings::CurrentLineStyle::NeutralFramed
+        );
+
+        h.press("id:setting-current-line-accent-band")
+            .expect("restore Option 1: Accent Band default");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).parsed_current_line_style(),
+            ecclesia_shell::settings::CurrentLineStyle::AccentBand
+        );
+        h.press_key("escape").expect("close Settings modal");
+
+        // 2. Top-right Tab List dropdown button sits tightly right of the fixed 2 cm (~76px) spacer.
+        h.wait_for("id:titlebar-caption-spacer")
+            .expect("fixed 2cm spacer present");
+        h.wait_for("id:titlebar-tab-list-btn")
+            .expect("top-right Tab List dropdown trigger present");
+        let spacer_node = h
+            .screen()
+            .layout("id:titlebar-caption-spacer")
+            .expect("query spacer layout")
+            .expect("spacer node bounds");
+        let btn_node = h
+            .screen()
+            .layout("id:titlebar-tab-list-btn")
+            .expect("query tab list button layout")
+            .expect("tab list button bounds");
+        assert!(
+            (spacer_node.bounds.size.width.0 - 76.0).abs() < 1.0,
+            "left spacer must remain fixed at 2cm (~76px), got {}",
+            spacer_node.bounds.size.width.0
+        );
+        assert!(
+            btn_node.bounds.origin.x.0
+                >= spacer_node.bounds.origin.x.0 + spacer_node.bounds.size.width.0 - 1.0,
+            "tab list dropdown button must sit to the right of the 2cm spacer"
+        );
+        assert!(
+            (btn_node.bounds.size.width.0 - 24.0).abs() < 1.0
+                && (btn_node.bounds.size.height.0 - 22.0).abs() < 1.0,
+            "tab list dropdown bounding box must be compact 24x22, got {}x{}",
+            btn_node.bounds.size.width.0,
+            btn_node.bounds.size.height.0
+        );
+
+        // 3. Clicking the button opens the searchable workspace-grouped Tab List dropdown, and Escape closes it.
+        h.press("id:titlebar-tab-list-btn")
+            .expect("click top-right Tab List dropdown button");
+        h.wait_for("id:tab-list-dropdown")
+            .expect("Tab List dropdown overlay mounted");
+        h.wait_for("Open Tabs")
+            .expect("Open Tabs header visible in Tab List dropdown");
+        h.wait_for("notes.typ")
+            .expect("active open tab listed in Tab List dropdown");
+
+        h.press_key("escape")
+            .expect("Escape dismisses Tab List dropdown");
+        h.wait_for_gone(
+            "id:tab-list-dropdown",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("Tab List dropdown closed on Escape");
+
+        // 4. Ctrl+Shift+A shortcut also opens the Tab List dropdown cleanly.
+        h.press_key("ctrl+shift+a")
+            .expect("Ctrl+Shift+A opens Tab List dropdown");
+        h.wait_for("id:tab-list-dropdown")
+            .expect("Tab List dropdown opened via Ctrl+Shift+A");
+        h.press_key("escape")
+            .expect("Escape dismisses Tab List dropdown");
+    }
 }

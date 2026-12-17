@@ -6,6 +6,8 @@
 pub enum CommandId {
     /// Open or close Quick Commands (`F2` / `Ctrl+Shift+P`).
     ToggleQuickCommands,
+    /// Open or close the top-right searchable Tab List dropdown (`Ctrl+Shift+A`).
+    ToggleTabList,
     /// Open or close the active Side Panel drawer (`F4`).
     ToggleSidePanel,
     /// Toggle Docked vs Floating auto-close side panel behavior.
@@ -1432,6 +1434,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Quick Commands",
         category: "Workbench",
         shortcut: "F2",
+    },
+    CommandSpec {
+        id: CommandId::ToggleTabList,
+        title: "Open Tab List Dropdown (Search Open & Closed Tabs)",
+        category: "Workbench",
+        shortcut: "Ctrl+Shift+A",
     },
     CommandSpec {
         id: CommandId::OpenFuzzyPickerFiles,

@@ -446,6 +446,29 @@ pub fn icon_view_tinted(
         .text_color(tint)
 }
 
+/// Standalone SVG markup for the bold rounded-cap downward chevron used inside the compact
+/// top-right titlebar Tab List dropdown trigger.
+#[must_use]
+pub fn bold_chevron_down_svg(stroke: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{stroke}" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8.5L12 15.5L19 8.5"/></svg>"#
+    )
+}
+
+/// Renders the bold rounded-cap downward chevron vector at `size_px` with reactive `tint` color.
+pub fn bold_chevron_down_view(
+    size_px: f32,
+    tint: impl Fn() -> nsh_core::element::AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    static URI: OnceLock<String> = OnceLock::new();
+    let uri = URI.get_or_init(|| encode_svg_uri(&bold_chevron_down_svg("currentColor")));
+    svg(uri.as_str())
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink(0.0)
+        .text_color(tint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +556,25 @@ mod tests {
                 "icon {icon:?} rendered almost blank ({visible_pixels} visible pixels)"
             );
         }
+    }
+
+    #[test]
+    fn bold_chevron_down_svg_parses_and_renders_bold_visible_pixels() {
+        let markup = bold_chevron_down_svg("#ffffff");
+        let drawing = nsh_core::svg::drawing(&markup).expect("bold chevron svg::drawing");
+        assert!(drawing.ops.len() > 3);
+        let raster =
+            nsh_core::svg::rasterize(markup.as_bytes(), 32).expect("bold chevron svg::rasterize");
+        let visible_pixels = raster
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 128)
+            .count();
+        assert!(
+            visible_pixels > 40,
+            "bold chevron should render substantial crisp stroke area, got {visible_pixels}"
+        );
     }
 }

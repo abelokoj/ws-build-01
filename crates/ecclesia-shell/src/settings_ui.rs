@@ -19,8 +19,8 @@ use nsh_core::prelude::*;
 
 use crate::mini_animate::{CursorMotionStyle, MotionMode, modal_enter_motion};
 use crate::settings::{
-    TYPST_SYMBOL_FILL_PCT_DEFAULT, TYPST_SYMBOL_FILL_PCT_MAX, TYPST_SYMBOL_FILL_PCT_MIN,
-    TYPST_SYMBOL_FILL_PCT_STEP,
+    CurrentLineStyle, TYPST_SYMBOL_FILL_PCT_DEFAULT, TYPST_SYMBOL_FILL_PCT_MAX,
+    TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_STEP,
 };
 use crate::typst_preview::TypstLiveState;
 
@@ -103,11 +103,12 @@ impl SettingsCategory {
                  sculpted classic tactile aero silk sync icon colors coloring follow theme"
             }
             Self::Editor => {
-                "editor font size pt wrap word line numbers whitespace spell check dictionary \
-                 brackets pairs auto close git blame focus dim twilight keymap vim lazyvim vscode \
-                 input profile markdown preview sticky scroll rainbow bracket highlight selected \
-                 minimap overview ruler pigments color swatch local history timeline explorer \
-                 hide binaries exe dll"
+                "editor font size pt wrap word line numbers current line active line highlight \
+                 amber accent framed gutter whitespace spell check dictionary brackets pairs \
+                 auto close git blame focus dim twilight keymap vim lazyvim vscode input profile \
+                 markdown preview sticky scroll rainbow bracket highlight selected minimap \
+                 overview ruler pigments color swatch local history timeline explorer hide \
+                 binaries exe dll"
             }
             Self::TypstPreview => {
                 "typst preview compile auto smooth scrolling scroll mini animate cursor trail \
@@ -185,6 +186,8 @@ pub(crate) struct EditorPreferencesSettings {
     pub word_wrap: Signal<bool>,
     /// Show gutter line numbers.
     pub show_line_numbers: Signal<bool>,
+    /// Visual style for the active (current) editor line band & framed gutter line-number badge.
+    pub current_line_style: Signal<CurrentLineStyle>,
     /// Render visible whitespace glyphs (dots and arrows).
     pub show_whitespaces: Signal<bool>,
     /// Offline live spell checking with editor squiggles (`F7`).
@@ -1584,6 +1587,127 @@ fn editor_section(
                     ed.show_line_numbers,
                     on_editor_change,
                 ))
+                .child(card_row_divider())
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(9.0))
+                        .px(px(14.0))
+                        .py(px(11.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .min_w(px(0.0))
+                                        .flex_1()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text("Current Line Highlight")
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().foreground),
+                                        )
+                                        .child(
+                                            text("Choose a distinctive active-line band and framed gutter line-number badge (Option 1 default)")
+                                                .text_size(px(11.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
+                                )
+                                .child(pill_badge(move || {
+                                    ed.current_line_style.get().label().to_owned()
+                                })),
+                        )
+                        .child({
+                            let cur_style = ed.current_line_style;
+                            let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                            for style in CurrentLineStyle::ALL {
+                                let is_sel = move || cur_style.get() == style;
+                                let (swatch_fill, swatch_border) = match style {
+                                    CurrentLineStyle::AccentBand => (
+                                        rgb_swatch_to_hsla([214, 228, 255]),
+                                        rgb_swatch_to_hsla([37, 99, 235]),
+                                    ),
+                                    CurrentLineStyle::WarmAmber => (
+                                        rgb_swatch_to_hsla([255, 245, 204]),
+                                        rgb_swatch_to_hsla([217, 119, 6]),
+                                    ),
+                                    CurrentLineStyle::NeutralFramed => (
+                                        rgb_swatch_to_hsla([209, 207, 217]),
+                                        rgb_swatch_to_hsla([156, 155, 163]),
+                                    ),
+                                    CurrentLineStyle::Off => (
+                                        rgb_swatch_to_hsla([241, 245, 249]),
+                                        rgb_swatch_to_hsla([148, 163, 184]),
+                                    ),
+                                };
+                                row = row.child(
+                                    button()
+                                        .test_id(style.test_id())
+                                        .accessibility_label(format!(
+                                            "Current Line Highlight: {}",
+                                            style.label()
+                                        ))
+                                        .selected(is_sel)
+                                        .cursor(Cursor::Pointer)
+                                        .on_press(move || {
+                                            cur_style.set(style);
+                                            on_editor_change();
+                                        })
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .rounded(px(7.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .border_1()
+                                        .border_color(move || {
+                                            if is_sel() {
+                                                theme().primary
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if is_sel() {
+                                                theme().accent
+                                            } else {
+                                                theme().background
+                                            }
+                                        })
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .active(|s| s.opacity(0.84))
+                                        .child(
+                                            view()
+                                                .w(px(13.0))
+                                                .h(px(11.0))
+                                                .rounded(px(3.5))
+                                                .border_curve(BorderCurve::Continuous)
+                                                .bg(swatch_fill)
+                                                .border(px(1.5))
+                                                .border_color(swatch_border),
+                                        )
+                                        .child(
+                                            text(style.label())
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if is_sel() {
+                                                        theme().foreground
+                                                    } else {
+                                                        theme().secondary_foreground
+                                                    }
+                                                }),
+                                        ),
+                                );
+                            }
+                            row
+                        }),
+                )
                 .child(card_row_divider())
                 .child(toggle_setting_row(
                     "Render Whitespace Characters",
