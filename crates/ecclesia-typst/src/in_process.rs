@@ -49,6 +49,9 @@ use crate::backend::{
     BackendError, CompileOutput, CompiledPageMeta, DiagnosticSeverity, RenderedTypstPage,
     RgbaPageBuffer, TypstCompilerBackend, TypstDiagnostic,
 };
+use crate::completions::{
+    build_rich_typst_hover_markdown, extract_tidy_doc_comment, lookup_typst_doc,
+};
 use crate::config::TinymistConfig;
 use crate::dark_mode::{
     PreviewBackgroundTheme, recolor_rgba_for_theme, themed_rgba_content_hash,
@@ -58,6 +61,7 @@ use crate::export::{ExportFormat, PdfStandard};
 use crate::lsp_client::{LspCompletionItem, LspHoverInfo, LspLocation, TinymistLspClient};
 use crate::pdf_text::{PageTextLayer, TextRun};
 use crate::preview_sync::{PageRect, PreviewSpatialIndex, SourceSpan};
+use crate::snippets::{TypstCursorContext, detect_typst_context};
 use crate::synctex::{EditorJumpTarget, PreviewJumpTarget};
 
 /// Default preview rasterization scale (`144 PPI = 2.0 px/pt`, sharp at 100%–130% zoom).
@@ -974,19 +978,84 @@ impl InProcessTypstSession {
         }
     }
 
-    /// Computes a live `typst-ide` hover tooltip at 0-based `(line, utf16_col)` — including
-    /// live evaluated expression values (`#let x = 2 + 2; #x` -> `4`), lengths, labels, and docs!
+    /// Computes a live rich `typst-ide` hover tooltip at 0-based `(line, utf16_col)` combining
+    /// live evaluated expression values (`#let x = 2 + 2; #x` -> `4`), user `#let` `///` tidy
+    /// documentation comments, and rich built-in Typst command docs with parameter breakdowns
+    /// and runnable examples.
     #[must_use]
     pub fn ide_hover_tooltip(&self, line: u32, utf16_col: u32) -> Option<LspHoverInfo> {
-        let guard = self.state.lock().ok()?;
+        let guard = self.state.try_lock().ok()?;
         let world = guard.world.as_ref()?;
         let source = world.main_source();
+        let source_text = source.text();
         let byte_offset = utf16_line_col_to_byte(&source, line, utf16_col);
         let doc = guard.document.as_deref();
 
         let tip = typst_ide::tooltip(world, doc, &source, byte_offset, Side::After)
-            .or_else(|| typst_ide::tooltip(world, doc, &source, byte_offset, Side::Before))?;
+            .or_else(|| typst_ide::tooltip(world, doc, &source, byte_offset, Side::Before));
 
+        let evaluated_code = match &tip {
+            Some(Tooltip::Code(code)) => Some(code.as_str()),
+            _ => None,
+        };
+
+        let cursor_ctx = detect_typst_context(source_text, byte_offset);
+        if let Some(tok) = extract_hovered_typst_token(source_text, byte_offset) {
+            let in_typst_syntax = tip.is_some()
+                || tok.has_hash_prefix
+                || tok.rule_token.is_some()
+                || matches!(
+                    cursor_ctx,
+                    TypstCursorContext::Code
+                        | TypstCursorContext::MathInline
+                        | TypstCursorContext::MathDisplay
+                );
+
+            if in_typst_syntax && !tok.is_named_arg_label {
+                // 1. User-defined `#let` / `let` symbols with `///` tidy documentation comments.
+                if let Some(tidy_md) = extract_tidy_doc_comment(source_text, &tok.bare_name) {
+                    let markdown = if let Some(val) = evaluated_code
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !tidy_md.contains(s))
+                    {
+                        format!("**Evaluated value**\n\n```typst\n{val}\n```\n\n---\n\n{tidy_md}")
+                    } else {
+                        tidy_md
+                    };
+                    let contents = hover_markdown_to_plain_text(&markdown);
+                    return Some(LspHoverInfo {
+                        contents,
+                        markdown,
+                        periscope_svg_uri: None,
+                        range_start_line: Some(line),
+                        range_end_line: Some(line),
+                    });
+                }
+
+                // 2. Built-in Typst commands, rules, and math operators enriched with signature,
+                //    parameter breakdown, live evaluated value, and runnable example.
+                let doc_entry = tok
+                    .rule_token
+                    .as_deref()
+                    .and_then(lookup_typst_doc)
+                    .or_else(|| lookup_typst_doc(&tok.symbol_token))
+                    .or_else(|| lookup_typst_doc(&tok.bare_name));
+                if let Some(entry) = doc_entry {
+                    let markdown = build_rich_typst_hover_markdown(entry, evaluated_code);
+                    let contents = hover_markdown_to_plain_text(&markdown);
+                    return Some(LspHoverInfo {
+                        contents,
+                        markdown,
+                        periscope_svg_uri: None,
+                        range_start_line: Some(line),
+                        range_end_line: Some(line),
+                    });
+                }
+            }
+        }
+
+        // 3. Fallback to raw `typst-ide` tooltip (live values, named parameters, lengths, labels).
+        let tip = tip?;
         let (contents, markdown) = match tip {
             Tooltip::Text(t) => {
                 let s = t.to_string();
@@ -994,7 +1063,7 @@ impl InProcessTypstSession {
             }
             Tooltip::Code(code) => {
                 let c = code.to_string();
-                let md = format!("```typst\n{c}\n```");
+                let md = format!("**Evaluated value**\n\n```typst\n{c}\n```");
                 (c, md)
             }
         };
@@ -1838,6 +1907,144 @@ fn byte_to_utf16_line_col(source: &Source, byte_offset: usize) -> (u32, u32) {
     (line as u32, col as u32)
 }
 
+#[derive(Debug, Clone)]
+struct HoveredTypstToken {
+    rule_token: Option<String>,
+    symbol_token: String,
+    bare_name: String,
+    has_hash_prefix: bool,
+    is_named_arg_label: bool,
+}
+
+fn is_typst_hover_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn extract_hovered_typst_token(text: &str, byte_offset: usize) -> Option<HoveredTypstToken> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let mut idx = byte_offset.min(bytes.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    // Allow hovering directly on the leading `#` of `#figure(...)`.
+    if bytes.get(idx) == Some(&b'#')
+        && bytes
+            .get(idx + 1)
+            .is_some_and(|b| is_typst_hover_ident_byte(*b))
+    {
+        idx += 1;
+    }
+
+    let mut start = idx;
+    while start > 0 && is_typst_hover_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end < bytes.len() && is_typst_hover_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    while start < end && bytes[start] == b'.' {
+        start += 1;
+    }
+    while end > start && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    if start >= end {
+        return None;
+    }
+
+    let bare = &text[start..end];
+    let has_hash_prefix = start > 0 && bytes[start - 1] == b'#';
+    let symbol_token = if has_hash_prefix {
+        format!("#{bare}")
+    } else {
+        bare.to_owned()
+    };
+
+    // Detect `#set <rule>` / `set <rule>` or `#show <rule>` / `show <rule>` surrounding the token.
+    let mut rule_token = None;
+    if !has_hash_prefix {
+        let before = &text[..start];
+        let trimmed_before = before.trim_end_matches([' ', '\t']);
+        if trimmed_before.len() < before.len() {
+            for (kw, canonical) in [
+                ("#set", "#set"),
+                ("set", "#set"),
+                ("#show", "#show"),
+                ("show", "#show"),
+            ] {
+                if let Some(prefix_rest) = trimmed_before.strip_suffix(kw) {
+                    let boundary_ok = prefix_rest.is_empty()
+                        || !prefix_rest
+                            .as_bytes()
+                            .last()
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+                    if boundary_ok {
+                        rule_token = Some(format!("{canonical} {bare}"));
+                        break;
+                    }
+                }
+            }
+        }
+    } else if bare == "set" || bare == "show" {
+        let after = &text[end..];
+        let trimmed_after = after.trim_start_matches([' ', '\t']);
+        if trimmed_after.len() < after.len() {
+            let next_len = trimmed_after
+                .as_bytes()
+                .iter()
+                .take_while(|b| is_typst_hover_ident_byte(**b))
+                .count();
+            let next_word = trimmed_after[..next_len].trim_matches('.');
+            if !next_word.is_empty() {
+                rule_token = Some(format!("#{bare} {next_word}"));
+            }
+        }
+    }
+
+    // Named argument labels like `align: left` inside `#table(align: left)` should defer to
+    // `typst_ide`'s parameter docs rather than resolving to `#align(...)`.
+    let after_trimmed = text[end..].trim_start_matches([' ', '\t']);
+    let is_named_arg_label = !has_hash_prefix
+        && rule_token.is_none()
+        && after_trimmed.starts_with(':')
+        && !after_trimmed.starts_with("::");
+
+    Some(HoveredTypstToken {
+        rule_token,
+        symbol_token,
+        bare_name: bare.to_owned(),
+        has_hash_prefix,
+        is_named_arg_label,
+    })
+}
+
+fn hover_markdown_to_plain_text(markdown: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in markdown.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed == "---" {
+            continue;
+        }
+        let cleaned = trimmed.replace("**", "").replace('`', "");
+        if cleaned.is_empty() {
+            if lines.last().is_some_and(|l| !l.is_empty()) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(cleaned);
+        }
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
 /// Projects a compiled Typst [`HtmlDocument`] DOM into clean Markdown for native NSH `TextView`
 /// live HTML preview rendering (headings, paragraphs, lists, links, emphasis, code, tables, math).
 #[must_use]
@@ -2474,6 +2681,109 @@ mod tests {
         let batch = session.render_pages_at_scale(&[0, 1, 2], 2.0, false);
         assert_eq!(batch.len(), 3);
         assert!(batch.iter().all(RenderedTypstPage::is_rendered));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ide_hover_enriches_builtin_functions_and_user_tidy_doc_comments() {
+        let dir =
+            std::env::temp_dir().join(format!("ecclesia_inproc_rich_hover_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let entry = dir.join("rich_hover.typ");
+
+        let source = concat!(
+            "#set page(paper: \"a4\", margin: 2cm)\n",
+            "/// Draws a styled theorem callout box.\n",
+            "/// - title (content): Callout heading\n",
+            "/// - body (content): Callout body text\n",
+            "#let callout(title: [Note], body) = block[*#title* #body]\n",
+            "#figure(rect(width: 2cm, height: 1cm), caption: [Sample])\n",
+            "#callout(title: [Theorem])[Every finite graph has even degree sum.]\n",
+            "#page(paper: \"us-letter\")[Second page]\n",
+        );
+        fs::write(&entry, source).expect("write rich_hover.typ");
+
+        let session = InProcessTypstSession::new();
+        let out = session.compile_paged(&dir, &entry, source, 2.0, false);
+        assert!(
+            out.succeeded,
+            "expected clean compile: {:?}",
+            out.diagnostics
+        );
+
+        // 1. Built-in `#figure` produces rich signature, parameters, details, and runnable example.
+        let fig_hover = session
+            .ide_hover_tooltip(5, 3)
+            .expect("expected rich hover for #figure");
+        assert!(
+            fig_hover.markdown.contains("```typst\n#figure("),
+            "expected fenced #figure signature, got:\n{}",
+            fig_hover.markdown
+        );
+        assert!(
+            fig_hover.markdown.contains("**Parameters**"),
+            "expected Parameters section for #figure, got:\n{}",
+            fig_hover.markdown
+        );
+        assert!(
+            fig_hover.markdown.contains("- `caption`: content"),
+            "expected caption parameter row for #figure, got:\n{}",
+            fig_hover.markdown
+        );
+        assert!(
+            fig_hover.markdown.contains("**Example**"),
+            "expected runnable Example section for #figure, got:\n{}",
+            fig_hover.markdown
+        );
+
+        // 2. Built-in `#set page` / `#page` produces rich `#set page` documentation & example.
+        let set_page_hover = session
+            .ide_hover_tooltip(0, 6)
+            .expect("expected rich hover for #set page");
+        assert!(
+            set_page_hover.markdown.contains("#set page("),
+            "expected #set page signature, got:\n{}",
+            set_page_hover.markdown
+        );
+        assert!(set_page_hover.markdown.contains("**Parameters**"));
+        assert!(set_page_hover.markdown.contains("**Example**"));
+
+        let page_hover = session
+            .ide_hover_tooltip(7, 2)
+            .expect("expected rich hover for #page");
+        assert!(
+            page_hover.markdown.contains("#set page("),
+            "expected #page to resolve to #set page docs, got:\n{}",
+            page_hover.markdown
+        );
+
+        // 3. User `#let` function with `///` tidy comments returns signature + tidy docs on call site.
+        let tidy_hover = session
+            .ide_hover_tooltip(6, 3)
+            .expect("expected tidy doc hover for #callout");
+        assert!(
+            tidy_hover
+                .markdown
+                .contains("#let callout(title: [Note], body)"),
+            "expected user function signature, got:\n{}",
+            tidy_hover.markdown
+        );
+        assert!(
+            tidy_hover
+                .markdown
+                .contains("Draws a styled theorem callout box."),
+            "expected tidy doc description, got:\n{}",
+            tidy_hover.markdown
+        );
+        assert!(
+            tidy_hover
+                .markdown
+                .contains("- title (content): Callout heading"),
+            "expected tidy doc parameter line, got:\n{}",
+            tidy_hover.markdown
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

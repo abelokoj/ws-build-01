@@ -68,10 +68,13 @@ pub struct StyleTokenSpan {
     pub end: usize,
 }
 
-/// Manages up to five simultaneous independent style-token highlight rules.
+/// Manages up to five simultaneous independent style-token highlight rules and single-span marks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleTokenManager {
     slots: [Option<StyleTokenRule>; 5],
+    /// Exact single-occurrence byte ranges highlighted via "Style one token" (`(start, end)`).
+    #[serde(default)]
+    single_spans: [Vec<(usize, usize)>; 5],
 }
 
 impl StyleTokenManager {
@@ -103,44 +106,70 @@ impl StyleTokenManager {
         }
     }
 
+    /// Highlights a single exact byte span `(start, end)` in `slot` ("Style one token").
+    pub fn mark_single_span(&mut self, slot: StyleSlot, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        let spans = &mut self.single_spans[slot.index()];
+        if !spans.contains(&(start, end)) {
+            spans.push((start, end));
+            spans.sort_unstable();
+        }
+    }
+
     /// Returns the active rule in `slot`, if any.
     #[must_use]
     pub fn slot_rule(&self, slot: StyleSlot) -> Option<&StyleTokenRule> {
         self.slots[slot.index()].as_ref()
     }
 
-    /// Clears a single highlight slot.
+    /// Clears a single highlight slot (both all-occurrence rules and single-token spans).
     pub fn clear_slot(&mut self, slot: StyleSlot) {
         self.slots[slot.index()] = None;
+        self.single_spans[slot.index()].clear();
     }
 
     /// Clears all five highlight slots.
     pub fn clear_all(&mut self) {
         self.slots = [None, None, None, None, None];
+        self.single_spans = Default::default();
     }
 
     /// Returns the number of currently active highlight slots (`0..=5`).
     #[must_use]
     pub fn active_slot_count(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.is_some()).count()
+        (0..5)
+            .filter(|&i| self.slots[i].is_some() || !self.single_spans[i].is_empty())
+            .count()
     }
 
-    /// Finds all byte spans in `text` matching the rule in `slot`.
+    /// Finds all byte spans in `text` matching the rule or single-token spans in `slot`.
     #[must_use]
     pub fn find_slot_ranges(&self, text: &str, slot: StyleSlot) -> Vec<StyleTokenSpan> {
-        let Some(rule) = self.slot_rule(slot) else {
-            return Vec::new();
-        };
-        let Some(re) = compile_rule_regex(rule) else {
-            return Vec::new();
-        };
-        re.find_iter(text)
-            .map(|m| StyleTokenSpan {
+        let mut out = Vec::new();
+        if let Some(rule) = self.slot_rule(slot)
+            && let Some(re) = compile_rule_regex(rule)
+        {
+            out.extend(re.find_iter(text).map(|m| StyleTokenSpan {
                 slot,
                 start: m.start(),
                 end: m.end(),
-            })
-            .collect()
+            }));
+        }
+        let len = text.len();
+        for &(start, end) in &self.single_spans[slot.index()] {
+            if start < end
+                && end <= len
+                && text.is_char_boundary(start)
+                && text.is_char_boundary(end)
+                && !out.iter().any(|s| s.start == start && s.end == end)
+            {
+                out.push(StyleTokenSpan { slot, start, end });
+            }
+        }
+        out.sort_by_key(|s| (s.start, s.end));
+        out
     }
 
     /// Finds all spans across all five active slots, sorted by `(start, slot)`.
@@ -370,5 +399,31 @@ impl BookmarkSet {
             }
         }
         self.lines = inverted;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_one_token_marks_only_the_exact_byte_span_and_clears_cleanly() {
+        let text = "alpha beta alpha gamma alpha";
+        let mut mgr = StyleTokenManager::new();
+        // Style only the second "alpha" at bytes 11..16
+        mgr.mark_single_span(StyleSlot::Two, 11, 16);
+        assert_eq!(mgr.active_slot_count(), 1);
+        let spans = mgr.find_slot_ranges(text, StyleSlot::Two);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&text[spans[0].start..spans[0].end], "alpha");
+        assert_eq!(spans[0].start, 11);
+        assert_eq!(spans[0].end, 16);
+
+        // Clearing another slot leaves slot Two intact; clearing Two removes it.
+        mgr.clear_slot(StyleSlot::One);
+        assert_eq!(mgr.active_slot_count(), 1);
+        mgr.clear_slot(StyleSlot::Two);
+        assert_eq!(mgr.active_slot_count(), 0);
+        assert!(mgr.find_slot_ranges(text, StyleSlot::Two).is_empty());
     }
 }

@@ -2,7 +2,7 @@
 //! simultaneous per-tab Typst (incremental `typst watch`) and Markdown (`nsh_base::text_view`)
 //! previews with 0 ms cached tab switching and per-tab close controls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ecclesia_ui::controls::{bar_tooltip, close_x_button};
 use ecclesia_ui::icons::{Icon, icon_view};
@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 
 use crate::markdown::is_markdown_language;
 use crate::typst_preview::TypstLiveState;
-use crate::workbench::TabId;
+use crate::workbench::{TabId, WorkspaceId};
 
 /// Renderer backing an individual preview tab in the right-side Preview Area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,12 +47,16 @@ pub struct PreviewTab {
 /// Reactive state of the tabbed right-side Preview Area.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PreviewAreaState {
-    /// Open preview tabs in left-to-right display order.
+    /// Open preview tabs belonging ONLY to the currently active workspace, in left-to-right order.
     pub tabs: Vec<PreviewTab>,
-    /// Currently visible preview tab (`source_tab_id`).
+    /// Currently visible preview tab (`source_tab_id`) inside the active workspace.
     pub active_source_id: Option<TabId>,
-    /// Per-tab rendered Typst preview cache so switching preview tabs is instant (0 ms).
+    /// Per-tab rendered Typst preview cache strictly scoped to the active workspace (0 ms tab
+    /// switches inside the active workspace; dropped completely when a workspace hibernates).
     pub typst_states: HashMap<TabId, TypstLiveState>,
+    /// Lightweight preview tab descriptors remembered for hibernated workspaces (tab ID, title,
+    /// and preview kind ONLY; zero RGBA page buffers, zero text layers, zero active watches).
+    pub suspended_workspace_tabs: HashMap<WorkspaceId, (Vec<PreviewTab>, Option<TabId>)>,
 }
 
 impl PreviewAreaState {
@@ -113,14 +117,30 @@ impl PreviewAreaState {
         }
     }
 
-    /// Closes the preview tab for `source_tab_id` and releases its cached Typst pages.
+    /// Closes the preview tab for `source_tab_id` (both active and suspended) and releases its
+    /// cached Typst pages.
     pub fn close_tab(&mut self, source_tab_id: TabId) -> bool {
+        let mut removed_any = false;
+        self.suspended_workspace_tabs
+            .retain(|_, (tabs, active_id)| {
+                let before = tabs.len();
+                tabs.retain(|t| t.source_tab_id != source_tab_id);
+                if tabs.len() != before {
+                    removed_any = true;
+                }
+                if *active_id == Some(source_tab_id) {
+                    *active_id = tabs.first().map(|t| t.source_tab_id);
+                }
+                !tabs.is_empty()
+            });
+
         let Some(pos) = self
             .tabs
             .iter()
             .position(|t| t.source_tab_id == source_tab_id)
         else {
-            return false;
+            self.typst_states.remove(&source_tab_id);
+            return removed_any;
         };
         self.tabs.remove(pos);
         self.typst_states.remove(&source_tab_id);
@@ -139,6 +159,97 @@ impl PreviewAreaState {
         self.tabs.clear();
         self.active_source_id = None;
         self.typst_states.clear();
+        self.suspended_workspace_tabs.clear();
+    }
+
+    /// Drops any remembered suspended preview metadata for deleted workspace `ws_id`.
+    pub fn purge_workspace(&mut self, ws_id: WorkspaceId) {
+        self.suspended_workspace_tabs.remove(&ws_id);
+    }
+
+    /// Transitions the preview area from `prev_ws` to `next_ws` under strict single-active
+    /// workspace hibernation:
+    /// - Moves `prev_ws`'s open preview tab metadata into [`Self::suspended_workspace_tabs`]
+    ///   (zero RGBA buffers or watchers retained).
+    /// - Purges 100% of [`Self::typst_states`] belonging to tabs outside `next_active_tab_ids`.
+    /// - Restores any remembered preview tabs for `next_ws` whose source tabs still exist in
+    ///   `next_active_tab_ids`, returning the newly active preview tab ID if any.
+    pub fn switch_workspace(
+        &mut self,
+        prev_ws: WorkspaceId,
+        next_ws: WorkspaceId,
+        next_active_tab_ids: &HashSet<TabId>,
+    ) -> Option<TabId> {
+        if prev_ws != next_ws {
+            let mut to_suspend = Vec::new();
+            let mut still_active = Vec::new();
+            for tab in self.tabs.drain(..) {
+                if next_active_tab_ids.contains(&tab.source_tab_id) {
+                    still_active.push(tab);
+                } else {
+                    to_suspend.push(tab);
+                }
+            }
+            if to_suspend.is_empty() {
+                self.suspended_workspace_tabs.remove(&prev_ws);
+            } else {
+                let saved_active = self
+                    .active_source_id
+                    .filter(|id| to_suspend.iter().any(|t| t.source_tab_id == *id))
+                    .or_else(|| to_suspend.first().map(|t| t.source_tab_id));
+                self.suspended_workspace_tabs
+                    .insert(prev_ws, (to_suspend, saved_active));
+            }
+            self.tabs = still_active;
+        } else {
+            self.tabs
+                .retain(|t| next_active_tab_ids.contains(&t.source_tab_id));
+        }
+
+        // Release 100% of rendered RGBA pages, text layers, and Typst state for hibernated tabs.
+        self.typst_states
+            .retain(|tid, _| next_active_tab_ids.contains(tid));
+
+        // Restore lightweight preview tab descriptors for the newly active workspace if any.
+        let mut restored_active = None;
+        if let Some((saved_tabs, saved_active)) = self.suspended_workspace_tabs.remove(&next_ws) {
+            for tab in saved_tabs {
+                if next_active_tab_ids.contains(&tab.source_tab_id)
+                    && !self
+                        .tabs
+                        .iter()
+                        .any(|t| t.source_tab_id == tab.source_tab_id)
+                {
+                    self.tabs.push(tab);
+                }
+            }
+            restored_active =
+                saved_active.filter(|id| self.tabs.iter().any(|t| t.source_tab_id == *id));
+        }
+
+        self.active_source_id = restored_active
+            .or_else(|| {
+                self.active_source_id
+                    .filter(|id| self.tabs.iter().any(|t| t.source_tab_id == *id))
+            })
+            .or_else(|| self.tabs.first().map(|t| t.source_tab_id));
+        self.active_source_id
+    }
+
+    /// Returns `true` if any active preview tab or cached [`TypstLiveState`] belongs to a tab
+    /// outside `active_tab_ids` (used to assert strictly 0 leaked inactive preview state).
+    #[must_use]
+    pub fn has_inactive_preview_state(&self, active_tab_ids: &HashSet<TabId>) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| !active_tab_ids.contains(&t.source_tab_id))
+            || self
+                .typst_states
+                .keys()
+                .any(|tid| !active_tab_ids.contains(tid))
+            || self
+                .active_source_id
+                .is_some_and(|id| !active_tab_ids.contains(&id))
     }
 
     /// Updates a preview tab's displayed title (e.g. after Save As).
@@ -337,5 +448,42 @@ mod tests {
             Some(PreviewKind::Markdown)
         );
         assert_eq!(detect_preview_kind("rust", "main.rs", false), None);
+    }
+
+    #[test]
+    fn switch_workspace_drops_inactive_typst_buffers_and_restores_tab_descriptors_on_return() {
+        let ws1 = WorkspaceId(1);
+        let ws2 = WorkspaceId(2);
+        let tab_rust = TabId(100);
+        let tab_typst = TabId(200);
+        let ws1_tabs: HashSet<TabId> = [tab_rust].into_iter().collect();
+        let ws2_tabs: HashSet<TabId> = [tab_typst].into_iter().collect();
+
+        let mut area = PreviewAreaState::default();
+        area.open_or_focus(tab_typst, "paper.typ".to_owned(), PreviewKind::Typst);
+        area.typst_states.insert(
+            tab_typst,
+            TypstLiveState {
+                in_process_active: true,
+                compiling: true,
+                ..Default::default()
+            },
+        );
+        assert!(area.is_open());
+
+        // Switching from WS 2 -> WS 1 suspends paper.typ's descriptor, drops its TypstLiveState
+        // (and all RGBA buffers), and closes the preview area for WS 1.
+        let active_in_ws1 = area.switch_workspace(ws2, ws1, &ws1_tabs);
+        assert_eq!(active_in_ws1, None);
+        assert!(!area.is_open());
+        assert!(area.typst_states.is_empty());
+        assert!(!area.has_inactive_preview_state(&ws1_tabs));
+
+        // Returning from WS 1 -> WS 2 restores paper.typ's preview descriptor cleanly so the
+        // active workspace can lazily compile it on demand.
+        let active_in_ws2 = area.switch_workspace(ws1, ws2, &ws2_tabs);
+        assert_eq!(active_in_ws2, Some(tab_typst));
+        assert!(area.has_tab(tab_typst));
+        assert!(!area.has_inactive_preview_state(&ws2_tabs));
     }
 }

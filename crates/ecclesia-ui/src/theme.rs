@@ -1130,6 +1130,7 @@ pub fn ecclesia_scrollbar_theme() -> ScrollbarTheme {
 /// across both the main editor and preview scroll viewports.
 pub fn apply(choice: ThemeChoice) {
     crate::rail_icons::set_active_theme_family_id(choice.family_id);
+    crate::rail_icons::set_active_dark_mode(matches!(choice.appearance, Appearance::Dark));
     set_tokens(tokens_for(choice));
     set_color_scheme(choice.appearance);
     install_global_scrollbar();

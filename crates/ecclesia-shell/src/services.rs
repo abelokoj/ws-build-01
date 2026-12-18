@@ -36,6 +36,7 @@ use ecclesia_typst::{
     lookup_typst_doc, parse_bibtex_entries, parse_hayagriva_entries,
 };
 use ecclesia_ui::app_icons::AppIconStyle;
+use ecclesia_ui::icons::ChromeIconStyle;
 use ecclesia_ui::rail_icons::RailIconPack;
 use nsh_core::prelude::*;
 
@@ -103,6 +104,67 @@ pub struct FolderTreeRow {
     pub depth: usize,
     /// Whether this directory row is currently expanded.
     pub expanded: bool,
+}
+
+/// Summary of background resources torn down when hibernating inactive workspaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkspaceHibernationReport {
+    /// Active `typst watch` subprocess sessions stopped and removed.
+    pub stopped_typst_watches: usize,
+    /// Previously hibernated `typst watch` handles stopped and removed.
+    pub stopped_hibernated_watches: usize,
+    /// Bidirectional `tinymist preview` SyncTeX sessions stopped and removed.
+    pub stopped_tinymist_syncs: usize,
+    /// In-process Typst 0.15.1 compiler sessions dropped to reclaim RAM.
+    pub dropped_in_process_typst: usize,
+    /// Whether the background `tinymist lsp` child process was terminated because the newly active
+    /// workspace contains no Typst documents.
+    pub stopped_tinymist_lsp: bool,
+}
+
+impl WorkspaceHibernationReport {
+    /// Total number of background processes, watchers, and compiler sessions stopped or dropped.
+    #[must_use]
+    pub const fn total_stopped(self) -> usize {
+        self.stopped_typst_watches
+            + self.stopped_hibernated_watches
+            + self.stopped_tinymist_syncs
+            + self.dropped_in_process_typst
+            + if self.stopped_tinymist_lsp { 1 } else { 0 }
+    }
+}
+
+/// Snapshot of any backend sessions still present for tabs outside the active workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InactiveWorkspaceActivity {
+    /// Count of `typst_watches` entries outside `active_tab_ids`.
+    pub inactive_typst_watches: usize,
+    /// Count of `hibernated_typst_watches` entries outside `active_tab_ids`.
+    pub inactive_hibernated_watches: usize,
+    /// Count of `tinymist_syncs` entries outside `active_tab_ids`.
+    pub inactive_tinymist_syncs: usize,
+    /// Count of `in_process_typst` compiler worlds outside `active_tab_ids`.
+    pub inactive_in_process_typst: usize,
+    /// Whether the legacy single `typst_watch` handle is still alive.
+    pub legacy_watch_running: bool,
+}
+
+impl InactiveWorkspaceActivity {
+    /// Total count of background handles belonging to hibernated workspaces.
+    #[must_use]
+    pub const fn total_inactive(self) -> usize {
+        self.inactive_typst_watches
+            + self.inactive_hibernated_watches
+            + self.inactive_tinymist_syncs
+            + self.inactive_in_process_typst
+            + if self.legacy_watch_running { 1 } else { 0 }
+    }
+
+    /// Returns `true` when hibernated workspaces hold strictly 0 live handles or processes.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.total_inactive() == 0
+    }
 }
 
 /// Complete collection of live backend engines owned by an Ecclesia Editor window.
@@ -797,6 +859,28 @@ impl ShellServices {
         clamped
     }
 
+    /// Clamps and persists the user's Home / Start Page icon size (`14..=40` px, default `24`).
+    pub fn save_start_page_icon_size(&mut self, size_px: u16) -> u16 {
+        let clamped = size_px.clamp(
+            crate::settings::START_PAGE_ICON_SIZE_MIN,
+            crate::settings::START_PAGE_ICON_SIZE_MAX,
+        );
+        self.user_settings.start_page_icon_size_px = clamped;
+        self.persist_user_settings();
+        clamped
+    }
+
+    /// Clamps and persists the user's Home / Start Page font size (`11..=26` px, default `16`).
+    pub fn save_start_page_font_size(&mut self, size_px: u16) -> u16 {
+        let clamped = size_px.clamp(
+            crate::settings::START_PAGE_FONT_SIZE_MIN,
+            crate::settings::START_PAGE_FONT_SIZE_MAX,
+        );
+        self.user_settings.start_page_font_size_px = clamped;
+        self.persist_user_settings();
+        clamped
+    }
+
     /// Updates the in-memory Typst Studio symbol box size (clamped to `42..=128` px) and returns a
     /// snapshot `(clamped_px, settings, workspace_root, use_global)` for off-thread debounced
     /// background persistence without blocking the UI thread.
@@ -842,6 +926,19 @@ impl ShellServices {
     /// or hermetic) and to OS-global `settings.json` (when `use_global_settings` is enabled).
     pub fn save_rail_icon_pack(&mut self, pack: RailIconPack) {
         self.user_settings.rail_icon_pack = pack.id().to_owned();
+        if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
+            let _ = self.user_settings.save(&self.workspace_root);
+        }
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
+    }
+
+    /// Persists the user's selected toolbar & chrome [`ChromeIconStyle`] to workspace settings
+    /// (when active or hermetic) and to OS-global `settings.json` (when `use_global_settings` is
+    /// enabled).
+    pub fn save_chrome_icon_style(&mut self, style: ChromeIconStyle) {
+        self.user_settings.chrome_icon_style = style.id().to_owned();
         if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
             let _ = self.user_settings.save(&self.workspace_root);
         }
@@ -912,8 +1009,8 @@ impl ShellServices {
         self.detected_typst.clone()
     }
 
-    /// Lazily probes `typst` and `tinymist` and starts the background `tinymist lsp` server once,
-    /// keeping non-Typst sessions at minimal RAM.
+    /// Lazily probes `typst` and `tinymist` and starts the background `tinymist lsp` server on
+    /// demand, keeping non-Typst workspaces at zero background processes and minimal RAM.
     pub fn ensure_typst_toolchain(
         &mut self,
     ) -> (Option<DetectedTool>, Option<DetectedTool>, Option<u32>) {
@@ -922,6 +1019,8 @@ impl ShellServices {
             self.typst_toolchain_probed = true;
             self.detected_tinymist =
                 detect_tinymist_binary(self.user_settings.configured_tinymist_path());
+        }
+        if self.tinymist_lsp.is_none() {
             self.tinymist_lsp = self.detected_tinymist.as_ref().and_then(|tool| {
                 TinymistLspClient::start(
                     &tool.path,
@@ -998,6 +1097,115 @@ impl ShellServices {
             if let Some(old) = self.tinymist_syncs.remove(&id) {
                 old.stop();
             }
+        }
+    }
+
+    /// Strictly tears down EVERY background compiler, watcher, SyncTeX socket, and in-process
+    /// Typst world belonging to any tab outside `active_tab_ids` (all hibernated workspaces),
+    /// and stops `tinymist lsp` whenever the active workspace has no Typst tabs.
+    ///
+    /// Guarantees that every non-active workspace maintains strictly 0 live subprocesses, 0
+    /// watcher threads, and 0 cached Typst compiler worlds.
+    pub fn hibernate_inactive_workspace_resources(
+        &mut self,
+        active_tab_ids: &HashSet<u64>,
+        active_workspace_has_typst: bool,
+    ) -> WorkspaceHibernationReport {
+        let mut report = WorkspaceHibernationReport::default();
+
+        if let Some(w) = self.typst_watch.take() {
+            w.stop();
+            report.stopped_typst_watches += 1;
+        }
+
+        let stale_watches: Vec<u64> = self
+            .typst_watches
+            .keys()
+            .copied()
+            .filter(|id| !active_tab_ids.contains(id))
+            .collect();
+        for id in stale_watches {
+            if let Some(w) = self.typst_watches.remove(&id) {
+                w.stop();
+                report.stopped_typst_watches += 1;
+            }
+        }
+
+        let stale_hibernated: Vec<u64> = self
+            .hibernated_typst_watches
+            .keys()
+            .copied()
+            .filter(|id| !active_tab_ids.contains(id))
+            .collect();
+        for id in stale_hibernated {
+            if let Some(h) = self.hibernated_typst_watches.remove(&id) {
+                h.stop();
+                report.stopped_hibernated_watches += 1;
+            }
+        }
+
+        let stale_syncs: Vec<u64> = self
+            .tinymist_syncs
+            .keys()
+            .copied()
+            .filter(|id| !active_tab_ids.contains(id))
+            .collect();
+        for id in stale_syncs {
+            if let Some(s) = self.tinymist_syncs.remove(&id) {
+                s.stop();
+                report.stopped_tinymist_syncs += 1;
+            }
+        }
+
+        let stale_inproc: Vec<u64> = self
+            .in_process_typst
+            .keys()
+            .copied()
+            .filter(|id| !active_tab_ids.contains(id))
+            .collect();
+        for id in stale_inproc {
+            if self.in_process_typst.remove(&id).is_some() {
+                report.dropped_in_process_typst += 1;
+            }
+        }
+
+        if !active_workspace_has_typst && self.tinymist_lsp.take().is_some() {
+            self.typst_doc_version = 0;
+            report.stopped_tinymist_lsp = true;
+        }
+
+        report
+    }
+
+    /// Inspects whether any background compiler, watch, or SyncTeX handle remains alive for tabs
+    /// outside `active_tab_ids` (used for strict zero-activity verification).
+    #[must_use]
+    pub fn inactive_workspace_activity(
+        &self,
+        active_tab_ids: &HashSet<u64>,
+    ) -> InactiveWorkspaceActivity {
+        InactiveWorkspaceActivity {
+            inactive_typst_watches: self
+                .typst_watches
+                .keys()
+                .filter(|id| !active_tab_ids.contains(id))
+                .count(),
+            inactive_hibernated_watches: self
+                .hibernated_typst_watches
+                .keys()
+                .filter(|id| !active_tab_ids.contains(id))
+                .count(),
+            inactive_tinymist_syncs: self
+                .tinymist_syncs
+                .keys()
+                .filter(|id| !active_tab_ids.contains(id))
+                .count(),
+            inactive_in_process_typst: self
+                .in_process_typst
+                .keys()
+                .filter(|id| !active_tab_ids.contains(id))
+                .count(),
+            legacy_watch_running: self.typst_watch.as_ref().is_some_and(|w| w.is_running()),
         }
     }
 
@@ -2839,6 +3047,37 @@ files = ["chapters/ch1.typ"]
         assert!(reloaded.prevent_screen_capture);
         svc.save_prevent_screen_capture(false);
         assert!(!UserSettings::load(&ws).prevent_screen_capture);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn hibernate_inactive_workspace_resources_drops_all_non_active_sessions_to_zero() {
+        let ws = temp_ws("strict_ws_hibernation_svc");
+        let mut svc = ShellServices::initialize(ws.clone(), true);
+
+        // Allocate native in-process Typst sessions across two workspaces (tabs 101/102 in WS 1,
+        // tab 201 in WS 2).
+        let _ = svc.in_process_typst_for_tab(101);
+        let _ = svc.in_process_typst_for_tab(102);
+        let _ = svc.in_process_typst_for_tab(201);
+        assert_eq!(svc.in_process_typst.len(), 3);
+
+        // Switching to WS 1 (tabs 101, 102) drops WS 2's session (201) completely.
+        let ws1_tabs: HashSet<u64> = [101, 102].into_iter().collect();
+        let report1 = svc.hibernate_inactive_workspace_resources(&ws1_tabs, false);
+        assert_eq!(report1.dropped_in_process_typst, 1);
+        assert!(svc.inactive_workspace_activity(&ws1_tabs).is_zero());
+        assert!(svc.get_in_process_typst_for_tab(101).is_some());
+        assert!(svc.get_in_process_typst_for_tab(102).is_some());
+        assert!(svc.get_in_process_typst_for_tab(201).is_none());
+
+        // Switching to an empty WS 3 drops ALL remaining compiler sessions to 0.
+        let ws3_tabs: HashSet<u64> = HashSet::new();
+        let report2 = svc.hibernate_inactive_workspace_resources(&ws3_tabs, false);
+        assert_eq!(report2.dropped_in_process_typst, 2);
+        assert!(svc.inactive_workspace_activity(&ws3_tabs).is_zero());
+        assert!(svc.in_process_typst.is_empty());
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -10,17 +10,20 @@ use ecclesia_ui::controls::{
     ButtonVariant, action_button, close_action_button, left_accent_bar, pill_badge, search_input,
     search_input_with_clear, surface_card, toggle_switch,
 };
-use ecclesia_ui::icons::{Icon, icon_view_tinted};
+use ecclesia_ui::icons::{ChromeIconStyle, Icon, icon_view_preview_style, icon_view_tinted};
 use ecclesia_ui::rail_icons::{RailIcon, RailIconPack, rail_icon_view_themed};
-use ecclesia_ui::theme::FAMILIES;
-use nsh_base::{button, theme};
+use ecclesia_ui::theme::{DEFAULT_CODE_FONT_STACK, FAMILIES};
+use nsh_base::{button, input, theme};
 use nsh_core::element::{BorderCurve, ClaimRequest, TouchClaim, View};
 use nsh_core::prelude::*;
 
 use crate::mini_animate::{CursorMotionStyle, MotionMode, modal_enter_motion};
 use crate::settings::{
-    CurrentLineStyle, TYPST_SYMBOL_FILL_PCT_DEFAULT, TYPST_SYMBOL_FILL_PCT_MAX,
-    TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_STEP,
+    CurrentLineStyle, SCROLL_BEYOND_LINES_DEFAULT, SCROLL_BEYOND_LINES_MAX,
+    SCROLL_BEYOND_LINES_MIN, START_PAGE_FONT_SIZE_DEFAULT, START_PAGE_FONT_SIZE_STEP,
+    START_PAGE_ICON_SIZE_DEFAULT, START_PAGE_ICON_SIZE_STEP, TYPST_SYMBOL_FILL_PCT_DEFAULT,
+    TYPST_SYMBOL_FILL_PCT_MAX, TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_STEP,
+    step_scroll_beyond_lines,
 };
 use crate::typst_preview::TypstLiveState;
 
@@ -99,8 +102,10 @@ impl SettingsCategory {
             Self::Appearance => {
                 "appearance light dark mode theme family dracula material tokyo night catppuccin \
                  preview background paper sepia charcoal espresso oled contrast icon toolbar size \
-                 application app icon taskbar system left sidebar rail icon pack duotone blueprint \
-                 sculpted classic tactile aero silk sync icon colors coloring follow theme"
+                 application app icon taskbar system left sidebar rail icon pack acrobat pastel \
+                 model duotone blueprint sculpted classic tactile aero silk monochrome toolbar \
+                 chrome icons sync icon colors coloring follow theme home start page font size \
+                 icon size larger scale"
             }
             Self::Editor => {
                 "editor font size pt wrap word line numbers current line active line highlight \
@@ -108,7 +113,7 @@ impl SettingsCategory {
                  auto close git blame focus dim twilight keymap vim lazyvim vscode input profile \
                  markdown preview sticky scroll rainbow bracket highlight selected minimap \
                  overview ruler pigments color swatch local history timeline explorer hide \
-                 binaries exe dll"
+                 binaries exe dll scroll beyond past last line overscroll extra lines bottom"
             }
             Self::TypstPreview => {
                 "typst preview compile auto smooth scrolling scroll mini animate cursor trail \
@@ -186,6 +191,10 @@ pub(crate) struct EditorPreferencesSettings {
     pub word_wrap: Signal<bool>,
     /// Show gutter line numbers.
     pub show_line_numbers: Signal<bool>,
+    /// Allow scrolling past the last line of the document up to `scroll_beyond_last_line_count`.
+    pub scroll_beyond_last_line: Signal<bool>,
+    /// Maximum number of extra lines scrolled past the last line (`0..=100`, default `15`).
+    pub scroll_beyond_last_line_count: Signal<u32>,
     /// Visual style for the active (current) editor line band & framed gutter line-number badge.
     pub current_line_style: Signal<CurrentLineStyle>,
     /// Render visible whitespace glyphs (dots and arrows).
@@ -240,10 +249,13 @@ pub(crate) struct SettingsModalState {
     pub dark_mode: Signal<bool>,
     pub app_icon_style: Signal<AppIconStyle>,
     pub rail_icon_pack: Signal<RailIconPack>,
+    pub chrome_icon_style: Signal<ChromeIconStyle>,
     pub sync_icons_with_theme: Signal<bool>,
     pub typst_path_input: Signal<String>,
     pub tinymist_path_input: Signal<String>,
     pub typst_icon_size_px: Signal<u16>,
+    pub start_page_icon_size_px: Signal<u16>,
+    pub start_page_font_size_px: Signal<u16>,
     pub live_state: Signal<TypstLiveState>,
     pub experience: TypstExperienceSettings,
     pub editor: EditorPreferencesSettings,
@@ -268,10 +280,18 @@ const fn app_icon_option_test_id(style: AppIconStyle) -> &'static str {
 
 const fn rail_icon_pack_test_id(pack: RailIconPack) -> &'static str {
     match pack {
+        RailIconPack::AcrobatModel => "rail-icon-pack-acrobat_model",
         RailIconPack::StudioDuotone => "rail-icon-pack-studio_duotone",
         RailIconPack::PrecisionBlueprint => "rail-icon-pack-precision_blueprint",
         RailIconPack::SculptedGlyphs => "rail-icon-pack-sculpted_glyphs",
         RailIconPack::ClassicTactileAero => "rail-icon-pack-classic_tactile",
+    }
+}
+
+const fn chrome_icon_style_test_id(style: ChromeIconStyle) -> &'static str {
+    match style {
+        ChromeIconStyle::AcrobatModel => "chrome-icon-style-acrobat_model",
+        ChromeIconStyle::ClassicMonochrome => "chrome-icon-style-classic_monochrome",
     }
 }
 
@@ -559,19 +579,25 @@ fn appearance_section(
     on_set_dark_mode: impl Fn(bool) + Copy + 'static,
     on_select_app_icon: impl Fn(AppIconStyle) + Copy + 'static,
     on_select_rail_pack: impl Fn(RailIconPack) + Copy + 'static,
+    on_select_chrome_icon_style: impl Fn(ChromeIconStyle) + Copy + 'static,
     on_toggle_sync_icons_with_theme: impl Fn(bool) + Copy + 'static,
     on_select_preview_bg: impl Fn(PreviewBackgroundTheme) + Copy + 'static,
     on_decrease_icon_size: impl Fn() + Copy + 'static,
     on_reset_icon_size: impl Fn() + Copy + 'static,
     on_increase_icon_size: impl Fn() + Copy + 'static,
     on_set_icon_size: impl Fn(u16) + Copy + 'static,
+    on_set_start_page_icon_size: impl Fn(u16) + Copy + 'static,
+    on_set_start_page_font_size: impl Fn(u16) + Copy + 'static,
 ) -> impl IntoElement {
     let family_idx = state.family_idx;
     let dark_mode = state.dark_mode;
     let app_icon_style = state.app_icon_style;
     let rail_icon_pack = state.rail_icon_pack;
+    let chrome_icon_style = state.chrome_icon_style;
     let sync_icons_with_theme = state.sync_icons_with_theme;
     let typst_icon_size_px = state.typst_icon_size_px;
+    let start_page_icon_size_px = state.start_page_icon_size_px;
+    let start_page_font_size_px = state.start_page_font_size_px;
     let preview_bg_theme = state.editor.preview_bg_theme;
     let preview_rail_icons = [
         RailIcon::Home,
@@ -580,6 +606,14 @@ fn appearance_section(
         RailIcon::TypstStudio,
         RailIcon::Outline,
         RailIcon::Terminal,
+    ];
+    let preview_chrome_icons = [
+        Icon::Folder,
+        Icon::BookOpen,
+        Icon::Sigma,
+        Icon::Sparkles,
+        Icon::Palette,
+        Icon::Settings,
     ];
 
     view()
@@ -964,11 +998,11 @@ fn appearance_section(
                         }),
                 ),
         )
-        // Card 3: Left Sidebar Toolbar Icons (4 Illustrative Designs)
+        // Card 3: Left Sidebar & Toolbar Icons (5 Vector Designs)
         .child(
             surface_card()
                 .child(card_group_header(
-                    "Left Sidebar Toolbar Icons (4 Illustrative Designs)",
+                    "Left Sidebar & Toolbar Icons (5 Designs)",
                     pill_badge(move || rail_icon_pack.get().label().to_owned()),
                 ))
                 .child(toggle_setting_row(
@@ -984,7 +1018,7 @@ fn appearance_section(
                         .gap_2()
                         .p(px(14.0))
                         .child(
-                            text("Switch the entire left activity rail and top-left Home button instantaneously between four vector icon designs:")
+                            text("Switch the entire left activity rail and top-left Home button instantaneously between five vector icon designs (Acrobat 2026 Model pastel duotone is the default across sidebar and toolbar):")
                                 .text_size(px(11.0))
                                 .text_color(move || theme().muted_foreground),
                         )
@@ -992,7 +1026,7 @@ fn appearance_section(
                             let mut pack_list = view().flex_col().gap_2();
                             for pack in RailIconPack::ALL {
                                 let is_active = move || rail_icon_pack.get() == pack;
-                                let is_default = pack == RailIconPack::StudioDuotone;
+                                let is_default = pack == RailIconPack::AcrobatModel;
                                 let mut preview_row = view()
                                     .flex_row()
                                     .items_center()
@@ -1105,6 +1139,151 @@ fn appearance_section(
                                 );
                             }
                             pack_list
+                        }),
+                )
+                .child(card_row_divider())
+                .child(
+                    view()
+                        .flex_col()
+                        .gap_2()
+                        .p(px(14.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text("Toolbar, Panel & Chrome Icons (2 Styles)")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(pill_badge(move || {
+                                    chrome_icon_style.get().label().to_owned()
+                                })),
+                        )
+                        .child(
+                            text("Switch all 42 toolbar, Explorer, panel header, Start Page, and Typst Studio icons between the default Adobe Acrobat 2026 Model vectors and the previous monochrome icons:")
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child({
+                            let mut style_list = view().flex_col().gap_2();
+                            for style in ChromeIconStyle::ALL {
+                                let is_active = move || chrome_icon_style.get() == style;
+                                let is_default = style == ChromeIconStyle::AcrobatModel;
+                                let mut preview_row = view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || theme().sidebar)
+                                    .border_1()
+                                    .border_color(move || theme().border);
+                                for ic in preview_chrome_icons {
+                                    preview_row = preview_row.child(icon_view_preview_style(
+                                        ic,
+                                        17.0,
+                                        style,
+                                        move || sync_icons_with_theme.get(),
+                                        move || family_idx.get(),
+                                    ));
+                                }
+
+                                style_list = style_list.child(
+                                    button()
+                                        .test_id(chrome_icon_style_test_id(style))
+                                        .accessibility_label(format!(
+                                            "Toolbar and Chrome Icons: {}",
+                                            style.label()
+                                        ))
+                                        .cursor(Cursor::Pointer)
+                                        .selected(is_active)
+                                        .on_press(move || on_select_chrome_icon_style(style))
+                                        .w_full()
+                                        .px(px(12.0))
+                                        .py(px(10.0))
+                                        .rounded(px(8.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_3()
+                                        .border_1()
+                                        .border_color(move || {
+                                            if is_active() {
+                                                theme().primary
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if is_active() {
+                                                theme().accent
+                                            } else {
+                                                theme().background
+                                            }
+                                        })
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .child(
+                                            view()
+                                                .flex_col()
+                                                .items_start()
+                                                .gap(px(2.0))
+                                                .flex_1()
+                                                .min_w(px(200.0))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            text(style.label())
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(move || {
+                                                                    theme().foreground
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            text(move || {
+                                                                match (is_active(), is_default) {
+                                                                    (true, true) => {
+                                                                        "Active | Default"
+                                                                    }
+                                                                    (true, false) => "Active",
+                                                                    (false, true) => "Default",
+                                                                    (false, false) => "",
+                                                                }
+                                                            })
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(move || {
+                                                                if is_active() {
+                                                                    theme().primary
+                                                                } else {
+                                                                    theme().muted_foreground
+                                                                }
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    text(style.subtitle())
+                                                        .text_size(px(11.0))
+                                                        .text_left()
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                ),
+                                        )
+                                        .child(preview_row),
+                                );
+                            }
+                            style_list
                         }),
                 ),
         )
@@ -1285,6 +1464,232 @@ fn appearance_section(
                                     "Reset (20px)",
                                     ButtonVariant::Ghost,
                                     on_reset_icon_size,
+                                )),
+                        ),
+                ),
+        )
+        // Card 6: Home / Start Page Icon & Font Size
+        .child(
+            surface_card()
+                .test_id("settings-start-page-sizing-card")
+                .child(card_group_header(
+                    "Home / Start Page Icon & Font Size",
+                    pill_badge(move || {
+                        format!(
+                            "Icons {}px | Text {}px",
+                            start_page_icon_size_px.get(),
+                            start_page_font_size_px.get()
+                        )
+                    }),
+                ))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .p(px(14.0))
+                        .child(
+                            text("Home Page Icon Size (14px-40px, default 24px): adjusts Quick Actions, Workspaces, Open Tabs, and Capability icons.")
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child({
+                            let mut presets =
+                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                            for (px_val, label) in [
+                                (18_u16, "18px Compact"),
+                                (24_u16, "24px Default"),
+                                (28_u16, "28px Large"),
+                                (32_u16, "32px XL"),
+                                (36_u16, "36px Huge"),
+                            ] {
+                                let is_sel = move || start_page_icon_size_px.get() == px_val;
+                                let tid = format!("start-page-icon-size-preset-{px_val}");
+                                presets = presets.child(
+                                    button()
+                                        .test_id(tid.as_str())
+                                        .accessibility_label(format!(
+                                            "Set Home Page Icon Size to {label}"
+                                        ))
+                                        .selected(is_sel)
+                                        .on_press(move || on_set_start_page_icon_size(px_val))
+                                        .cursor(Cursor::Pointer)
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .border_1()
+                                        .border_color(move || {
+                                            if is_sel() {
+                                                theme().primary
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if is_sel() {
+                                                theme().primary
+                                            } else {
+                                                theme().background
+                                            }
+                                        })
+                                        .hover(|s| s.opacity(0.9))
+                                        .child(
+                                            text(label)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if is_sel() {
+                                                        theme().primary_foreground
+                                                    } else {
+                                                        theme().foreground
+                                                    }
+                                                }),
+                                        ),
+                                );
+                            }
+                            presets
+                        })
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    action_button(
+                                        "Icon -",
+                                        ButtonVariant::Secondary,
+                                        move || {
+                                            let cur = start_page_icon_size_px.get_untracked();
+                                            on_set_start_page_icon_size(
+                                                cur.saturating_sub(START_PAGE_ICON_SIZE_STEP),
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    action_button(
+                                        "Icon +",
+                                        ButtonVariant::Secondary,
+                                        move || {
+                                            let cur = start_page_icon_size_px.get_untracked();
+                                            on_set_start_page_icon_size(
+                                                cur.saturating_add(START_PAGE_ICON_SIZE_STEP),
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(action_button(
+                                    "Reset Icon (24px)",
+                                    ButtonVariant::Ghost,
+                                    move || {
+                                        on_set_start_page_icon_size(START_PAGE_ICON_SIZE_DEFAULT);
+                                    },
+                                )),
+                        ),
+                )
+                .child(card_row_divider())
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .p(px(14.0))
+                        .child(
+                            text("Home Page Font Size (11px-26px, default 16px): adjusts Quick Actions, Workspaces, Open Tabs, and Capability text.")
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child({
+                            let mut presets =
+                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                            for (px_val, label) in [
+                                (13_u16, "13px Compact"),
+                                (16_u16, "16px Default"),
+                                (18_u16, "18px Large"),
+                                (20_u16, "20px XL"),
+                                (22_u16, "22px Huge"),
+                            ] {
+                                let is_sel = move || start_page_font_size_px.get() == px_val;
+                                let tid = format!("start-page-font-size-preset-{px_val}");
+                                presets = presets.child(
+                                    button()
+                                        .test_id(tid.as_str())
+                                        .accessibility_label(format!(
+                                            "Set Home Page Font Size to {label}"
+                                        ))
+                                        .selected(is_sel)
+                                        .on_press(move || on_set_start_page_font_size(px_val))
+                                        .cursor(Cursor::Pointer)
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .border_1()
+                                        .border_color(move || {
+                                            if is_sel() {
+                                                theme().primary
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if is_sel() {
+                                                theme().primary
+                                            } else {
+                                                theme().background
+                                            }
+                                        })
+                                        .hover(|s| s.opacity(0.9))
+                                        .child(
+                                            text(label)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if is_sel() {
+                                                        theme().primary_foreground
+                                                    } else {
+                                                        theme().foreground
+                                                    }
+                                                }),
+                                        ),
+                                );
+                            }
+                            presets
+                        })
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    action_button(
+                                        "Font -",
+                                        ButtonVariant::Secondary,
+                                        move || {
+                                            let cur = start_page_font_size_px.get_untracked();
+                                            on_set_start_page_font_size(
+                                                cur.saturating_sub(START_PAGE_FONT_SIZE_STEP),
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    action_button(
+                                        "Font +",
+                                        ButtonVariant::Secondary,
+                                        move || {
+                                            let cur = start_page_font_size_px.get_untracked();
+                                            on_set_start_page_font_size(
+                                                cur.saturating_add(START_PAGE_FONT_SIZE_STEP),
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(action_button(
+                                    "Reset Font (16px)",
+                                    ButtonVariant::Ghost,
+                                    move || {
+                                        on_set_start_page_font_size(START_PAGE_FONT_SIZE_DEFAULT);
+                                    },
                                 )),
                         ),
                 ),
@@ -1708,6 +2113,293 @@ fn editor_section(
                             row
                         }),
                 )
+                .child(card_row_divider())
+                .child(toggle_setting_row(
+                    "Scroll Past Last Line",
+                    "Allow scrolling past the end of the document by up to a chosen number of extra lines (default 15)",
+                    ed.scroll_beyond_last_line,
+                    on_editor_change,
+                ))
+                .child(when(
+                    move || ed.scroll_beyond_last_line.get(),
+                    move || {
+                        let beyond_count = ed.scroll_beyond_last_line_count;
+                        let count_draft = signal(beyond_count.get_untracked().to_string());
+                        let apply_count = move |next: u32| {
+                            let clamped =
+                                next.clamp(SCROLL_BEYOND_LINES_MIN, SCROLL_BEYOND_LINES_MAX);
+                            beyond_count.set(clamped);
+                            count_draft.set(clamped.to_string());
+                            on_editor_change();
+                        };
+                        view()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .px(px(14.0))
+                            .pb(px(11.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .min_w(px(180.0))
+                                            .flex_1()
+                                            .gap(px(2.0))
+                                            .child(
+                                                text("Maximum Lines Past Last Line")
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().foreground),
+                                            )
+                                            .child(
+                                                text("Adjust how many extra blank lines you can scroll past the bottom (0 to 100)")
+                                                    .text_size(px(11.0))
+                                                    .text_color(move || theme().muted_foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                button()
+                                                    .test_id("setting-scroll-beyond-dec5")
+                                                    .accessibility_label("Decrease extra lines by 5")
+                                                    .cursor(Cursor::Pointer)
+                                                    .on_press(move || {
+                                                        apply_count(step_scroll_beyond_lines(
+                                                            beyond_count.get_untracked(),
+                                                            -5,
+                                                        ));
+                                                    })
+                                                    .h(px(26.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(move || theme().secondary)
+                                                    .border_1()
+                                                    .border_color(move || theme().border)
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .child(
+                                                        text("-5")
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || theme().foreground),
+                                                    ),
+                                            )
+                                            .child(
+                                                button()
+                                                    .test_id("setting-scroll-beyond-dec1")
+                                                    .accessibility_label("Decrease extra lines by 1")
+                                                    .cursor(Cursor::Pointer)
+                                                    .on_press(move || {
+                                                        apply_count(step_scroll_beyond_lines(
+                                                            beyond_count.get_untracked(),
+                                                            -1,
+                                                        ));
+                                                    })
+                                                    .h(px(26.0))
+                                                    .px(px(8.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(move || theme().secondary)
+                                                    .border_1()
+                                                    .border_color(move || theme().border)
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .child(
+                                                        text("-")
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(move || theme().foreground),
+                                                    ),
+                                            )
+                                            .child(
+                                                input()
+                                                    .test_id("setting-scroll-beyond-input")
+                                                    .placeholder("15")
+                                                    .value(move || {
+                                                        let current = beyond_count.get();
+                                                        let draft = count_draft.get();
+                                                        if draft.trim().parse::<u32>().ok()
+                                                            == Some(current)
+                                                        {
+                                                            draft
+                                                        } else {
+                                                            current.to_string()
+                                                        }
+                                                    })
+                                                    .on_change(move |raw: &str| {
+                                                        let digits_only: String = raw
+                                                            .chars()
+                                                            .filter(char::is_ascii_digit)
+                                                            .take(3)
+                                                            .collect();
+                                                        count_draft.set(digits_only.clone());
+                                                        if let Ok(parsed) =
+                                                            digits_only.parse::<u32>()
+                                                        {
+                                                            let clamped = parsed.clamp(
+                                                                SCROLL_BEYOND_LINES_MIN,
+                                                                SCROLL_BEYOND_LINES_MAX,
+                                                            );
+                                                            beyond_count.set(clamped);
+                                                            on_editor_change();
+                                                        }
+                                                    })
+                                                    .on_submit(move |raw: &str| {
+                                                        if let Ok(parsed) =
+                                                            raw.trim().parse::<u32>()
+                                                        {
+                                                            apply_count(parsed);
+                                                        } else {
+                                                            count_draft.set(
+                                                                beyond_count
+                                                                    .get_untracked()
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                    })
+                                                    .w(px(54.0))
+                                                    .h(px(26.0))
+                                                    .px(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(move || theme().background)
+                                                    .border_1()
+                                                    .border_color(move || theme().border)
+                                                    .text_xs()
+                                                    .font_family(DEFAULT_CODE_FONT_STACK)
+                                                    .text_center()
+                                                    .text_color(move || theme().foreground)
+                                                    .caret_color(|| color(theme().primary)),
+                                            )
+                                            .child(
+                                                button()
+                                                    .test_id("setting-scroll-beyond-inc1")
+                                                    .accessibility_label("Increase extra lines by 1")
+                                                    .cursor(Cursor::Pointer)
+                                                    .on_press(move || {
+                                                        apply_count(step_scroll_beyond_lines(
+                                                            beyond_count.get_untracked(),
+                                                            1,
+                                                        ));
+                                                    })
+                                                    .h(px(26.0))
+                                                    .px(px(8.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(move || theme().secondary)
+                                                    .border_1()
+                                                    .border_color(move || theme().border)
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .child(
+                                                        text("+")
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(move || theme().foreground),
+                                                    ),
+                                            )
+                                            .child(
+                                                button()
+                                                    .test_id("setting-scroll-beyond-inc5")
+                                                    .accessibility_label("Increase extra lines by 5")
+                                                    .cursor(Cursor::Pointer)
+                                                    .on_press(move || {
+                                                        apply_count(step_scroll_beyond_lines(
+                                                            beyond_count.get_untracked(),
+                                                            5,
+                                                        ));
+                                                    })
+                                                    .h(px(26.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(move || theme().secondary)
+                                                    .border_1()
+                                                    .border_color(move || theme().border)
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .child(
+                                                        text("+5")
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || theme().foreground),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .test_id("setting-scroll-beyond-value")
+                                                    .child(pill_badge(move || {
+                                                        let n = beyond_count.get();
+                                                        if n == 1 {
+                                                            "1 line".to_owned()
+                                                        } else {
+                                                            format!("{n} lines")
+                                                        }
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child({
+                                let mut presets =
+                                    view().flex_row().flex_wrap().items_center().gap(px(5.0));
+                                for (preset, label, tid) in [
+                                    (5_u32, "5", "setting-scroll-beyond-preset-5"),
+                                    (10_u32, "10", "setting-scroll-beyond-preset-10"),
+                                    (
+                                        SCROLL_BEYOND_LINES_DEFAULT,
+                                        "15 (Default)",
+                                        "setting-scroll-beyond-preset-15",
+                                    ),
+                                    (25_u32, "25", "setting-scroll-beyond-preset-25"),
+                                    (40_u32, "40", "setting-scroll-beyond-preset-40"),
+                                ] {
+                                    let is_sel = move || beyond_count.get() == preset;
+                                    presets = presets.child(
+                                        button()
+                                            .test_id(tid)
+                                            .accessibility_label(format!(
+                                                "Set extra scroll lines to {preset}"
+                                            ))
+                                            .selected(is_sel)
+                                            .cursor(Cursor::Pointer)
+                                            .on_press(move || apply_count(preset))
+                                            .h(px(24.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(move || {
+                                                if is_sel() {
+                                                    theme().primary
+                                                } else {
+                                                    theme().border
+                                                }
+                                            })
+                                            .bg(move || {
+                                                if is_sel() {
+                                                    theme().accent
+                                                } else {
+                                                    theme().background
+                                                }
+                                            })
+                                            .hover(|s| s.bg(move || theme().accent))
+                                            .child(
+                                                text(label)
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            theme().foreground
+                                                        } else {
+                                                            theme().secondary_foreground
+                                                        }
+                                                    }),
+                                            ),
+                                    );
+                                }
+                                presets
+                            })
+                    },
+                ))
                 .child(card_row_divider())
                 .child(toggle_setting_row(
                     "Render Whitespace Characters",
@@ -2579,12 +3271,15 @@ pub(crate) fn settings_window_body_view(
     on_set_dark_mode: impl Fn(bool) + Copy + 'static,
     on_select_app_icon: impl Fn(AppIconStyle) + Copy + 'static,
     on_select_rail_pack: impl Fn(RailIconPack) + Copy + 'static,
+    on_select_chrome_icon_style: impl Fn(ChromeIconStyle) + Copy + 'static,
     on_toggle_sync_icons_with_theme: impl Fn(bool) + Copy + 'static,
     on_select_preview_bg: impl Fn(PreviewBackgroundTheme) + Copy + 'static,
     on_decrease_icon_size: impl Fn() + Copy + 'static,
     on_reset_icon_size: impl Fn() + Copy + 'static,
     on_increase_icon_size: impl Fn() + Copy + 'static,
     on_set_icon_size: impl Fn(u16) + Copy + 'static,
+    on_set_start_page_icon_size: impl Fn(u16) + Copy + 'static,
+    on_set_start_page_font_size: impl Fn(u16) + Copy + 'static,
     on_set_font_family: impl Fn(String) + Copy + 'static,
     on_set_font_size: impl Fn(f32) + Copy + 'static,
     on_set_input_profile: impl Fn(InputProfile) + Copy + 'static,
@@ -2825,12 +3520,15 @@ pub(crate) fn settings_window_body_view(
                                                     on_set_dark_mode,
                                                     on_select_app_icon,
                                                     on_select_rail_pack,
+                                                    on_select_chrome_icon_style,
                                                     on_toggle_sync_icons_with_theme,
                                                     on_select_preview_bg,
                                                     on_decrease_icon_size,
                                                     on_reset_icon_size,
                                                     on_increase_icon_size,
                                                     on_set_icon_size,
+                                                    on_set_start_page_icon_size,
+                                                    on_set_start_page_font_size,
                                                 )
                                             },
                                         ))

@@ -2,7 +2,7 @@
 //! Accordion, Compact), Tab Tiling, Recently Closed Trash, Command Chains, Saved Sessions,
 //! Mouse/Rocker Gestures, and all 10 Side Panels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -354,7 +354,7 @@ pub struct Workspace {
     pub tiled_tabs: Vec<TabId>,
     /// Active tab within this workspace.
     pub active_tab: Option<TabId>,
-    /// Whether non-pinned tabs in this workspace are hibernated.
+    /// Whether this workspace is hibernated (strictly `true` for every non-active workspace).
     pub hibernated: bool,
     /// Optional Forge/Git identity profile name bound to this workspace.
     pub identity_profile: Option<String>,
@@ -598,7 +598,7 @@ impl WorkbenchState {
             },
         ];
 
-        Self {
+        let mut state = Self {
             next_id: 200,
             workspaces,
             active_workspace: default_ws,
@@ -613,7 +613,9 @@ impl WorkbenchState {
             tab_style: TabVisualStyle::Vivaldi,
             stack_display_mode: StackDisplayMode::TwoLevel,
             panel_behavior: PanelBehavior::Docked,
-        }
+        };
+        state.enforce_strict_workspace_hibernation();
+        state
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -628,6 +630,77 @@ impl WorkbenchState {
         self.workspaces
             .iter()
             .find(|w| w.id == self.active_workspace)
+    }
+
+    /// Returns `true` when `id` is the single currently active workspace.
+    #[must_use]
+    pub fn is_workspace_active(&self, id: WorkspaceId) -> bool {
+        self.active_workspace == id
+    }
+
+    /// Returns `true` when `tab_id` exists and belongs to the currently active workspace.
+    #[must_use]
+    pub fn is_tab_in_active_workspace(&self, tab_id: TabId) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.id == tab_id && t.workspace_id == self.active_workspace)
+    }
+
+    /// Collects all [`TabId`]s belonging to the currently active workspace.
+    #[must_use]
+    pub fn active_workspace_tab_ids(&self) -> HashSet<TabId> {
+        self.tabs
+            .iter()
+            .filter(|t| t.workspace_id == self.active_workspace)
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Returns `true` when at least one tab in the currently active workspace is a Typst document.
+    #[must_use]
+    pub fn active_workspace_has_typst(&self) -> bool {
+        self.tabs.iter().any(|t| {
+            t.workspace_id == self.active_workspace
+                && crate::preview_tabs::is_typst_document(&t.language, &t.title)
+        })
+    }
+
+    /// Returns `true` iff every non-active workspace and every tab outside `active_workspace`
+    /// is hibernated, while `active_workspace` and all of its tabs are awake.
+    #[must_use]
+    pub fn is_strictly_hibernated(&self) -> bool {
+        let active = self.active_workspace;
+        let ws_ok = self
+            .workspaces
+            .iter()
+            .all(|w| (w.id == active && !w.hibernated) || (w.id != active && w.hibernated));
+        let tabs_ok = self.tabs.iter().all(|t| {
+            (t.workspace_id == active && !t.hibernated)
+                || (t.workspace_id != active && t.hibernated)
+        });
+        ws_ok && tabs_ok
+    }
+
+    /// Enforces the strict single-active-workspace hibernation invariant:
+    /// - Only `self.active_workspace` and its tabs remain awake (`hibernated = false`).
+    /// - Every other workspace and EVERY tab outside `self.active_workspace` (including pinned
+    ///   tabs) is marked `hibernated = true` so inactive workspaces have 0 activity.
+    ///
+    /// Returns the number of tabs that transitioned from awake to hibernated.
+    pub fn enforce_strict_workspace_hibernation(&mut self) -> usize {
+        let active = self.active_workspace;
+        let mut newly_hibernated_tabs = 0;
+        for ws in &mut self.workspaces {
+            ws.hibernated = ws.id != active;
+        }
+        for tab in &mut self.tabs {
+            let should_hibernate = tab.workspace_id != active;
+            if should_hibernate && !tab.hibernated {
+                newly_hibernated_tabs += 1;
+            }
+            tab.hibernated = should_hibernate;
+        }
+        newly_hibernated_tabs
     }
 
     /// Returns all tabs belonging to `workspace_id`, with pinned tabs ordered first.
@@ -709,6 +782,7 @@ impl WorkbenchState {
             identity_profile: None,
         });
         self.active_workspace = id;
+        self.enforce_strict_workspace_hibernation();
         id
     }
 
@@ -849,41 +923,24 @@ impl WorkbenchState {
         self.workspaces.retain(|w| w.id != id);
         if self.active_workspace == id {
             self.switch_workspace(neighbour_id);
+        } else {
+            self.enforce_strict_workspace_hibernation();
         }
         Some(self.active_workspace)
     }
 
-    /// Switches active workspace and wakes it if hibernated.
+    /// Switches active workspace, waking it and strictly hibernating every other workspace.
     pub fn switch_workspace(&mut self, id: WorkspaceId) {
         if self.workspaces.iter().any(|w| w.id == id) {
             self.active_workspace = id;
-            if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == id) {
-                ws.hibernated = false;
-            }
-            for tab in &mut self.tabs {
-                if tab.workspace_id == id {
-                    tab.hibernated = false;
-                }
-            }
+            self.enforce_strict_workspace_hibernation();
         }
     }
 
-    /// Hibernates all non-pinned tabs in inactive workspaces to minimize memory usage.
+    /// Hibernates every non-active workspace and all of its tabs (including pinned tabs)
+    /// so only the active workspace stays awake.
     pub fn hibernate_background_workspaces(&mut self) -> usize {
-        let active = self.active_workspace;
-        let mut count = 0;
-        for ws in &mut self.workspaces {
-            if ws.id != active {
-                ws.hibernated = true;
-            }
-        }
-        for tab in &mut self.tabs {
-            if tab.workspace_id != active && !tab.pinned && !tab.hibernated {
-                tab.hibernated = true;
-                count += 1;
-            }
-        }
-        count
+        self.enforce_strict_workspace_hibernation()
     }
 
     /// Opens a new tab in the active (or rule-routed) workspace and focuses it.
@@ -932,11 +989,8 @@ impl WorkbenchState {
         self.active_workspace = ws_id;
         if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
             ws.active_tab = Some(tab_id);
-            ws.hibernated = false;
         }
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.hibernated = false;
-        }
+        self.enforce_strict_workspace_hibernation();
         self.mru_history.retain(|&id| id != tab_id);
         self.mru_history.push(tab_id);
     }
@@ -1141,6 +1195,7 @@ impl WorkbenchState {
         if let Some(dest) = self.workspaces.iter_mut().find(|w| w.id == target_ws) {
             dest.active_tab = Some(tab_id);
         }
+        self.enforce_strict_workspace_hibernation();
         true
     }
 
@@ -1235,22 +1290,41 @@ impl WorkbenchState {
 
     /// Restores the most recently closed tab or stack from Trash.
     pub fn restore_last_closed(&mut self) -> bool {
-        let Some(item) = self.closed_trash.pop() else {
+        let Some(last_idx) = self.closed_trash.len().checked_sub(1) else {
             return false;
         };
+        self.restore_closed_at(last_idx)
+    }
+
+    /// Restores a specific entry by `index` in `closed_trash` and activates it.
+    pub fn restore_closed_at(&mut self, index: usize) -> bool {
+        if index >= self.closed_trash.len() {
+            return false;
+        }
+        let item = self.closed_trash.remove(index);
         match item {
             ClosedItem::SingleTab(tab) => {
                 let id = tab.id;
+                let ws_id = tab.workspace_id;
+                if self.workspaces.iter().any(|w| w.id == ws_id) {
+                    self.active_workspace = ws_id;
+                }
                 self.tabs.push(tab);
                 self.activate_tab(id);
                 true
             }
             ClosedItem::Stack { stack, tabs } => {
+                let ws_id = stack.workspace_id;
+                if self.workspaces.iter().any(|w| w.id == ws_id) {
+                    self.active_workspace = ws_id;
+                }
                 self.stacks.push(stack);
                 let last_id = tabs.last().map(|t| t.id);
                 self.tabs.extend(tabs);
                 if let Some(id) = last_id {
                     self.activate_tab(id);
+                } else {
+                    self.enforce_strict_workspace_hibernation();
                 }
                 true
             }
@@ -1357,6 +1431,7 @@ impl WorkbenchState {
             .max()
             .unwrap_or(self.next_id);
         self.next_id = self.next_id.max(max_id.saturating_add(1));
+        self.enforce_strict_workspace_hibernation();
         true
     }
 }
@@ -1464,8 +1539,21 @@ mod tests {
     fn workspace_routing_and_hibernation_work() {
         let mut wb = WorkbenchState::starter("fn main() {}", "= Title", "print(1)");
         assert_eq!(wb.workspaces.len(), 2);
+        // On startup, only Default Workspace (1) is awake; Typst Papers (2) and its pinned tab
+        // are strictly hibernated automatically.
+        assert!(wb.is_strictly_hibernated());
+        assert!(!wb.workspaces[0].hibernated);
+        assert!(wb.workspaces[1].hibernated);
+        assert!(
+            wb.tabs
+                .iter()
+                .filter(|t| t.workspace_id == WorkspaceId(2))
+                .all(|t| t.hibernated),
+            "all tabs (including pinned) in inactive workspaces must start hibernated"
+        );
 
-        // Rule routes `.typ` files to Typst Papers workspace automatically.
+        // Rule routes `.typ` files to Typst Papers workspace automatically and strictly
+        // hibernates Default Workspace (1) and all of its tabs immediately.
         let routed = wb.open_tab(
             "thesis.typ",
             "typst",
@@ -1475,10 +1563,84 @@ mod tests {
         );
         assert_eq!(wb.active_workspace, WorkspaceId(2));
         assert_eq!(wb.active_tab().map(|t| t.id), Some(routed));
+        assert!(wb.is_strictly_hibernated());
+        assert!(wb.workspaces[0].hibernated);
+        assert!(!wb.workspaces[1].hibernated);
+        assert!(
+            wb.tabs
+                .iter()
+                .filter(|t| t.workspace_id == WorkspaceId(1))
+                .all(|t| t.hibernated)
+        );
+        assert!(
+            wb.tabs
+                .iter()
+                .filter(|t| t.workspace_id == WorkspaceId(2))
+                .all(|t| !t.hibernated)
+        );
 
-        // Hibernating background workspaces sleeps non-pinned tabs in Default Workspace.
+        // Explicit hibernate pass is idempotent since background workspaces are already asleep.
         let slept = wb.hibernate_background_workspaces();
-        assert_eq!(slept, 2);
+        assert_eq!(slept, 0);
+        assert!(wb.is_strictly_hibernated());
+    }
+
+    #[test]
+    fn strict_hibernation_invariant_holds_across_every_workspace_transition() {
+        let mut wb = WorkbenchState::starter("fn main() {}", "= Title", "print(1)");
+        let ws1 = WorkspaceId(1);
+        let ws2 = WorkspaceId(2);
+        assert!(wb.is_strictly_hibernated());
+
+        // Creating a 3rd workspace automatically hibernates both ws1 and ws2.
+        let ws3 = wb.create_workspace("Research", StackColor::Emerald);
+        assert_eq!(wb.active_workspace, ws3);
+        assert!(wb.is_strictly_hibernated());
+        let research_tab = wb.open_tab(
+            "draft.md",
+            "markdown",
+            "# Draft",
+            TabKind::File { path: None },
+            false,
+        );
+        assert!(wb.is_strictly_hibernated());
+
+        // Moving a tab into an inactive workspace immediately hibernates that tab.
+        assert!(wb.move_tab_to_workspace(research_tab, ws1));
+        assert_eq!(wb.active_workspace, ws3);
+        assert!(wb.tab_by_id(research_tab).expect("moved tab").hibernated);
+        assert!(wb.is_strictly_hibernated());
+
+        // Switching to ws1 wakes ws1 (including the moved tab) and hibernates ws2 and ws3.
+        wb.switch_workspace(ws1);
+        assert!(wb.is_strictly_hibernated());
+        assert!(!wb.tab_by_id(research_tab).expect("woken tab").hibernated);
+        assert!(
+            wb.workspaces
+                .iter()
+                .find(|w| w.id == ws2)
+                .unwrap()
+                .hibernated
+        );
+        assert!(
+            wb.workspaces
+                .iter()
+                .find(|w| w.id == ws3)
+                .unwrap()
+                .hibernated
+        );
+
+        // Saving and restoring a session enforces strict hibernation too.
+        wb.save_session("StrictCheck", "2026-12-17");
+        wb.switch_workspace(ws2);
+        assert!(wb.is_strictly_hibernated());
+        assert!(wb.restore_session(0));
+        assert_eq!(wb.active_workspace, ws1);
+        assert!(wb.is_strictly_hibernated());
+
+        // Deleting the active workspace wakes its neighbour and keeps every other workspace asleep.
+        wb.delete_workspace(ws1, true);
+        assert!(wb.is_strictly_hibernated());
     }
 
     #[test]

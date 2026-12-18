@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ecclesia_ui::app_icons::AppIconStyle;
+use ecclesia_ui::icons::ChromeIconStyle;
 use ecclesia_ui::rail_icons::RailIconPack;
+use nsh_base::editor::EditorScrollBeyond;
 use serde::{Deserialize, Serialize};
 
 use crate::datetime_insert::{DEFAULT_DATETIME_FORMAT, SavedDateTimePreset};
@@ -20,6 +22,24 @@ pub const TYPST_ICON_SIZE_MAX: u16 = 36;
 pub const TYPST_ICON_SIZE_DEFAULT: u16 = 20;
 /// Increment/decrement step (in px) for Typst icon size controls.
 pub const TYPST_ICON_SIZE_STEP: u16 = 2;
+
+/// Minimum user-selectable icon size (in px) for Home / Start Page items.
+pub const START_PAGE_ICON_SIZE_MIN: u16 = 14;
+/// Maximum user-selectable icon size (in px) for Home / Start Page items.
+pub const START_PAGE_ICON_SIZE_MAX: u16 = 40;
+/// Default icon size (in px) for Home / Start Page items (+30% over previous 18px).
+pub const START_PAGE_ICON_SIZE_DEFAULT: u16 = 24;
+/// Increment/decrement step (in px) for Home / Start Page icon size controls.
+pub const START_PAGE_ICON_SIZE_STEP: u16 = 2;
+
+/// Minimum user-selectable font size (in px) for Home / Start Page items.
+pub const START_PAGE_FONT_SIZE_MIN: u16 = 11;
+/// Maximum user-selectable font size (in px) for Home / Start Page items.
+pub const START_PAGE_FONT_SIZE_MAX: u16 = 26;
+/// Default font size (in px) for Home / Start Page items (+30% over previous 12.5px).
+pub const START_PAGE_FONT_SIZE_DEFAULT: u16 = 16;
+/// Increment/decrement step (in px) for Home / Start Page font size controls.
+pub const START_PAGE_FONT_SIZE_STEP: u16 = 1;
 
 /// Minimum user-selectable box size (in px) for left Typst Studio math symbol tiles.
 pub const TYPST_SYMBOL_BOX_SIZE_MIN: u16 = 42;
@@ -38,6 +58,35 @@ pub const TYPST_SYMBOL_FILL_PCT_MAX: u16 = 100;
 pub const TYPST_SYMBOL_FILL_PCT_DEFAULT: u16 = 92;
 /// Step size (in percentage points) for Symbol Box Fill stepper buttons.
 pub const TYPST_SYMBOL_FILL_PCT_STEP: u16 = 4;
+
+/// Minimum user-configurable extra lines scrolled past the last line of a document (`0` disables).
+pub const SCROLL_BEYOND_LINES_MIN: u32 = 0;
+/// Maximum user-configurable extra lines scrolled past the last line of a document.
+pub const SCROLL_BEYOND_LINES_MAX: u32 = 100;
+/// Default number of extra lines the editor can scroll past the last line.
+pub const SCROLL_BEYOND_LINES_DEFAULT: u32 = 15;
+
+/// Resolves the active native NSH [`EditorScrollBeyond`] policy from the user's toggle and line cap.
+#[must_use]
+pub fn resolve_editor_scroll_beyond(enabled: bool, extra_lines: u32) -> EditorScrollBeyond {
+    let clamped = extra_lines.clamp(SCROLL_BEYOND_LINES_MIN, SCROLL_BEYOND_LINES_MAX);
+    if !enabled || clamped == 0 {
+        EditorScrollBeyond::None
+    } else {
+        EditorScrollBeyond::Rows(clamped)
+    }
+}
+
+/// Applies a signed step delta to the scroll-beyond-last-line count and clamps to `0..=100`.
+#[must_use]
+pub fn step_scroll_beyond_lines(current: u32, delta: i32) -> u32 {
+    let next = i64::from(current) + i64::from(delta);
+    let clamped = next.clamp(
+        i64::from(SCROLL_BEYOND_LINES_MIN),
+        i64::from(SCROLL_BEYOND_LINES_MAX),
+    );
+    u32::try_from(clamped).unwrap_or(SCROLL_BEYOND_LINES_DEFAULT)
+}
 
 /// Applies a signed pixel delta to a Typst Studio symbol box size and clamps to `42..=128` px.
 #[must_use]
@@ -196,6 +245,10 @@ pub struct UserSettings {
     pub show_whitespaces: bool,
     /// Show gutter line numbers.
     pub show_line_numbers: bool,
+    /// Allow scrolling past the last line of the document up to [`Self::scroll_beyond_last_line_count`].
+    pub scroll_beyond_last_line: bool,
+    /// Maximum number of extra blank lines the editor can scroll past the last line (`0..=100`, default `15`).
+    pub scroll_beyond_last_line_count: u32,
     /// Visual style for the active (current) line highlight and framed gutter line-number badge
     /// (`"accent-band"` = Option 1 default, `"warm-amber"` = Option 2, `"neutral-framed"` = Option 3, `"off"`).
     pub current_line_style: String,
@@ -269,12 +322,21 @@ pub struct UserSettings {
     pub explorer_hide_binaries: bool,
     /// Selected flagship Main Application Icon edition (`"01"` through `"12"`, default `"01"`).
     pub app_icon_style: String,
-    /// Selected Left Activity Rail SVG icon pack (`"studio_duotone"`, `"precision_blueprint"`,
-    /// `"sculpted_glyphs"`, or `"classic_tactile"`, default `"studio_duotone"`).
+    /// Selected Left Activity Rail SVG icon pack (`"acrobat_model"`, `"studio_duotone"`,
+    /// `"precision_blueprint"`, `"sculpted_glyphs"`, or `"classic_tactile"`, default `"acrobat_model"`).
     pub rail_icon_pack: String,
+    /// Selected Toolbar, Panel, Explorer & Typst Studio icon style (`"acrobat_model"` default or
+    /// `"classic_monochrome"` previous option).
+    pub chrome_icon_style: String,
     /// When `true`, dynamically recolors left-sidebar, toolbar, and workspace icons whenever the
     /// active theme preset (`Dracula`, `Material`, `Tokyo Night`, `Catppuccin`, etc.) changes.
     pub sync_icons_with_theme: bool,
+    /// Preferred icon size in pixels (`14..=40`, default `24`) for Home / Start Page Quick Actions,
+    /// Workspaces, Open Tabs, and Capability cards.
+    pub start_page_icon_size_px: u16,
+    /// Preferred primary font size in pixels (`11..=26`, default `16`) for Home / Start Page Quick
+    /// Actions, Workspaces, Open Tabs, and Capability cards.
+    pub start_page_font_size_px: u16,
     /// When `true`, activates OS-level screen-capture protection ("Privacy Shield", desktop
     /// equivalent of mobile `FLAG_SECURE`): blocks screenshots and screen recording across all
     /// open Ecclesia Editor windows (`SetWindowDisplayAffinity` on Windows, `NSWindowSharingNone`
@@ -302,6 +364,8 @@ impl Default for UserSettings {
             spell_check_enabled: true,
             show_whitespaces: false,
             show_line_numbers: true,
+            scroll_beyond_last_line: true,
+            scroll_beyond_last_line_count: SCROLL_BEYOND_LINES_DEFAULT,
             current_line_style: CurrentLineStyle::AccentBand.as_id().to_owned(),
             editor_font_family: "Maple Mono NF".to_owned(),
             editor_font_size_x10: 130,
@@ -336,8 +400,11 @@ impl Default for UserSettings {
             scratch_home_dir: String::new(),
             explorer_hide_binaries: true,
             app_icon_style: "01".to_owned(),
-            rail_icon_pack: "studio_duotone".to_owned(),
+            rail_icon_pack: "acrobat_model".to_owned(),
+            chrome_icon_style: "acrobat_model".to_owned(),
             sync_icons_with_theme: false,
+            start_page_icon_size_px: START_PAGE_ICON_SIZE_DEFAULT,
+            start_page_font_size_px: START_PAGE_FONT_SIZE_DEFAULT,
             prevent_screen_capture: false,
         }
     }
@@ -472,6 +539,20 @@ impl UserSettings {
             .clamp(TYPST_ICON_SIZE_MIN, TYPST_ICON_SIZE_MAX)
     }
 
+    /// Returns the user's Home / Start Page icon size clamped to `14..=40` px (default `24`).
+    #[must_use]
+    pub fn clamped_start_page_icon_size(&self) -> u16 {
+        self.start_page_icon_size_px
+            .clamp(START_PAGE_ICON_SIZE_MIN, START_PAGE_ICON_SIZE_MAX)
+    }
+
+    /// Returns the user's Home / Start Page font size clamped to `11..=26` px (default `16`).
+    #[must_use]
+    pub fn clamped_start_page_font_size(&self) -> u16 {
+        self.start_page_font_size_px
+            .clamp(START_PAGE_FONT_SIZE_MIN, START_PAGE_FONT_SIZE_MAX)
+    }
+
     /// Returns the user's Typst Studio symbol tile box size clamped to `42..=128` px.
     #[must_use]
     pub fn clamped_typst_symbol_box_size(&self) -> u16 {
@@ -492,10 +573,17 @@ impl UserSettings {
         AppIconStyle::from_id(&self.app_icon_style).unwrap_or_default()
     }
 
-    /// Parses [`Self::rail_icon_pack`] into a [`RailIconPack`], defaulting to [`RailIconPack::StudioDuotone`].
+    /// Parses [`Self::rail_icon_pack`] into a [`RailIconPack`], defaulting to [`RailIconPack::AcrobatModel`].
     #[must_use]
     pub fn parsed_rail_icon_pack(&self) -> RailIconPack {
         RailIconPack::from_id(&self.rail_icon_pack).unwrap_or_default()
+    }
+
+    /// Parses [`Self::chrome_icon_style`] into a [`ChromeIconStyle`], defaulting to
+    /// [`ChromeIconStyle::AcrobatModel`].
+    #[must_use]
+    pub fn parsed_chrome_icon_style(&self) -> ChromeIconStyle {
+        ChromeIconStyle::from_id(&self.chrome_icon_style).unwrap_or_default()
     }
 
     /// Parses [`Self::current_line_style`] into a [`CurrentLineStyle`], defaulting to Option 1
@@ -503,6 +591,13 @@ impl UserSettings {
     #[must_use]
     pub fn parsed_current_line_style(&self) -> CurrentLineStyle {
         CurrentLineStyle::from_id(&self.current_line_style)
+    }
+
+    /// Returns [`Self::scroll_beyond_last_line_count`] clamped to `0..=100` lines.
+    #[must_use]
+    pub fn clamped_scroll_beyond_last_line_count(&self) -> u32 {
+        self.scroll_beyond_last_line_count
+            .clamp(SCROLL_BEYOND_LINES_MIN, SCROLL_BEYOND_LINES_MAX)
     }
 
     /// Builds an [`ecclesia_typst::MathConcealConfig`] from the user's persisted Typst math
@@ -863,6 +958,8 @@ mod tests {
             spell_check_enabled: true,
             show_whitespaces: true,
             show_line_numbers: true,
+            scroll_beyond_last_line: true,
+            scroll_beyond_last_line_count: 22,
             current_line_style: "warm-amber".to_owned(),
             editor_font_family: "JetBrains Mono".to_owned(),
             editor_font_size_x10: 150,
@@ -901,7 +998,10 @@ mod tests {
             explorer_hide_binaries: false,
             app_icon_style: "08".to_owned(),
             rail_icon_pack: "classic_tactile".to_owned(),
+            chrome_icon_style: "classic_monochrome".to_owned(),
             sync_icons_with_theme: true,
+            start_page_icon_size_px: 30,
+            start_page_font_size_px: 20,
             prevent_screen_capture: true,
         };
         settings.save(&dir).expect("save settings");
@@ -911,6 +1011,10 @@ mod tests {
         assert_eq!(
             loaded.parsed_rail_icon_pack(),
             RailIconPack::ClassicTactileAero
+        );
+        assert_eq!(
+            loaded.parsed_chrome_icon_style(),
+            ChromeIconStyle::ClassicMonochrome
         );
         assert_eq!(
             loaded.parsed_current_line_style(),
@@ -968,9 +1072,14 @@ mod tests {
         assert_eq!(parsed.typst_on_paste_dir, "$root/assets");
         assert!(parsed.remember_last_session);
         assert_eq!(parsed.app_icon_style, "01");
-        assert_eq!(parsed.rail_icon_pack, "studio_duotone");
+        assert_eq!(parsed.rail_icon_pack, "acrobat_model");
+        assert_eq!(parsed.chrome_icon_style, "acrobat_model");
         assert_eq!(parsed.parsed_app_icon_style(), AppIconStyle::Icon01);
-        assert_eq!(parsed.parsed_rail_icon_pack(), RailIconPack::StudioDuotone);
+        assert_eq!(parsed.parsed_rail_icon_pack(), RailIconPack::AcrobatModel);
+        assert_eq!(
+            parsed.parsed_chrome_icon_style(),
+            ChromeIconStyle::AcrobatModel
+        );
     }
 
     #[test]
@@ -1085,15 +1194,31 @@ mod tests {
         assert!(defaults.explorer_hide_binaries);
         assert!(defaults.scratch_home_dir.is_empty());
         assert_eq!(defaults.app_icon_style, "01");
-        assert_eq!(defaults.rail_icon_pack, "studio_duotone");
+        assert_eq!(defaults.rail_icon_pack, "acrobat_model");
+        assert_eq!(defaults.chrome_icon_style, "acrobat_model");
+        assert_eq!(
+            defaults.start_page_icon_size_px,
+            START_PAGE_ICON_SIZE_DEFAULT
+        );
+        assert_eq!(
+            defaults.start_page_font_size_px,
+            START_PAGE_FONT_SIZE_DEFAULT
+        );
+        assert_eq!(defaults.clamped_start_page_icon_size(), 24);
+        assert_eq!(defaults.clamped_start_page_font_size(), 16);
 
         let invalid = UserSettings {
             app_icon_style: "unknown".to_owned(),
             rail_icon_pack: "unknown".to_owned(),
+            chrome_icon_style: "unknown".to_owned(),
             ..Default::default()
         };
         assert_eq!(invalid.parsed_app_icon_style(), AppIconStyle::Icon01);
-        assert_eq!(invalid.parsed_rail_icon_pack(), RailIconPack::StudioDuotone);
+        assert_eq!(invalid.parsed_rail_icon_pack(), RailIconPack::AcrobatModel);
+        assert_eq!(
+            invalid.parsed_chrome_icon_style(),
+            ChromeIconStyle::AcrobatModel
+        );
     }
 
     #[test]
@@ -1250,6 +1375,54 @@ mod tests {
         assert_eq!(loaded.typst_symbol_box_size_px, 96);
         assert!(!loaded.typst_symbol_show_names);
         assert_eq!(loaded.typst_symbol_fill_pct, 80);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scroll_beyond_last_line_defaults_to_15_clamps_and_persists() {
+        let def = UserSettings::default();
+        assert!(def.scroll_beyond_last_line);
+        assert_eq!(def.scroll_beyond_last_line_count, 15);
+        assert_eq!(
+            resolve_editor_scroll_beyond(
+                def.scroll_beyond_last_line,
+                def.clamped_scroll_beyond_last_line_count(),
+            ),
+            EditorScrollBeyond::Rows(15)
+        );
+
+        assert_eq!(
+            resolve_editor_scroll_beyond(false, 15),
+            EditorScrollBeyond::None
+        );
+        assert_eq!(
+            resolve_editor_scroll_beyond(true, 0),
+            EditorScrollBeyond::None
+        );
+        assert_eq!(
+            resolve_editor_scroll_beyond(true, 250),
+            EditorScrollBeyond::Rows(SCROLL_BEYOND_LINES_MAX)
+        );
+
+        assert_eq!(step_scroll_beyond_lines(15, 5), 20);
+        assert_eq!(step_scroll_beyond_lines(15, -1), 14);
+        assert_eq!(step_scroll_beyond_lines(2, -10), SCROLL_BEYOND_LINES_MIN);
+        assert_eq!(step_scroll_beyond_lines(98, 10), SCROLL_BEYOND_LINES_MAX);
+
+        let base = std::env::temp_dir().join(format!(
+            "ecclesia_scroll_beyond_settings_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let custom = UserSettings {
+            scroll_beyond_last_line: true,
+            scroll_beyond_last_line_count: 24,
+            ..Default::default()
+        };
+        custom.save(&base).expect("save scroll beyond settings");
+        let loaded = UserSettings::load(&base);
+        assert!(loaded.scroll_beyond_last_line);
+        assert_eq!(loaded.clamped_scroll_beyond_last_line_count(), 24);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -860,8 +860,9 @@ impl HoverPeriscopeState {
     }
 }
 
-/// Renders the floating mouse-hover tooltip anchored near `(x, y)` displaying Tinymist Periscope
-/// live rendered SVG previews, clean documentation text, and an optional color swatch preview.
+/// Renders the legacy floating mouse-hover tooltip anchored near `(x, y)` (superseded by
+/// [`crate::typst_hover::typst_hover_widget`] with full VS Code sticky scroll & actions).
+#[allow(dead_code)]
 pub(crate) fn hover_periscope_card(
     state: Signal<HoverPeriscopeState>,
     on_close: impl Fn() + Copy + 'static,

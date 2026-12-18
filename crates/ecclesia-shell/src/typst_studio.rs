@@ -1,9 +1,9 @@
 //! VS Code Tinymist + `typst.app` Sidebar Studio UI for Ecclesia Editor.
 //!
 //! Implements all seven Studio tabs inside the Typst Studio drawer:
-//! - [`TypstStudioTab::Symbols`]: Clickable 340+ Math & Typst Symbol Icon Grid with live search,
-//!   category pills, recent-symbol history, and an offline collapsible **Draw Symbol (Detypify)**
-//!   160×160 handwriting recognition pad.
+//! - [`TypstStudioTab::Symbols`]: Clickable official Typst 0.15.1 `sym.*` Symbol Icon Grid across
+//!   all 26 Tinymist categories with live search, category pills, recent-symbol history, and an
+//!   offline collapsible **Draw Symbol (Detypify)** 160×160 handwriting recognition pad.
 //! - [`TypstStudioTab::Outline`]: Live document metrics, active-heading-highlighted clickable
 //!   headings outline, `<label>` / `@ref` inspector, Bibliography Citations (`@bibkey`), and
 //!   clickable compiler diagnostics.
@@ -26,6 +26,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ecclesia_typst::{
@@ -51,8 +52,19 @@ use crate::settings::{
 };
 use crate::typst_preview::TypstLiveState;
 
-/// Upper bound for symbol search results so every symbol in the full catalog (`All` = 340+) renders.
-const MAX_SYMBOL_TILES: usize = 1024;
+/// Transparent 1x1 SVG placeholder URI used while the compiled Typst SVG cache warms so every
+/// symbol tile mounts a single lightweight `<image>` node with zero per-tile `when()` overhead.
+const EMPTY_TILE_SVG_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxIiBoZWlnaHQ9IjEiLz4=";
+
+/// Upper bound for symbol search results so every symbol in the full Typst 0.15.1 catalog renders.
+const MAX_SYMBOL_TILES: usize = 2048;
+
+/// Initial number of Tinymist category sections mounted on Frame 0 under `"All"` so opening
+/// Typst Studio commits instantaneously before the remaining sections stream in over 4 frames.
+const INITIAL_MOUNTED_SYMBOL_SECTIONS: usize = 6;
+
+/// Number of additional Tinymist category sections appended per animation frame under `"All"`.
+const SYMBOL_SECTIONS_PER_FRAME: usize = 5;
 
 /// Maximum number of recently used symbols retained in the `Recent` category.
 const MAX_RECENT_SYMBOLS: usize = 16;
@@ -75,7 +87,7 @@ const MAX_DETYPIFY_INK_DOTS: usize = 360;
 /// Active sub-tab displayed inside the Tinymist Typst Studio sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TypstStudioTab {
-    /// Clickable 340+ Math & Typst Symbol Icon Grid + offline Detypify drawing pad.
+    /// Clickable full Typst 0.15.1 Symbol Icon Grid across all 26 Tinymist categories + offline Detypify pad.
     #[default]
     Symbols,
     /// Document outline, active heading highlight, metrics, `<label>`/`@ref`, `@bibkey`, and diagnostics.
@@ -412,8 +424,8 @@ pub(crate) fn compute_symbol_tile_geometry(
     }
 }
 
-/// Stable `test_id` slug for a categorized symbol section heading (e.g. `"Sets & Logic"` ->
-/// `"symbol-section-sets-logic"`).
+/// Stable `test_id` slug for a categorized symbol section heading (e.g. `"Set Theory"` ->
+/// `"symbol-section-set-theory"`, `"Function & Category"` -> `"symbol-section-function-category"`).
 #[must_use]
 fn symbol_category_section_test_id(category: &str) -> String {
     let mut slug = String::with_capacity(category.len());
@@ -426,6 +438,15 @@ fn symbol_category_section_test_id(category: &str) -> String {
     }
     let trimmed = slug.trim_matches('-');
     format!("symbol-section-{trimmed}")
+}
+
+/// Dynamic search placeholder reflecting the live official Typst 0.15.1 symbol catalog count.
+fn symbol_search_placeholder() -> &'static str {
+    static PLACEHOLDER: OnceLock<&'static str> = OnceLock::new();
+    PLACEHOLDER.get_or_init(|| {
+        let total = typst_symbol_catalog().len();
+        Box::leak(format!("Search all {total} Typst & math symbols...").into_boxed_str())
+    })
 }
 
 /// Compact owned view model for one Detypify handwritten symbol recognition match.
@@ -867,8 +888,18 @@ fn symbols_tab_view(
         })
     });
 
-    // True when viewing the full "All" catalog with no search query, which renders Tinymist-style
-    // stacked subcategory sections (`Greek`, `Operators`, `Delimiters`, `Accents`, ...).
+    // Shared tile geometry memo computed once per panel instead of per tile so zooming or
+    // toggling display modes updates all 1,180+ mounted tiles with minimal reactive overhead.
+    let tile_geom = computed(move || {
+        compute_symbol_tile_geometry(
+            cx.symbol_box_size_px.get(),
+            cx.symbol_show_names.get(),
+            cx.symbol_fill_pct.get(),
+        )
+    });
+
+    // True when viewing the full "All" catalog with no search query, which renders all 26
+    // official Tinymist Symbol View category sections (`Control`, `Space`, `Delimiters`, ...).
     // Never depends on `symbol_box_size_px`, `symbol_show_names`, or `symbol_fill_pct` so zooming
     // or toggling display modes performs zero list rebuilds!
     let is_grouped_all = computed(move || {
@@ -952,8 +983,8 @@ fn symbols_tab_view(
                         active.as_str().eq_ignore_ascii_case(cat)
                     }
                 })
-                .px(px(7.0))
-                .py(px(3.0))
+                .px(px(6.0))
+                .py(px(2.0))
                 .rounded(move || theme().radius * 0.5)
                 .bg(move || theme().secondary)
                 .border_1()
@@ -1449,35 +1480,58 @@ fn symbols_tab_view(
                 ),
         )
         .child(search_input(
-            "Search all 340 Typst & math symbols...",
+            symbol_search_placeholder(),
             cx.sym_query,
             move |_| {},
         ))
         .child(category_bar)
-        // Tinymist-style stacked subcategory sections when viewing "All" with empty search query.
+        // Official Tinymist stacked category sections when viewing "All" with empty search query,
+        // streamed progressively across frames so opening Typst Studio stays instantaneously responsive.
         .child(when(
             move || is_grouped_all.get(),
             move || {
-                let mut stack = view().flex_col().gap_3().w_full();
-                for category in SYMBOL_CATEGORIES {
-                    let items: Vec<SymbolTileItem> = symbols_by_category(category)
-                        .into_iter()
-                        .map(SymbolTileItem::from_symbol)
-                        .collect();
-                    if items.is_empty() {
-                        continue;
+                let total_sections = SYMBOL_CATEGORIES.len();
+                let mounted = signal(INITIAL_MOUNTED_SYMBOL_SECTIONS.min(total_sections));
+                let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let alive_cleanup = std::sync::Arc::clone(&alive);
+                cleanup(move || {
+                    alive_cleanup.store(false, std::sync::atomic::Ordering::Release);
+                });
+                spawn(async move {
+                    while alive.load(std::sync::atomic::Ordering::Acquire) {
+                        if mounted.get_untracked() >= total_sections {
+                            break;
+                        }
+                        next_frame().await;
+                        if !alive.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        mounted.update(|n| {
+                            *n = (*n + SYMBOL_SECTIONS_PER_FRAME).min(total_sections);
+                        });
                     }
-                    let count = items.len();
-                    let mut grid = view().flex_row().flex_wrap().gap(px(4.0)).w_full();
-                    for item in items {
-                        grid = grid.child(symbol_tile_view(
-                            cx,
-                            svg_cache_ready,
-                            item,
-                            on_insert_snippet,
-                        ));
-                    }
-                    stack = stack.child(
+                });
+
+                view().flex_col().gap_3().w_full().child(each(
+                    move || SYMBOL_CATEGORIES[..mounted.get()].to_vec(),
+                    |cat| *cat,
+                    move |cat_sig, _idx| {
+                        let category = cat_sig.get_untracked();
+                        let items: Vec<SymbolTileItem> = symbols_by_category(category)
+                            .into_iter()
+                            .map(SymbolTileItem::from_symbol)
+                            .collect();
+                        let count = items.len();
+                        let mut grid = view().flex_row().flex_wrap().gap(px(4.0)).w_full();
+                        for item in items {
+                            grid = grid.child(symbol_tile_view(
+                                cx,
+                                svg_cache_ready,
+                                tile_geom,
+                                item,
+                                on_insert_snippet,
+                            ));
+                        }
                         view()
                             .flex_col()
                             .gap_1()
@@ -1505,10 +1559,9 @@ fn symbols_tab_view(
                                             .text_color(move || theme().muted_foreground),
                                     ),
                             )
-                            .child(grid),
-                    );
-                }
-                stack
+                            .child(grid)
+                    },
+                ))
             },
         ))
         // Empty state for filtered category / search / Recent view.
@@ -1554,7 +1607,7 @@ fn symbols_tab_view(
                         |item| item.typst_name.clone(),
                         move |sym_sig, _idx| {
                             let tile = sym_sig.get_untracked();
-                            symbol_tile_view(cx, svg_cache_ready, tile, on_insert_snippet)
+                            symbol_tile_view(cx, svg_cache_ready, tile_geom, tile, on_insert_snippet)
                         },
                     ))
             },
@@ -1568,15 +1621,14 @@ fn symbols_tab_view(
 fn symbol_tile_view(
     cx: TypstStudioContext,
     svg_cache_ready: Signal<bool>,
+    tile_geom: Memo<SymbolTileGeometry>,
     tile: SymbolTileItem,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
 ) -> impl IntoElement {
     let a11y = format!("Insert {} ({})", tile.typst_name, tile.description);
     let tile_test_id = format!("symbol-tile-{}", tile.typst_name);
     let tip = tile.tooltip;
-    let svg_ident_cond = tile.typst_name.clone();
-    let svg_ident_view = tile.typst_name.clone();
-    let placeholder_ident_cond = tile.typst_name.clone();
+    let svg_ident = tile.typst_name.clone();
     let ident_for_click = tile.typst_name;
     let short_name = tile.short_name;
 
@@ -1594,22 +1646,8 @@ fn symbol_tile_view(
         .accessibility_label(a11y)
         .tooltip(bar_tooltip(tip))
         .cursor(Cursor::Pointer)
-        .w(move || {
-            px(compute_symbol_tile_geometry(
-                cx.symbol_box_size_px.get(),
-                cx.symbol_show_names.get(),
-                cx.symbol_fill_pct.get(),
-            )
-            .tile_w)
-        })
-        .h(move || {
-            px(compute_symbol_tile_geometry(
-                cx.symbol_box_size_px.get(),
-                cx.symbol_show_names.get(),
-                cx.symbol_fill_pct.get(),
-            )
-            .tile_h)
-        })
+        .w(move || px(tile_geom.get().tile_w))
+        .h(move || px(tile_geom.get().tile_h))
         .px(px(1.0))
         .py(px(1.0))
         .flex_col()
@@ -1630,46 +1668,19 @@ fn symbol_tile_view(
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(when(
-                    move || {
-                        svg_cache_ready.get()
-                            && typst_symbol_svg_data_uri(&svg_ident_cond).is_some()
-                    },
-                    move || {
-                        let svg_uri =
-                            typst_symbol_svg_data_uri(&svg_ident_view).unwrap_or_default();
-                        image(svg_uri)
-                            .w(move || {
-                                px(compute_symbol_tile_geometry(
-                                    cx.symbol_box_size_px.get(),
-                                    cx.symbol_show_names.get(),
-                                    cx.symbol_fill_pct.get(),
-                                )
-                                .svg_w)
-                            })
-                            .h(move || {
-                                px(compute_symbol_tile_geometry(
-                                    cx.symbol_box_size_px.get(),
-                                    cx.symbol_show_names.get(),
-                                    cx.symbol_fill_pct.get(),
-                                )
-                                .svg_h)
-                            })
-                            .object_fit(ResizeMode::Contain)
-                            .tint_color(move || theme().foreground)
-                    },
-                ))
-                .child(when(
-                    move || {
-                        !svg_cache_ready.get()
-                            || typst_symbol_svg_data_uri(&placeholder_ident_cond).is_none()
-                    },
-                    move || {
-                        // Neutral placeholder while compiled Typst SVG cache warms
-                        // (never falls back to raw Unicode glyph text).
-                        view().w(px(16.0)).h(px(16.0))
-                    },
-                )),
+                .child(
+                    image(move || {
+                        if svg_cache_ready.get() {
+                            typst_symbol_svg_data_uri(&svg_ident).unwrap_or(EMPTY_TILE_SVG_URI)
+                        } else {
+                            EMPTY_TILE_SVG_URI
+                        }
+                    })
+                    .w(move || px(tile_geom.get().svg_w))
+                    .h(move || px(tile_geom.get().svg_h))
+                    .object_fit(ResizeMode::Contain)
+                    .tint_color(move || theme().foreground),
+                ),
         )
         .child(when(
             move || cx.symbol_show_names.get(),
@@ -1678,22 +1689,8 @@ fn symbol_tile_view(
                     .w_full()
                     .text_center()
                     .number_of_lines(1)
-                    .text_size(move || {
-                        px(compute_symbol_tile_geometry(
-                            cx.symbol_box_size_px.get(),
-                            true,
-                            cx.symbol_fill_pct.get(),
-                        )
-                        .label_font_px)
-                    })
-                    .line_height(move || {
-                        px(compute_symbol_tile_geometry(
-                            cx.symbol_box_size_px.get(),
-                            true,
-                            cx.symbol_fill_pct.get(),
-                        )
-                        .label_line_h)
-                    })
+                    .text_size(move || px(tile_geom.get().label_font_px))
+                    .line_height(move || px(tile_geom.get().label_line_h))
                     .text_color(move || theme().muted_foreground)
             },
         ))
@@ -1760,7 +1757,7 @@ fn parse_diagnostic_line_col(raw: &str) -> Option<(u32, u32)> {
     None
 }
 
-/// Tab 2 — Document Metrics, Active-Heading Outline, `<label>` / `@ref`, `@bibkey` & Diagnostics.
+/// Tab 2: Document Metrics, Active-Heading Outline, `<label>` / `@ref`, `@bibkey` & Diagnostics.
 fn outline_tab_view(
     cx: TypstStudioContext,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
@@ -2219,7 +2216,7 @@ fn build_bib_subtitle(entry: &BibEntry) -> String {
     }
 }
 
-/// Tab 3 — Searchable Typst Command Reference & Help Explorer.
+/// Tab 3: Searchable Typst Command Reference & Help Explorer.
 fn docs_tab_view(
     cx: TypstStudioContext,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
@@ -2348,7 +2345,7 @@ fn docs_tab_view(
         )))
 }
 
-/// Tab 4 — Discovered Workspace / Tinymist `@preview` & `@local` Packages + Curated Template Gallery.
+/// Tab 4: Discovered Workspace / Tinymist `@preview` & `@local` Packages + Curated Template Gallery.
 fn templates_tab_view(
     cx: TypstStudioContext,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
@@ -2599,7 +2596,7 @@ fn templates_tab_view(
         )))
 }
 
-/// Tab 5 — Live Project & System Font Explorer (`"Ag"`) with Live Typeface Specimens.
+/// Tab 5: Live Project & System Font Explorer (`"Ag"`) with Live Typeface Specimens.
 fn fonts_tab_view(
     cx: TypstStudioContext,
     on_insert_snippet: impl Fn(String, &'static str) + Copy + 'static,
@@ -2798,7 +2795,7 @@ fn font_specimen_row(
         )
 }
 
-/// Tab 6 — Full Tinymist Export, Profiling & Build Hub.
+/// Tab 6: Full Tinymist Export, Profiling & Build Hub.
 #[allow(clippy::too_many_arguments)]
 fn export_tab_view(
     cx: TypstStudioContext,
@@ -2923,7 +2920,7 @@ fn export_tab_view(
         )
 }
 
-/// Tab 7 — Local Inline Review Comments & Document Snapshot History.
+/// Tab 7: Local Inline Review Comments & Document Snapshot History.
 fn review_tab_view(
     cx: TypstStudioContext,
     on_jump_to_line: impl Fn(u32, u32) + Copy + 'static,
@@ -3378,9 +3375,23 @@ mod tests {
     }
 
     #[test]
-    fn compact_symbol_tile_labels_are_unique_and_concise_for_all_340_symbols() {
+    fn compact_symbol_tile_labels_are_unique_and_concise_for_all_official_symbols() {
         let catalog = typst_symbol_catalog();
-        assert_eq!(catalog.len(), 340);
+        assert!(
+            catalog.len() >= 1000,
+            "expected >= 1000 official Typst 0.15.1 symbols, got {}",
+            catalog.len()
+        );
+        assert!(
+            catalog.len() <= MAX_SYMBOL_TILES,
+            "MAX_SYMBOL_TILES ({MAX_SYMBOL_TILES}) must fit full catalog ({})",
+            catalog.len()
+        );
+        assert!(
+            symbol_search_placeholder().contains(&catalog.len().to_string()),
+            "dynamic search placeholder `{}` must include total catalog count",
+            symbol_search_placeholder()
+        );
         let mut seen = HashSet::with_capacity(catalog.len());
         for entry in catalog {
             let label = compact_symbol_tile_label(entry.typst_name);
@@ -3388,8 +3399,8 @@ mod tests {
                 assert_eq!(label, entry.typst_name);
             }
             assert!(
-                label.chars().count() <= 13,
-                "compact label `{label}` for `{}` exceeds 13-char tile budget",
+                label.chars().count() <= 16,
+                "compact label `{label}` for `{}` exceeds 16-char tile budget",
                 entry.typst_name
             );
             assert!(
@@ -3517,14 +3528,22 @@ mod tests {
         assert_eq!(max_g.tile_w, f32::from(TYPST_SYMBOL_BOX_SIZE_MAX));
         assert_eq!(max_g.tile_h, f32::from(TYPST_SYMBOL_BOX_SIZE_MAX));
 
-        // Category section test IDs cover all 10 Tinymist symbol categories cleanly.
+        // Category section test IDs cover all 26 official Tinymist symbol categories cleanly.
         assert_eq!(
             symbol_category_section_test_id("Greek"),
             "symbol-section-greek"
         );
         assert_eq!(
-            symbol_category_section_test_id("Sets & Logic"),
-            "symbol-section-sets-logic"
+            symbol_category_section_test_id("Set Theory"),
+            "symbol-section-set-theory"
+        );
+        assert_eq!(
+            symbol_category_section_test_id("Function & Category"),
+            "symbol-section-function-category"
+        );
+        assert_eq!(
+            symbol_category_section_test_id("Double Struck"),
+            "symbol-section-double-struck"
         );
         assert_eq!(
             symbol_category_section_test_id("Delimiters"),
@@ -3534,5 +3553,10 @@ mod tests {
             symbol_category_section_test_id("Accents"),
             "symbol-section-accents"
         );
+        let section_ids: HashSet<String> = SYMBOL_CATEGORIES
+            .iter()
+            .map(|cat| symbol_category_section_test_id(cat))
+            .collect();
+        assert_eq!(section_ids.len(), SYMBOL_CATEGORIES.len());
     }
 }

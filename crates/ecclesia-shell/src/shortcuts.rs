@@ -463,7 +463,7 @@ pub(crate) fn register_shell_shortcuts(
     on_key_with("mod+k", ALWAYS_OVERRIDE, move |_| {
         handles.chord_pending.set(true);
         handles.toast_status.set(SharedString::from(
-            "(Ctrl+K) waiting: O Folder | F Close | 0/J Fold/Unfold | X Trim | M Lang | L Path | A SaveAll | V Preview | T Theme | Z Zen",
+            "(Ctrl+K) waiting: I Hover | O Folder | F Close | 0/J Fold/Unfold | X Trim | M Lang | L Path | A SaveAll | V Preview | T Theme | Z Zen",
         ));
     });
 
@@ -607,8 +607,8 @@ pub(crate) fn chord_key_bindings_view(
     bind_chord("a", "mod+a", CommandId::SaveAllFiles);
     // `Ctrl+K R` -> Toggle Render Whitespace
     bind_chord("r", "mod+r", CommandId::ToggleRenderWhitespace);
-    // `Ctrl+K I` -> Toggle Line Numbers
-    bind_chord("i", "mod+i", CommandId::ToggleLineNumbers);
+    // Standard VS Code: `Ctrl+K Ctrl+I` / `Ctrl+K I` -> Show Interactive Hover at Cursor
+    bind_chord("i", "mod+i", CommandId::TypstShowHover);
     // `Ctrl+K N` -> Toggle Word Wrap
     bind_chord("n", "mod+n", CommandId::ToggleWordWrap);
 

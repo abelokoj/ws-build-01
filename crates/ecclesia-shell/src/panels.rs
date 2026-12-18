@@ -21,7 +21,7 @@ use ecclesia_ui::controls::{
     ButtonVariant, action_button, bar_tooltip, close_hover_fg, close_hover_red, close_x_button,
     left_accent_bar, pill_badge, search_input, search_input_with_clear, sidebar_button,
 };
-use ecclesia_ui::icons::{Icon, icon_view_tinted};
+use ecclesia_ui::icons::{Icon, icon_view, icon_view_tinted};
 use nsh_base::{button, input, theme};
 use nsh_core::element::{AdaptiveColor, BorderCurve, View, cleanup};
 use nsh_core::prelude::*;
@@ -140,7 +140,7 @@ pub(crate) fn side_panel_drawer(
                         .flex_shrink(0.0)
                         .items_center()
                         .justify_center()
-                        .child(icon_view_tinted(icon, 14.0, move || theme().primary))
+                        .child(icon_view(icon, 15.0))
                         .into_element()
                 }))
                 .child(
@@ -1026,16 +1026,9 @@ fn explorer_panel(
                 };
 
                 let entry_icon = if is_dir {
-                    icon_view_tinted(Icon::Folder, 13.0, move || theme().primary).into_element()
+                    icon_view(Icon::Folder, 14.0).into_element()
                 } else {
-                    icon_view_tinted(Icon::FileText, 12.5, move || {
-                        if is_active_doc.get() {
-                            theme().primary
-                        } else {
-                            theme().muted_foreground
-                        }
-                    })
-                    .into_element()
+                    icon_view(Icon::FileText, 13.5).into_element()
                 };
 
                 let main_row_btn = button()

@@ -40,6 +40,7 @@ pub mod tab_list_dropdown;
 pub mod tasks_runner;
 mod trouble_ui;
 pub mod typst_assist;
+pub mod typst_hover;
 pub mod typst_modals;
 pub mod typst_preview;
 pub mod typst_studio;
@@ -62,14 +63,16 @@ use completion_flow::{
 };
 use context_menu::{
     ContextMenuAction, EditorContextMenuState, SpellQuickFixAction, SpellQuickFixState,
-    editor_context_menu_view, spell_quick_fix_popover_view, trim_and_dedent_selection,
+    editor_context_menu_view, format_selection_count_summary, resolve_selected_file_path,
+    spell_quick_fix_popover_view, trim_and_dedent_selection, uncomment_block_text,
 };
 use datetime_insert::{
     DEFAULT_DATETIME_FORMAT, DateTimeModalState, SavedDateTimePreset, TimeZoneMode,
     datetime_modal_view, format_now,
 };
 use ecclesia_editor::{
-    DocumentMetrics, ensure_pygments_highlighter, register_all_pygments_languages,
+    DocumentMetrics, ensure_pygments_highlighter, export_highlighted,
+    register_all_pygments_languages,
 };
 use ecclesia_ext::{SnippetContext, SnippetSession, expand_snippet};
 use ecclesia_git::{
@@ -102,12 +105,15 @@ use ecclesia_typst::{
     InlineFormatKind, LspCodeAction, LspFoldingRange, LspHoverInfo, LspInlayHint, LspSemanticToken,
     MathConcealConfig, MathConcealMode, MathSpanStyle, OwnedTypstSnippet, PreviewBackgroundTheme,
     ReviewComment, TypstCursorContext, adjust_heading_level, apply_lsp_text_edits,
-    complete_typst_prefix, compute_math_conceals, cycle_typst_list, detect_typst_context,
-    extract_identifier_at_end, extract_snippet_trigger_at_cursor, extract_typst_color_swatches,
-    extract_typst_labels, extract_typst_pdf_text_layers, filter_conceals_for_active_lines,
-    find_exact_typst_snippet, handle_smart_backspace, handle_smart_ctrl_enter, handle_smart_enter,
-    handle_smart_tab, lookup_typst_doc, match_typst_snippets, renumber_ordered_lists,
-    search_symbols, toggle_inline_wrap, wrap_inline_math,
+    build_rich_typst_hover_markdown, complete_typst_prefix, compute_math_conceals,
+    cycle_typst_list, detect_package_import_context, detect_typst_context,
+    extract_identifier_at_end, extract_snippet_trigger_at_cursor, extract_tidy_doc_comment,
+    extract_typst_color_swatches, extract_typst_labels, extract_typst_pdf_text_layers,
+    filter_conceals_for_active_lines, find_exact_typst_snippet, format_package_hover_markdown,
+    handle_smart_backspace, handle_smart_ctrl_enter, handle_smart_enter, handle_smart_tab,
+    inspect_package_spec_at_cursor, lookup_typst_doc, match_typst_snippets, renumber_ordered_lists,
+    search_symbols, search_typst_packages, sync_typst_universe_index_online, toggle_inline_wrap,
+    wrap_inline_math,
 };
 use ecclesia_ui::app_icons::{AppIconStyle, apply_os_app_icon, refresh_open_window_icons};
 use ecclesia_ui::controls::{
@@ -116,7 +122,8 @@ use ecclesia_ui::controls::{
     vertical_resize_handle,
 };
 use ecclesia_ui::icons::{
-    Icon, icon_view, icon_view_sized, icon_view_tinted, set_icons_follow_theme,
+    ChromeIconStyle, Icon, icon_view, icon_view_sized, icon_view_tinted, set_chrome_icon_style,
+    set_icons_follow_theme,
 };
 use ecclesia_ui::privacy::{
     apply_os_privacy_shield, privacy_shield_toast_message, refresh_open_window_privacy_shield,
@@ -127,7 +134,8 @@ use ecclesia_ui::theme::{
     apply as apply_theme, code_font_stack_for,
 };
 use editor_visuals::{
-    WordMatchSummary, build_current_line_editor_styles, compute_auto_word_highlight_decorations,
+    WordMatchSummary, build_current_line_editor_styles_for_metrics,
+    compute_auto_word_highlight_decorations, compute_gutter_line_number_metrics_for_digits,
     compute_rainbow_bracket_decorations,
 };
 use file_drop::{
@@ -193,7 +201,7 @@ use peek_view::{
     resolve_symbol_definitions,
 };
 use pigments::{
-    ProjectPaletteAction, ProjectPaletteModalState, build_pigments_decorations,
+    ProjectPaletteAction, ProjectPaletteModalState, build_pigments_decorations_for_font,
     find_color_match_at_byte, find_color_match_at_swatch_click, project_palette_modal_view,
     scan_project_palette,
 };
@@ -217,20 +225,21 @@ use split_diff::{
 use start_page::start_page_view;
 use sticky_scroll::{compute_sticky_scopes, sticky_scroll_bar_view};
 use tab_list_dropdown::{
-    TITLEBAR_DROPDOWN_LEFT_SPACER_PX, tab_list_dropdown_overlay, tab_list_trigger_button,
+    TITLEBAR_DROPDOWN_LEFT_SPACER_PX, duplicate_tab_ids_to_close, tab_list_dropdown_overlay,
+    tab_list_trigger_button,
 };
 use tasks_runner::{
     TasksModalAction, TasksModalState, WorkspaceTask, discover_workspace_tasks, tasks_modal_view,
 };
 use trouble_ui::{TroubleFilter, TroubleItem, TroubleSeverity, trouble_drawer_view};
-use typst_assist::{TypstAssistState, typst_assist_popup};
+use typst_assist::{TypstAssistAcceptance, TypstAssistState, typst_assist_popup};
+use typst_hover::{TypstHoverAction, TypstHoverState, schedule_hover_dismiss, typst_hover_widget};
 use typst_modals::{
     AssetPreviewInfo, CodeActionsState, ColorPickerState, CommentComposerState, ExportModalState,
-    HoverPeriscopeState, MatrixModalState, ReferenceItem, ReferencesPopoverState,
-    RenameSymbolState, SignatureHelpState, asset_preview_pane, code_actions_popover,
-    color_picker_popover_view, export_modal_view, hover_periscope_card, is_previewable_asset_path,
-    matrix_modal_view, references_popover_view, rename_symbol_modal_view,
-    review_comment_composer_modal, signature_help_tooltip_view,
+    MatrixModalState, ReferenceItem, ReferencesPopoverState, RenameSymbolState, SignatureHelpState,
+    asset_preview_pane, code_actions_popover, color_picker_popover_view, export_modal_view,
+    is_previewable_asset_path, matrix_modal_view, references_popover_view,
+    rename_symbol_modal_view, review_comment_composer_modal, signature_help_tooltip_view,
 };
 use typst_preview::{
     PresentationState, PreviewJumpFlash, PreviewLayoutSplit, PreviewSearchState,
@@ -489,8 +498,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let family_idx = signal(initial_family_idx);
     let initial_app_icon = services.with(|s| s.user_settings.parsed_app_icon_style());
     let initial_rail_pack = services.with(|s| s.user_settings.parsed_rail_icon_pack());
+    let initial_chrome_icon_style = services.with(|s| s.user_settings.parsed_chrome_icon_style());
     let initial_sync_icons = services.with(|s| s.user_settings.sync_icons_with_theme);
     let initial_prevent_screen_capture = services.with(|s| s.user_settings.prevent_screen_capture);
+    set_chrome_icon_style(initial_chrome_icon_style);
     set_icons_follow_theme(initial_sync_icons);
     if services.with(|s| s.use_global_settings) {
         apply_os_app_icon(initial_app_icon, false);
@@ -505,16 +516,22 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         });
     }
     let rail_icon_pack = signal(initial_rail_pack);
+    let chrome_icon_style = signal(initial_chrome_icon_style);
     let sync_icons_with_theme = signal(initial_sync_icons);
     let quick_open = signal(false);
     let quick_query = signal(String::new());
     let go_to_line_open = signal(false);
     let go_to_line_query = signal(String::new());
     let context_menu = signal(EditorContextMenuState::default());
+    let begin_select_anchor = signal(Option::<EditorPosition>::None);
     let word_wrap = signal(services.with(|s| s.user_settings.word_wrap));
     let spell_check_enabled = signal(services.with(|s| s.user_settings.spell_check_enabled));
     let show_whitespaces = signal(services.with(|s| s.user_settings.show_whitespaces));
     let show_line_numbers = signal(services.with(|s| s.user_settings.show_line_numbers));
+    let scroll_beyond_last_line =
+        signal(services.with(|s| s.user_settings.scroll_beyond_last_line));
+    let scroll_beyond_last_line_count =
+        signal(services.with(|s| s.user_settings.clamped_scroll_beyond_last_line_count()));
     let current_line_style = signal(services.with(|s| s.user_settings.parsed_current_line_style()));
     let tab_list_open = signal(false);
     let spell_rev = signal(0_u64);
@@ -719,6 +736,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let typst_preview_bg_theme = signal(initial_preview_bg_theme);
     let typst_bg_picker_open = signal(false);
     let typst_icon_size_px = signal(services.with(|s| s.user_settings.clamped_typst_icon_size()));
+    let start_page_icon_size_px =
+        signal(services.with(|s| s.user_settings.clamped_start_page_icon_size()));
+    let start_page_font_size_px =
+        signal(services.with(|s| s.user_settings.clamped_start_page_font_size()));
     let typst_symbol_box_size_px =
         signal(services.with(|s| s.user_settings.clamped_typst_symbol_box_size()));
     let typst_symbol_box_save_seq = signal(0_u64);
@@ -787,7 +808,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
 
     let export_modal = signal(ExportModalState::default());
     let matrix_modal = signal(MatrixModalState::default());
-    let hover_card = signal(HoverPeriscopeState::default());
+    let hover_card = signal(TypstHoverState::default());
+    let root_viewport_size = signal((1280.0_f32, 800.0_f32));
+    let universe_sync_started = signal(false);
     let code_actions_state = signal(CodeActionsState::default());
     let comment_composer = signal(CommentComposerState::default());
     let active_asset_preview = signal(Option::<AssetPreviewInfo>::None);
@@ -1533,6 +1556,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     // Lazily extracts selectable PDF text layers for `tab_id` off the UI thread (deduplicated per
     // tab so large 147-page documents never spawn repeated cold PDF compiles on every edit).
     let request_text_layers_for_tab = move |tab_id: workbench::TabId| {
+        if !wb.with_untracked(|w| w.is_tab_in_active_workspace(tab_id)) {
+            return;
+        }
         if text_layer_loading_tabs.with_untracked(|set| set.contains(&tab_id.0)) {
             return;
         }
@@ -1569,7 +1595,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             text_layer_loading_tabs.update(|set| {
                 set.remove(&tab_id.0);
             });
-            if !layers.is_empty() && preview_area.with_untracked(|p| p.has_tab(tab_id)) {
+            if !layers.is_empty()
+                && wb.with_untracked(|w| w.is_tab_in_active_workspace(tab_id))
+                && preview_area.with_untracked(|p| p.has_tab(tab_id))
+            {
                 preview_area.update(|p| {
                     if let Some(entry) = p.typst_states.get_mut(&tab_id) {
                         entry.text_layers = layers.clone();
@@ -1609,6 +1638,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     inproc_zoom_running.set(false);
                     break;
                 };
+                if !wb.with_untracked(|w| w.is_tab_in_active_workspace(tid)) {
+                    continue;
+                }
                 let Some(session) = services.with(|s| s.get_in_process_typst_for_tab(tid.0)) else {
                     continue;
                 };
@@ -1647,7 +1679,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 })
                 .await
                 .unwrap_or_default();
-                if updated_pages.is_empty() {
+                if updated_pages.is_empty()
+                    || !wb.with_untracked(|w| w.is_tab_in_active_workspace(tid))
+                {
                     continue;
                 }
                 preview_area.update(|p| {
@@ -1706,7 +1740,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             {
                 return;
             }
-            if preview_area.with_untracked(|p| p.active_source_id == Some(tab_id)) {
+            if wb.with_untracked(|w| w.is_tab_in_active_workspace(tab_id))
+                && preview_area.with_untracked(|p| p.active_source_id == Some(tab_id))
+            {
                 let z = typst_zoom_f32.get_untracked();
                 let exact_scale = target_preview_pixel_per_pt(z);
                 let center = preview_current_page.get_untracked();
@@ -1747,6 +1783,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     inproc_worker_running.set(false);
                     break;
                 };
+                // Strict zero-activity guard: never compile a tab belonging to a hibernated workspace.
+                if !wb.with_untracked(|w| w.is_tab_in_active_workspace(tab_id)) {
+                    continue;
+                }
 
                 let (file_path, file_dir): (Option<PathBuf>, Option<PathBuf>) =
                     wb.with_untracked(|w| {
@@ -1847,6 +1887,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 })
                 .await;
 
+                // Discard stale compile results if the tab's workspace hibernated while compiling.
+                if !wb.with_untracked(|w| w.is_tab_in_active_workspace(tab_id)) {
+                    continue;
+                }
+
                 let last_ok_count = if let Ok((res, html_opt)) = outcome {
                     let count = res.pages.len();
                     let ms = res.compile_time_ms;
@@ -1919,6 +1964,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     // the root-owned worker dispatcher above when idle.
     let start_typst_preview_for_tab_mode =
         move |tab_id: workbench::TabId, source: String, interactive_fast: bool| {
+            // Strict zero-activity guard: never enqueue compilation for a hibernated workspace.
+            if !wb.with_untracked(|w| w.is_tab_in_active_workspace(tab_id)) {
+                return;
+            }
             // Cancel any pending idle HiDPI sharpen pass while a newer edit is in flight.
             inproc_hidpi_seq.update(|s| *s = s.wrapping_add(1));
 
@@ -2376,6 +2425,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             s.user_settings.pigments_enabled = pigments_enabled.get_untracked();
             s.user_settings.local_history_enabled = local_history_enabled.get_untracked();
             s.user_settings.explorer_hide_binaries = explorer_hide_binaries.get_untracked();
+            s.user_settings.scroll_beyond_last_line = scroll_beyond_last_line.get_untracked();
+            s.user_settings.scroll_beyond_last_line_count =
+                scroll_beyond_last_line_count.get_untracked();
             s.user_settings.current_line_style =
                 current_line_style.get_untracked().as_id().to_owned();
             s.save_editor_preferences(
@@ -2396,27 +2448,56 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             .unwrap_or_default();
         let cursor_byte = utf16_pos_to_byte_offset(&source, cursor_pos.line, cursor_pos.column);
         let cursor_ctx = detect_typst_context(&source, cursor_byte);
+        let pkg_ctx = detect_package_import_context(&source, cursor_byte);
         let prefix = extract_identifier_at_end(&source[..cursor_byte]).unwrap_or_default();
         let bibs = typst_bib_entries.get_untracked();
         let user_snips = services.with(|s| s.user_typst_snippets.clone());
+        if pkg_ctx.is_some() && !universe_sync_started.get_untracked() {
+            universe_sync_started.set(true);
+            let gate = services.with(|s| s.net_gate.clone());
+            spawn(async move {
+                let _ = blocking(move || sync_typst_universe_index_online(&gate)).await;
+            });
+        }
         if force_open {
             typst_assist.update(|a| {
                 a.open = true;
-                a.query = prefix.clone();
+                a.query = if pkg_ctx.is_some() {
+                    String::new()
+                } else {
+                    prefix.clone()
+                };
                 a.selected_index = 0;
                 a.cursor_ctx = cursor_ctx;
                 a.bib_entries = bibs;
                 a.user_snippets = user_snips;
+                a.package_ctx = pkg_ctx.clone();
             });
         } else if typst_assist.with_untracked(|a| a.open) {
+            let was_package_mode = typst_assist.with_untracked(|a| a.package_ctx.is_some());
+            if was_package_mode && pkg_ctx.is_none() {
+                typst_assist.update(|a| {
+                    a.open = false;
+                    a.package_ctx = None;
+                });
+                return;
+            }
             typst_assist.update(|a| {
-                a.query = prefix.clone();
+                a.query = if pkg_ctx.is_some() {
+                    String::new()
+                } else {
+                    prefix.clone()
+                };
                 a.selected_index = 0;
                 a.cursor_ctx = cursor_ctx;
                 a.bib_entries = bibs;
                 a.user_snippets = user_snips;
+                a.package_ctx = pkg_ctx.clone();
             });
         } else {
+            return;
+        }
+        if pkg_ctx.is_some() {
             return;
         }
         if let Some((lsp, uri)) = services.with(|s| s.tinymist_lsp_handle()) {
@@ -2558,14 +2639,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let is_typst = active_lang.get_untracked().as_str() == "typst";
         schedule_idle_analysis(next.clone(), is_typst);
 
+        if is_typst && typst_assist.with_untracked(|a| a.open) {
+            open_or_refresh_typst_assist(false);
+        }
         if is_typst && services_for_edit.with(|s| s.user_settings.typst_auto_compile) {
             if let Some(tid) = active_tab_id.get_untracked()
                 && preview_area.with_untracked(|p| p.has_tab(tid))
             {
                 start_typst_preview_for_tab_mode(tid, next.clone(), true);
-            }
-            if typst_assist.with_untracked(|a| a.open) {
-                open_or_refresh_typst_assist(false);
             }
             refresh_typst_lsp_decorations();
             if let Some(api) = editor_ref.api::<EditorApi>()
@@ -2744,6 +2825,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     smooth_scroll.update(|st| {
                         st.cancel_on_external_scroll(prev_offset.y.0, max_y);
                     });
+                    api.reveal_position(pos, true);
                 }
             } else {
                 api.set_selections(vec![EditorSelection::caret(pos)]);
@@ -2891,16 +2973,23 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         } else {
             (None, Vec::new())
         };
+        let (vw, vh) = root_viewport_size.get_untracked();
+        let anchor_display = begin_select_anchor
+            .get_untracked()
+            .map(|p| (p.line.saturating_add(1), p.column.saturating_add(1)));
         context_menu.set(EditorContextMenuState {
             open: true,
             x,
             y,
+            viewport_w: vw,
+            viewport_h: vh,
             misspelled_word,
             suggestions,
             has_selection: !sel.is_empty(),
             selected_text: sel,
             selection_words: sel_stats.words,
             selection_chars: sel_stats.chars,
+            begin_select_anchor: anchor_display,
             is_typst: is_typst_now,
             is_markdown: is_markdown_now,
             codemap_visible: minimap_enabled.get_untracked(),
@@ -4024,6 +4113,247 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         });
     };
 
+    let trigger_typst_hover_at =
+        move |line: u32, col: u32, x: f32, y: f32, line_h: f32, force_show: bool| {
+            if active_lang.get_untracked().as_str() != "typst" {
+                if force_show {
+                    toast_status.set(SharedString::from(
+                        "Interactive Typst hover is available in .typ documents",
+                    ));
+                }
+                return;
+            }
+            if !force_show && !hover_periscope.get_untracked() {
+                return;
+            }
+            let src = buffer_text.get_untracked();
+            let byte_off = utf16_pos_to_byte_offset(&src, line, col);
+            if !force_show && !is_typst_hover_command_target(&src, byte_off) {
+                schedule_hover_dismiss(hover_card, 260);
+                return;
+            }
+            // VS Code Tinymist-parity Typst package hover (`@preview/pkg:ver`, `@local/pkg:ver`):
+            // shows Called vs Latest version, package description, metadata, links, one-click
+            // Upgrade button, and clickable Available Versions chips in <1ms offline!
+            if let Some(pkg_info) = inspect_package_spec_at_cursor(&src, byte_off) {
+                if !universe_sync_started.get_untracked() {
+                    universe_sync_started.set(true);
+                    let gate = services.with(|s| s.net_gate.clone());
+                    spawn(async move {
+                        let _ = blocking(move || sync_typst_universe_index_online(&gate)).await;
+                    });
+                }
+                let pkg_symbol = format!("@{}/{}", pkg_info.namespace, pkg_info.name);
+                let md = format_package_hover_markdown(&pkg_info);
+                hover_card.update(|h| {
+                    let was_expanded = h.expanded;
+                    let was_pinned = h.pinned;
+                    let next_seq = h.dismiss_seq.wrapping_add(1);
+                    *h = TypstHoverState {
+                        open: true,
+                        pinned: was_pinned,
+                        expanded: was_expanded,
+                        pointer_inside: false,
+                        dismiss_seq: next_seq,
+                        x,
+                        y,
+                        anchor_line_height: line_h.max(16.0),
+                        symbol_name: pkg_symbol.clone(),
+                        symbol_kind: "Package".to_owned(),
+                        info: LspHoverInfo {
+                            contents: md.clone(),
+                            markdown: md,
+                            periscope_svg_uri: None,
+                            range_start_line: Some(line),
+                            range_end_line: Some(line),
+                        },
+                        color_swatch: None,
+                        package_info: Some(pkg_info),
+                        source_line: line,
+                        source_col: col,
+                    };
+                });
+                if force_show {
+                    toast_status.set(SharedString::from(format!("Package: {pkg_symbol}")));
+                }
+                return;
+            }
+            let color_swatch = find_color_match_at_byte(&src, byte_off).map(|m| {
+                (
+                    f32::from(m.rgba.r) / 255.0,
+                    f32::from(m.rgba.g) / 255.0,
+                    f32::from(m.rgba.b) / 255.0,
+                    f32::from(m.rgba.a) / 255.0,
+                )
+            });
+            let word = extract_word_around_byte(&src, byte_off);
+            let doc_entry = if word.is_empty() {
+                None
+            } else {
+                lookup_typst_doc(&word)
+            };
+            let tidy_md = if word.is_empty() {
+                None
+            } else {
+                extract_tidy_doc_comment(&src, &word)
+            };
+            let symbol_kind = doc_entry.map_or_else(
+                || {
+                    if tidy_md.is_some() {
+                        "Function".to_owned()
+                    } else if word.starts_with('@') {
+                        "Reference".to_owned()
+                    } else if word.starts_with('<') {
+                        "Label".to_owned()
+                    } else {
+                        "Typst".to_owned()
+                    }
+                },
+                |d| d.kind.to_owned(),
+            );
+            let symbol_name = doc_entry
+                .map(|d| d.name.to_owned())
+                .unwrap_or_else(|| word.clone());
+
+            // Instant zero-latency offline hover (tidy `///` comments or built-in catalog docs)
+            // so hover opens in <1ms without waiting for background compiles or LSP roundtrips!
+            let instant_info: Option<LspHoverInfo> = if let Some(md) = &tidy_md {
+                Some(LspHoverInfo {
+                    contents: md.clone(),
+                    markdown: md.clone(),
+                    periscope_svg_uri: None,
+                    range_start_line: Some(line),
+                    range_end_line: Some(line),
+                })
+            } else {
+                doc_entry.map(|doc| {
+                    let md = build_rich_typst_hover_markdown(doc, None);
+                    LspHoverInfo {
+                        contents: format!("{}\n\n{}", doc.signature, doc.summary),
+                        markdown: md,
+                        periscope_svg_uri: None,
+                        range_start_line: Some(line),
+                        range_end_line: Some(line),
+                    }
+                })
+            };
+
+            let mut request_seq = 0_u64;
+            let had_instant = if let Some(info) = instant_info {
+                hover_card.update(|h| {
+                    let was_expanded = h.expanded;
+                    let was_pinned = h.pinned;
+                    let next_seq = h.dismiss_seq.wrapping_add(1);
+                    request_seq = next_seq;
+                    *h = TypstHoverState {
+                        open: true,
+                        pinned: was_pinned,
+                        expanded: was_expanded,
+                        pointer_inside: false,
+                        dismiss_seq: next_seq,
+                        x,
+                        y,
+                        anchor_line_height: line_h.max(16.0),
+                        symbol_name: symbol_name.clone(),
+                        symbol_kind: symbol_kind.clone(),
+                        info,
+                        color_swatch,
+                        package_info: None,
+                        source_line: line,
+                        source_col: col,
+                    };
+                });
+                if force_show {
+                    let label = if symbol_name.is_empty() {
+                        "Typst Hover".to_owned()
+                    } else {
+                        format!("Hover: {symbol_name}")
+                    };
+                    toast_status.set(SharedString::from(label));
+                }
+                true
+            } else {
+                hover_card.update(|h| {
+                    h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
+                    request_seq = h.dismiss_seq;
+                });
+                false
+            };
+
+            let lsp_opt = services.with(|s| s.tinymist_lsp_handle());
+            let inproc_opt = active_tab_id
+                .get_untracked()
+                .and_then(|tid| services.with(|s| s.get_in_process_typst_for_tab(tid.0)));
+            if lsp_opt.is_none() && inproc_opt.is_none() {
+                if force_show && !had_instant {
+                    toast_status.set(SharedString::from("No Typst hover documentation at cursor"));
+                }
+                return;
+            }
+            spawn(async move {
+                let resolved = blocking(move || {
+                    if let Some((lsp, uri)) = lsp_opt
+                        && let Some(mut lsp_info) =
+                            ShellServices::query_lsp_hover_rich(&lsp, &uri, &src, line, col)
+                    {
+                        if let Some(doc) = doc_entry
+                            && !lsp_info.markdown.contains("**Example**")
+                            && !lsp_info.markdown.contains("```typst")
+                        {
+                            let eval_opt = lsp_info.contents.trim();
+                            let enriched = build_rich_typst_hover_markdown(
+                                doc,
+                                (!eval_opt.is_empty()).then_some(eval_opt),
+                            );
+                            lsp_info.markdown = enriched;
+                        }
+                        return Some(lsp_info);
+                    }
+                    if let Some(sess) = inproc_opt
+                        && let Some(ide_tip) = sess.ide_hover_tooltip(line, col)
+                    {
+                        return Some(ide_tip);
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(info) = resolved {
+                    if hover_card.with_untracked(|h| h.dismiss_seq == request_seq) {
+                        hover_card.update(|h| {
+                            let was_expanded = h.expanded;
+                            let was_pinned = h.pinned;
+                            let was_inside = h.pointer_inside;
+                            *h = TypstHoverState {
+                                open: true,
+                                pinned: was_pinned,
+                                expanded: was_expanded,
+                                pointer_inside: was_inside,
+                                dismiss_seq: request_seq,
+                                x,
+                                y,
+                                anchor_line_height: line_h.max(16.0),
+                                symbol_name,
+                                symbol_kind,
+                                info,
+                                color_swatch,
+                                package_info: None,
+                                source_line: line,
+                                source_col: col,
+                            };
+                        });
+                        if force_show && !had_instant {
+                            toast_status.set(SharedString::from("Hover ready"));
+                        }
+                    }
+                } else if force_show && !had_instant {
+                    toast_status.set(SharedString::from("No Typst hover documentation at cursor"));
+                }
+            });
+        };
+
     // --- Power Feature Helpers (Sticky Scroll, Minimap, Inline/Split Diff, Local History
     // Timeline, Universal Color Pigments Palette, Editable Multibuffer, Peek Definition & Tasks) ---
     let sticky_scopes_memo = computed(move || {
@@ -4978,9 +5308,35 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         CommandId::HibernateWorkspaces => {
             let mut slept = 0;
             wb.update(|w| slept = w.hibernate_background_workspaces());
-            toast_status.set(SharedString::from(format!(
-                "Hibernated {slept} background tab(s)"
-            )));
+            let (cur_ws, active_tabs, active_raw, active_has_typst) = wb.with_untracked(|w| {
+                let ids = w.active_workspace_tab_ids();
+                let raw: HashSet<u64> = ids.iter().map(|t| t.0).collect();
+                (w.active_workspace, ids, raw, w.active_workspace_has_typst())
+            });
+            inproc_pending.update(|m| m.retain(|tid, _| active_tabs.contains(tid)));
+            inproc_zoom_pending.update(|slot| {
+                if slot
+                    .as_ref()
+                    .is_some_and(|(tid, ..)| !active_tabs.contains(tid))
+                {
+                    *slot = None;
+                }
+            });
+            text_layer_loading_tabs.update(|set| set.retain(|raw| active_raw.contains(raw)));
+            preview_area.update(|p| {
+                let _ = p.switch_workspace(cur_ws, cur_ws, &active_tabs);
+            });
+            let report = services_dispatch.with_mut(|mut s| {
+                s.hibernate_inactive_workspace_resources(&active_raw, active_has_typst)
+            });
+            let stopped = report.total_stopped();
+            toast_status.set(SharedString::from(if slept > 0 || stopped > 0 {
+                format!(
+                    "Hibernated {slept} tab(s), stopped {stopped} background worker(s) (0 activity)"
+                )
+            } else {
+                "All inactive workspaces hibernated (0 activity)".to_owned()
+            }));
         }
         CommandId::AutoStackByLanguage => {
             let mut created = 0;
@@ -5722,6 +6078,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         CommandId::OpenContextMenu => {
             if context_menu.with_untracked(|m| m.open) {
                 context_menu.update(|m| m.open = false);
+                begin_select_anchor.set(None);
             } else {
                 let (x, y, pos) = if let Some(api) = editor_ref.api::<EditorApi>() {
                     let pos = api
@@ -6543,6 +6900,26 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .unwrap_or_default();
             refresh_signature_help_at(pos.line, pos.column, true);
         }
+        CommandId::TypstShowHover => {
+            let (pos, x, y, line_h) = editor_ref.api::<EditorApi>().map_or(
+                (EditorPosition::default(), 280.0, 140.0, 20.0),
+                |api| {
+                    let p = api
+                        .selections()
+                        .last()
+                        .map_or_else(EditorPosition::default, |s| s.head);
+                    let (cx, cy, ch) = api.caret_bounds().map_or((280.0, 140.0, 20.0), |b| {
+                        (
+                            b.page_bounds.origin.x.0,
+                            b.page_bounds.origin.y.0,
+                            b.page_bounds.size.height.0.max(18.0),
+                        )
+                    });
+                    (p, cx, cy, ch)
+                },
+            );
+            trigger_typst_hover_at(pos.line, pos.column, x, y, line_h, true);
+        }
         CommandId::TypstPickColor => {
             let (pos, x, y) = editor_ref.api::<EditorApi>().map_or(
                 (EditorPosition::default(), 280.0, 140.0),
@@ -6941,10 +7318,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             dark_mode,
             app_icon_style,
             rail_icon_pack,
+            chrome_icon_style,
             sync_icons_with_theme,
             typst_path_input,
             tinymist_path_input,
             typst_icon_size_px,
+            start_page_icon_size_px,
+            start_page_font_size_px,
             live_state: typst_live,
             experience: typst_experience,
             editor: EditorPreferencesSettings {
@@ -6952,6 +7332,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 editor_font_size,
                 word_wrap,
                 show_line_numbers,
+                scroll_beyond_last_line,
+                scroll_beyond_last_line_count,
                 current_line_style,
                 show_whitespaces,
                 spell_check_enabled,
@@ -7015,6 +7397,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     pack.label()
                 )));
             },
+            move |style: ChromeIconStyle| {
+                chrome_icon_style.set(style);
+                set_chrome_icon_style(style);
+                services.with_mut(|mut s| s.save_chrome_icon_style(style));
+                apply_theme_tokens_only();
+                toast_status.set(SharedString::from(format!(
+                    "Toolbar & Panel Icons: {}",
+                    style.label()
+                )));
+            },
             move |enabled: bool| {
                 set_icons_follow_theme(enabled);
                 services.with_mut(|mut s| s.save_sync_icons_with_theme(enabled));
@@ -7045,6 +7437,20 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 typst_icon_size_px.set(saved);
                 toast_status.set(SharedString::from(format!(
                     "Toolbar & sidebar icon size: {saved}px"
+                )));
+            },
+            move |size_px: u16| {
+                let saved = services.with_mut(|mut s| s.save_start_page_icon_size(size_px));
+                start_page_icon_size_px.set(saved);
+                toast_status.set(SharedString::from(format!(
+                    "Home Page icon size: {saved}px"
+                )));
+            },
+            move |size_px: u16| {
+                let saved = services.with_mut(|mut s| s.save_start_page_font_size(size_px));
+                start_page_font_size_px.set(saved);
+                toast_status.set(SharedString::from(format!(
+                    "Home Page font size: {saved}px"
                 )));
             },
             move |family: String| {
@@ -7150,19 +7556,26 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 apply_os_app_icon(AppIconStyle::Icon01, sync_shortcuts);
                 prevent_screen_capture.set(defaults.prevent_screen_capture);
                 let _ = apply_os_privacy_shield(defaults.prevent_screen_capture);
-                rail_icon_pack.set(RailIconPack::StudioDuotone);
+                rail_icon_pack.set(RailIconPack::AcrobatModel);
+                chrome_icon_style.set(ChromeIconStyle::AcrobatModel);
+                set_chrome_icon_style(ChromeIconStyle::AcrobatModel);
                 sync_icons_with_theme.set(defaults.sync_icons_with_theme);
                 set_icons_follow_theme(defaults.sync_icons_with_theme);
                 apply_theme_tokens_only();
                 typst_icon_size_px.set(defaults.clamped_typst_icon_size());
+                start_page_icon_size_px.set(defaults.clamped_start_page_icon_size());
+                start_page_font_size_px.set(defaults.clamped_start_page_font_size());
                 typst_symbol_box_save_seq.update(|v| *v = v.wrapping_add(1));
                 typst_symbol_box_size_px.set(defaults.clamped_typst_symbol_box_size());
                 typst_symbol_show_names.set(defaults.typst_symbol_show_names);
                 typst_symbol_fill_pct.set(defaults.clamped_typst_symbol_fill_pct());
+                let default_scroll_beyond_count = defaults.clamped_scroll_beyond_last_line_count();
                 editor_font_size.set(defaults.clamped_editor_font_size_pt());
                 editor_font_family.set(defaults.editor_font_family);
                 word_wrap.set(defaults.word_wrap);
                 show_line_numbers.set(defaults.show_line_numbers);
+                scroll_beyond_last_line.set(defaults.scroll_beyond_last_line);
+                scroll_beyond_last_line_count.set(default_scroll_beyond_count);
                 current_line_style.set(settings::CurrentLineStyle::from_id(
                     &defaults.current_line_style,
                 ));
@@ -7415,7 +7828,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 return true;
             }
             if hover_card.with_untracked(|h| h.open) {
-                hover_card.update(|h| h.open = false);
+                hover_card.update(|h| {
+                    h.open = false;
+                    h.pinned = false;
+                    h.pointer_inside = false;
+                    h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
+                });
                 return true;
             }
             if snippet_session.with_untracked(Option::is_some) {
@@ -8354,6 +8772,106 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     });
 
+    // Strict Single-Active-Workspace Hibernation Coordinator:
+    // Whenever `active_workspace` changes (via dropdown, sidebar, Start Page, Tab List, rule
+    // routing, new/delete workspace, session restore, or MRU jump), immediately suspend and tear
+    // down 100% of background activity, processes, watches, compiler worlds, RGBA preview buffers,
+    // pop-out/speaker timers, and debounced queries for every non-active workspace (0 activity).
+    let prev_active_workspace = signal(wb.with_untracked(|w| w.active_workspace));
+    effect(move || {
+        let cur_ws = wb.with(|w| w.active_workspace);
+        let prev_ws = prev_active_workspace.get_untracked();
+        if cur_ws == prev_ws {
+            return;
+        }
+        prev_active_workspace.set(cur_ws);
+
+        let (active_tab_ids, active_raw_ids, active_has_typst) = wb.with_untracked(|w| {
+            let ids = w.active_workspace_tab_ids();
+            let raw: HashSet<u64> = ids.iter().map(|t| t.0).collect();
+            (ids, raw, w.active_workspace_has_typst())
+        });
+
+        // 1. Purge all queued background tasks belonging to hibernated workspaces.
+        inproc_pending.update(|map| map.retain(|tid, _| active_tab_ids.contains(tid)));
+        inproc_zoom_pending.update(|slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|(tid, ..)| !active_tab_ids.contains(tid))
+            {
+                *slot = None;
+            }
+        });
+        text_layer_loading_tabs.update(|set| set.retain(|raw| active_raw_ids.contains(raw)));
+
+        // 2. Cancel all pending debounced timers, LSP decoration queries, and git diff workers
+        //    spawned under the previous workspace.
+        inproc_hidpi_seq.update(|s| *s = s.wrapping_add(1));
+        analysis_seq.update(|s| *s = s.wrapping_add(1));
+        lsp_decor_seq.update(|s| *s = s.wrapping_add(1));
+        git_hunk_job_seq.update(|s| *s = s.wrapping_add(1));
+
+        // 3. Stop detached Pop-Out Preview, Presentation/Speaker 1 Hz timer, and transient popups.
+        presentation_state.update(PresentationState::stop);
+        preview_popout_open.set(false);
+        hover_card.update(|h| {
+            h.open = false;
+            h.pinned = false;
+            h.pointer_inside = false;
+            h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
+        });
+        signature_help_state.update(|s| s.open = false);
+        typst_assist.update(|a| {
+            a.open = false;
+            a.package_ctx = None;
+        });
+        code_actions_state.update(|c| c.open = false);
+        color_picker_state.update(|c| c.open = false);
+        context_menu.update(|m| m.open = false);
+        active_asset_preview.set(None);
+
+        if !active_has_typst {
+            if !lsp_inlay_hints.with_untracked(Vec::is_empty) {
+                lsp_inlay_hints.set(Vec::new());
+            }
+            if !lsp_semantic_tokens.with_untracked(Vec::is_empty) {
+                lsp_semantic_tokens.set(Vec::new());
+            }
+            if !lsp_folding_ranges.with_untracked(Vec::is_empty) {
+                lsp_folding_ranges.set(Vec::new());
+            }
+        }
+
+        // 4. Terminate every backend subprocess, watch thread, SyncTeX socket, in-process Typst
+        //    compiler world, and idle Tinymist LSP server belonging to hibernated workspaces.
+        let report = services.with_mut(|mut s| {
+            s.hibernate_inactive_workspace_resources(&active_raw_ids, active_has_typst)
+        });
+
+        // 5. Suspend old workspace preview descriptors (dropping 100% of their RGBA buffers) and
+        //    restore lightweight preview descriptors belonging to `cur_ws`, if any.
+        let mut restored_preview_id = None;
+        preview_area.update(|p| {
+            restored_preview_id = p.switch_workspace(prev_ws, cur_ws, &active_tab_ids);
+        });
+        if let Some(tid) = restored_preview_id {
+            select_preview_tab(tid);
+        } else {
+            typst_live.update(|st| {
+                st.pages.clear();
+                st.text_layers.clear();
+                st.html_source.clear();
+                st.html_preview_markdown.clear();
+                st.watch_active = false;
+                st.in_process_active = false;
+                st.compiling = false;
+                if report.stopped_tinymist_lsp {
+                    st.tinymist_pid = None;
+                }
+            });
+        }
+    });
+
     // Track tab navigation history (`Alt+Left` / `Alt+Right`), lazily register Pygments lexers,
     // and auto-focus any matching preview tab in the right-side Tabbed Preview Area (0ms cached!).
     let prev_active_tab = signal(active_tab_id.get_untracked());
@@ -8377,8 +8895,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             current_cursor_line.set(1);
             current_cursor_col.set(0);
             context_menu.update(|m| m.open = false);
+            begin_select_anchor.set(None);
             snippet_session.set(None);
-            hover_card.update(|h| h.open = false);
+            hover_card.update(|h| {
+                h.open = false;
+                h.pinned = false;
+                h.pointer_inside = false;
+                h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
+            });
             code_actions_state.update(|c| c.open = false);
             active_asset_preview.set(None);
             refresh_review_and_snapshots();
@@ -8445,6 +8969,27 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 }
             }
             ContextMenuAction::ShellCmd(cmd) => dispatch(cmd),
+            ContextMenuAction::BeginEndSelect => {
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    api.focus();
+                    let cur = api.selections().last().map(|s| s.head).unwrap_or_default();
+                    if let Some(anchor) = begin_select_anchor.get_untracked() {
+                        begin_select_anchor.set(None);
+                        api.set_selections(vec![EditorSelection::new(anchor, cur)]);
+                        let sel = api.selected_text();
+                        selected_text_sig.set(sel.clone());
+                        let summary = format_selection_count_summary("Selected", &sel);
+                        toast_status.set(SharedString::from(summary));
+                    } else {
+                        begin_select_anchor.set(Some(cur));
+                        toast_status.set(SharedString::from(format!(
+                            "Begin Select anchor set at Ln {}:{} (use Begin/End Select again to finish)",
+                            cur.line.saturating_add(1),
+                            cur.column.saturating_add(1)
+                        )));
+                    }
+                }
+            }
             ContextMenuAction::CopyTrimmedSelection => {
                 let text = if !selected_snap.is_empty() {
                     selected_snap
@@ -8458,6 +9003,110 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     let trimmed = trim_and_dedent_selection(&text);
                     drop(set_clipboard_text(trimmed));
                     toast_status.set(SharedString::from("Copied trimmed selection"));
+                }
+            }
+            ContextMenuAction::CopyWithSyntaxHighlighting => {
+                let text = if !selected_snap.is_empty() {
+                    selected_snap
+                } else {
+                    buffer_text.get_untracked()
+                };
+                if !text.is_empty() {
+                    let lang = active_lang.get_untracked();
+                    let style = if dark_mode.get_untracked() {
+                        "monokai"
+                    } else {
+                        "default"
+                    };
+                    let html = export_highlighted(&text, lang.as_str(), "html", style)
+                        .unwrap_or_else(|| text.clone());
+                    let bytes = html.len();
+                    drop(set_clipboard_text(html));
+                    toast_status.set(SharedString::from(format!(
+                        "Copied syntax-highlighted HTML ({bytes} bytes)"
+                    )));
+                }
+            }
+            ContextMenuAction::CountSelectedWords => {
+                let (scope, target) = if !selected_snap.is_empty() {
+                    ("Selection", selected_snap)
+                } else {
+                    ("Document", buffer_text.get_untracked())
+                };
+                let summary = format_selection_count_summary(scope, &target);
+                dispatch(CommandId::ToggleWordCountSummary);
+                toast_status.set(SharedString::from(summary));
+            }
+            ContextMenuAction::OpenSelectedFile => {
+                let candidate = if !selected_snap.trim().is_empty() {
+                    selected_snap.trim().to_owned()
+                } else if let Some(api) = editor_ref.api::<EditorApi>() {
+                    let src = api.value();
+                    let pos = api.selections().last().map(|s| s.head).unwrap_or_default();
+                    let byte_off = utf16_pos_to_byte_offset(&src, pos.line, pos.column);
+                    extract_word_around_byte(&src, byte_off)
+                } else {
+                    String::new()
+                };
+                let active_dir = wb.with_untracked(|w| {
+                    w.active_tab().and_then(|t| match &t.kind {
+                        TabKind::File { path: Some(p) } => std::path::Path::new(p)
+                            .parent()
+                            .map(std::path::Path::to_path_buf),
+                        _ => None,
+                    })
+                });
+                let ws_root = services.with(|s| s.workspace_root.clone());
+                if let Some(resolved) =
+                    resolve_selected_file_path(&candidate, active_dir.as_deref(), &ws_root)
+                {
+                    let name = resolved
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_owned();
+                    let _ = open_local_path(resolved);
+                    toast_status.set(SharedString::from(format!("Opened {name}")));
+                } else {
+                    dispatch(CommandId::OpenFileFromDisk);
+                }
+            }
+            ContextMenuAction::BlockUncomment => {
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    api.focus();
+                    let src = api.value();
+                    let sel_opt = api.selections().last().copied();
+                    let mut unwrapped = false;
+                    if let Some(sel) = sel_opt {
+                        let (s_pos, e_pos) = if (sel.anchor.line, sel.anchor.column)
+                            <= (sel.head.line, sel.head.column)
+                        {
+                            (sel.anchor, sel.head)
+                        } else {
+                            (sel.head, sel.anchor)
+                        };
+                        let start_b = utf16_pos_to_byte_offset(&src, s_pos.line, s_pos.column);
+                        let end_b = utf16_pos_to_byte_offset(&src, e_pos.line, e_pos.column);
+                        if end_b > start_b
+                            && let Some(slice) = src.get(start_b..end_b)
+                            && let Some(clean) = uncomment_block_text(slice)
+                        {
+                            let mut next = String::with_capacity(src.len());
+                            next.push_str(&src[..start_b]);
+                            next.push_str(&clean);
+                            next.push_str(&src[end_b..]);
+                            api.set_value(next.clone());
+                            on_editor_text_changed(next, "Block uncommented");
+                            unwrapped = true;
+                        }
+                    }
+                    if !unwrapped {
+                        api.run(EditorCommand::ToggleBlockComment);
+                        let updated = api.value();
+                        if updated != buffer_text.get_untracked() {
+                            on_editor_text_changed(updated, "Block uncommented");
+                        }
+                    }
                 }
             }
             ContextMenuAction::FindSelectionInFile => {
@@ -8516,9 +9165,64 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     });
                     style_token_rev.update(|r| *r = r.wrapping_add(1));
                     toast_status.set(SharedString::from(format!(
-                        "Styled all occurrences of \"{token}\" (Slot {slot_num})"
+                        "Styled all occurrences of \"{token}\" (Style {slot_num})"
                     )));
                 }
+            }
+            ContextMenuAction::StyleOneTokenSlot(slot_num) => {
+                let slot = match slot_num {
+                    1 => StyleSlot::One,
+                    2 => StyleSlot::Two,
+                    3 => StyleSlot::Three,
+                    4 => StyleSlot::Four,
+                    _ => StyleSlot::Five,
+                };
+                if let Some(api) = editor_ref.api::<EditorApi>() {
+                    let src = api.value();
+                    let sel = api
+                        .selections()
+                        .last()
+                        .copied()
+                        .unwrap_or_else(|| EditorSelection::caret(EditorPosition::default()));
+                    let (s_pos, e_pos) = if (sel.anchor.line, sel.anchor.column)
+                        <= (sel.head.line, sel.head.column)
+                    {
+                        (sel.anchor, sel.head)
+                    } else {
+                        (sel.head, sel.anchor)
+                    };
+                    let mut start_b = utf16_pos_to_byte_offset(&src, s_pos.line, s_pos.column);
+                    let mut end_b = utf16_pos_to_byte_offset(&src, e_pos.line, e_pos.column);
+                    if end_b <= start_b {
+                        let (ws, we) = typst_word_bounds_around_byte(&src, start_b);
+                        start_b = ws;
+                        end_b = we;
+                    }
+                    if end_b > start_b {
+                        let token = src.get(start_b..end_b).unwrap_or("").trim().to_owned();
+                        services.with_mut(|mut s| {
+                            s.style_tokens.mark_single_span(slot, start_b, end_b);
+                        });
+                        style_token_rev.update(|r| *r = r.wrapping_add(1));
+                        toast_status.set(SharedString::from(format!(
+                            "Styled single token \"{token}\" (Style {slot_num})"
+                        )));
+                    }
+                }
+            }
+            ContextMenuAction::ClearStyleTokenSlot(slot_num) => {
+                let slot = match slot_num {
+                    1 => StyleSlot::One,
+                    2 => StyleSlot::Two,
+                    3 => StyleSlot::Three,
+                    4 => StyleSlot::Four,
+                    _ => StyleSlot::Five,
+                };
+                services.with_mut(|mut s| s.style_tokens.clear_slot(slot));
+                style_token_rev.update(|r| *r = r.wrapping_add(1));
+                toast_status.set(SharedString::from(format!(
+                    "Cleared Style {slot_num} highlights"
+                )));
             }
             ContextMenuAction::ClearAllStyleTokens => {
                 services.with_mut(|mut s| s.style_tokens.clear_all());
@@ -8788,6 +9492,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         .flex_col()
         .relative()
         .bg(move || theme().background)
+        .on_layout(move |b: &Bounds<Points>| {
+            root_viewport_size.set((b.size.width.0.max(320.0), b.size.height.0.max(240.0)));
+        })
         .on_file_drag_enter(move |_e: &FileDragEvent| {
             file_drag_active.set(true);
         })
@@ -9444,6 +10151,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .child(
                     view()
                         .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_col()
                         .bg(move || theme().background)
                         .child(when(
@@ -9454,9 +10163,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     start_page_view(
                                         wb,
                                         app_icon_style,
+                                        start_page_icon_size_px,
+                                        start_page_font_size_px,
                                         move |ws_id: WorkspaceId| {
                                             cx_home.wb.update(|w| w.switch_workspace(ws_id));
                                             sync_active_tab_into_signals(&cx_home);
+                                        },
+                                        move |ws_id: WorkspaceId, tid: TabId| {
+                                            home_open.set(false);
+                                            hex_mode.set(false);
+                                            cx_home.wb.update(|w| {
+                                                if w.active_workspace != ws_id {
+                                                    w.switch_workspace(ws_id);
+                                                }
+                                            });
+                                            activate_tab_in_context(&cx_home, tid);
                                         },
                                         dispatch,
                                         move || home_open.set(false),
@@ -9934,8 +10655,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                             let initial_text =
                                                                                 buffer_text
                                                                                     .get_untracked();
+                                                                            let buffer_line_digits = computed(move || {
+                                                                                let lines = buffer_text.with(|s| {
+                                                                                    s.bytes().filter(|&b| b == b'\n').count() + 1
+                                                                                });
+                                                                                (lines.max(1).ilog10() as usize + 1).max(2)
+                                                                            });
                                                                             let svc_comp = services;
-                                                                            let svc_hover = services;
                                                                             let svc_def = services;
                                                                             let ed_for_comp =
                                                                                 editor_ref;
@@ -10028,6 +10754,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         )
                                                                                     }
                                                                                 })
+                                                                                .scroll_beyond_last_line(move || {
+                                                                                    settings::resolve_editor_scroll_beyond(
+                                                                                        scroll_beyond_last_line.get(),
+                                                                                        scroll_beyond_last_line_count.get(),
+                                                                                    )
+                                                                                })
                                                                                 .indent_guides(true)
                                                                                 .active_line(move || {
                                                                                     current_line_style
@@ -10038,11 +10770,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     let _fam =
                                                                                         family_idx
                                                                                             .get();
-                                                                                    build_current_line_editor_styles(
+                                                                                    let digits =
+                                                                                        buffer_line_digits
+                                                                                            .get();
+                                                                                    let font_pt =
+                                                                                        editor_font_size
+                                                                                            .get();
+                                                                                    let metrics = compute_gutter_line_number_metrics_for_digits(
+                                                                                        digits, font_pt,
+                                                                                    );
+                                                                                    build_current_line_editor_styles_for_metrics(
                                                                                         current_line_style
                                                                                             .get(),
                                                                                         dark_mode
                                                                                             .get(),
+                                                                                        metrics,
                                                                                     )
                                                                                 })
                                                                                 .search(move || {
@@ -10075,6 +10817,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         SharedString::from("@"),
                                                                                         SharedString::from("<"),
                                                                                         SharedString::from("/"),
+                                                                                        SharedString::from(":"),
                                                                                     ],
                                                                                 )
                                                                                 .decorations(move || {
@@ -10097,6 +10840,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     let word_hl_on = auto_highlight_word_enabled.get();
                                                                                     let rainbow_on = rainbow_brackets_enabled.get();
                                                                                     let pigments_on = pigments_enabled.get();
+                                                                                    let font_pt = editor_font_size.get();
                                                                                     let is_dark_now = dark_mode.get();
                                                                                     let selected_for_hl = editor_ref
                                                                                         .api::<EditorApi>()
@@ -10165,7 +10909,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 ));
                                                                                             }
                                                                                             if pigments_on {
-                                                                                                decs.extend(build_pigments_decorations(src));
+                                                                                                decs.extend(build_pigments_decorations_for_font(
+                                                                                                    src, font_pt,
+                                                                                                ));
                                                                                             }
                                                                                             let spans = services.with(|s| {
                                                                                                 if s.style_tokens.active_slot_count() == 0 {
@@ -10315,76 +11061,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     },
                                                                                 )
                                                                                 .on_hover(move |ev: &EditorHoverEvent| {
-                                                                                    if active_lang.get_untracked().as_str() != "typst"
-                                                                                        || !hover_periscope.get_untracked()
-                                                                                    {
-                                                                                        return;
-                                                                                    }
-                                                                                    let pos = ev.position;
-                                                                                    let src = buffer_text.get_untracked();
-                                                                                    let byte_off = utf16_pos_to_byte_offset(
-                                                                                        &src,
-                                                                                        pos.line,
-                                                                                        pos.column,
+                                                                                    trigger_typst_hover_at(
+                                                                                        ev.position.line,
+                                                                                        ev.position.column,
+                                                                                        ev.page_bounds.origin.x.0,
+                                                                                        ev.page_bounds.origin.y.0,
+                                                                                        ev.page_bounds.size.height.0.max(18.0),
+                                                                                        false,
                                                                                     );
-                                                                                    // Only trigger documentation hover on Typst commands (`#xxx`),
-                                                                                    // references (`@ref`), labels (`<lbl>`), code blocks, or math —
-                                                                                    // never pop up docs when hovering normal prose text!
-                                                                                    if !is_typst_hover_command_target(&src, byte_off) {
-                                                                                        hover_card.update(|h| h.open = false);
-                                                                                        return;
-                                                                                    }
-                                                                                    let x = ev.page_bounds.origin.x.0;
-                                                                                    let y = ev.page_bounds.origin.y.0 + ev.page_bounds.size.height.0 + 4.0;
-                                                                                    let lsp_opt = svc_hover.with(|s| s.tinymist_lsp_handle());
-                                                                                    let inproc_opt = active_tab_id
-                                                                                        .get_untracked()
-                                                                                        .and_then(|tid| svc_hover.with(|s| s.get_in_process_typst_for_tab(tid.0)));
-                                                                                    spawn(async move {
-                                                                                        let info = blocking(move || {
-                                                                                            if let Some((lsp, uri)) = lsp_opt
-                                                                                                && let Some(lsp_info) = ShellServices::query_lsp_hover_rich(
-                                                                                                    &lsp, &uri, &src, pos.line, pos.column,
-                                                                                                )
-                                                                                            {
-                                                                                                return Some(lsp_info);
-                                                                                            }
-                                                                                            if let Some(sess) = inproc_opt
-                                                                                                && let Some(ide_tip) = sess.ide_hover_tooltip(pos.line, pos.column)
-                                                                                            {
-                                                                                                return Some(ide_tip);
-                                                                                            }
-                                                                                            let word = extract_word_around_byte(&src, byte_off);
-                                                                                            lookup_typst_doc(&word).map(|doc| {
-                                                                                                let body = format!(
-                                                                                                    "`{}`\n\n{}\n\n{}",
-                                                                                                    doc.signature, doc.summary, doc.details
-                                                                                                );
-                                                                                                LspHoverInfo {
-                                                                                                    contents: body.clone(),
-                                                                                                    markdown: body,
-                                                                                                    periscope_svg_uri: None,
-                                                                                                    range_start_line: None,
-                                                                                                    range_end_line: None,
-                                                                                                }
-                                                                                            })
-                                                                                        })
-                                                                                        .await
-                                                                                        .ok()
-                                                                                        .flatten();
-                                                                                        if let Some(info) = info {
-                                                                                            hover_card.set(HoverPeriscopeState {
-                                                                                                open: true,
-                                                                                                x,
-                                                                                                y,
-                                                                                                info,
-                                                                                                color_swatch: None,
-                                                                                            });
-                                                                                        }
-                                                                                    });
                                                                                 })
                                                                                 .on_hover_end(move || {
-                                                                                    hover_card.update(|h| h.open = false);
+                                                                                    schedule_hover_dismiss(hover_card, 280);
                                                                                 })
                                                                                 .on_definition_request(
                                                                                     move |req: &EditorDefinitionRequest| {
@@ -10699,6 +11386,144 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 })
                                                                                                 .collect()
                                                                                         };
+
+                                                                                        // Typst Universe `@preview/...` and `@local/...` package import autocomplete:
+                                                                                        // intercepts BEFORE filesystem `path_ctx` so `#import "@preview/xxx"` instantaneously
+                                                                                        // suggests all 1,853+ Typst Universe & locally cached packages right at the caret!
+                                                                                        if lang.as_str() == "typst" {
+                                                                                            let cursor_byte = utf16_pos_to_byte_offset(
+                                                                                                &src,
+                                                                                                req.position.line,
+                                                                                                req.position.column,
+                                                                                            );
+                                                                                            if let Some(pkg_ctx) =
+                                                                                                detect_package_import_context(&src, cursor_byte)
+                                                                                            {
+                                                                                                if !universe_sync_started.get_untracked() {
+                                                                                                    universe_sync_started.set(true);
+                                                                                                    let gate = svc_comp.with(|s| s.net_gate.clone());
+                                                                                                    spawn(async move {
+                                                                                                        let _ = blocking(move || {
+                                                                                                            sync_typst_universe_index_online(&gate)
+                                                                                                        })
+                                                                                                        .await;
+                                                                                                    });
+                                                                                                }
+                                                                                                let replace_range = EditorRange::new(
+                                                                                                    byte_offset_to_utf16_pos(
+                                                                                                        &src,
+                                                                                                        pkg_ctx.replace_start_byte,
+                                                                                                    ),
+                                                                                                    byte_offset_to_utf16_pos(
+                                                                                                        &src,
+                                                                                                        pkg_ctx.replace_end_byte,
+                                                                                                    ),
+                                                                                                );
+                                                                                                let candidates = search_typst_packages(&pkg_ctx, 40);
+                                                                                                let items: Vec<EditorCompletionItem> = candidates
+                                                                                                    .into_iter()
+                                                                                                    .enumerate()
+                                                                                                    .map(|(idx, c)| {
+                                                                                                        let mut item = EditorCompletionItem::new(c.spec.clone());
+                                                                                                        item.kind = Some(if c.is_namespace_pick {
+                                                                                                            EditorCompletionKind::Folder
+                                                                                                        } else if c.is_version_pick {
+                                                                                                            EditorCompletionKind::Value
+                                                                                                        } else {
+                                                                                                            EditorCompletionKind::Module
+                                                                                                        });
+                                                                                                        let source_tag = if c.cached_locally {
+                                                                                                            "Cached"
+                                                                                                        } else if c.namespace == "local" {
+                                                                                                            "@local"
+                                                                                                        } else {
+                                                                                                            "Universe"
+                                                                                                        };
+                                                                                                        item.detail = Some(SharedString::from(if c.is_namespace_pick {
+                                                                                                            source_tag.to_owned()
+                                                                                                        } else {
+                                                                                                            format!("v{} | {source_tag}", c.version)
+                                                                                                        }));
+                                                                                                        let mut doc_lines = Vec::new();
+                                                                                                        if !c.is_namespace_pick && !c.latest_version.is_empty() {
+                                                                                                            if let Some(ref called) = pkg_ctx.current_full_version {
+                                                                                                                let ver_status = if called == &c.latest_version {
+                                                                                                                    "Up to date"
+                                                                                                                } else if c.all_versions.iter().any(|v| v == called) {
+                                                                                                                    "Newer version available"
+                                                                                                                } else {
+                                                                                                                    "Version not in index"
+                                                                                                                };
+                                                                                                                doc_lines.push(format!(
+                                                                                                                    "Called: v{called} | Latest: v{} ({ver_status})",
+                                                                                                                    c.latest_version
+                                                                                                                ));
+                                                                                                            } else {
+                                                                                                                doc_lines.push(format!("Latest: v{}", c.latest_version));
+                                                                                                            }
+                                                                                                        }
+                                                                                                        if !c.description.is_empty() {
+                                                                                                            doc_lines.push(c.description.clone());
+                                                                                                        }
+                                                                                                        let mut meta = Vec::new();
+                                                                                                        if !c.license.is_empty() {
+                                                                                                            meta.push(c.license.clone());
+                                                                                                        }
+                                                                                                        if !c.author.is_empty() {
+                                                                                                            meta.push(c.author.clone());
+                                                                                                        }
+                                                                                                        if let Some(ref updated) = c.updated_date {
+                                                                                                            meta.push(format!("Updated: {updated}"));
+                                                                                                        }
+                                                                                                        if !c.categories.is_empty() {
+                                                                                                            meta.push(c.categories.join(", "));
+                                                                                                        }
+                                                                                                        if !meta.is_empty() {
+                                                                                                            doc_lines.push(meta.join(" | "));
+                                                                                                        }
+                                                                                                        if c.all_versions.len() > 1 {
+                                                                                                            let vers: Vec<&str> = c
+                                                                                                                .all_versions
+                                                                                                                .iter()
+                                                                                                                .take(6)
+                                                                                                                .map(String::as_str)
+                                                                                                                .collect();
+                                                                                                            doc_lines.push(format!("Versions: {}", vers.join(", ")));
+                                                                                                        }
+                                                                                                        if !c.is_namespace_pick {
+                                                                                                            doc_lines.push(format!(
+                                                                                                                "#import \"{}\": *",
+                                                                                                                c.spec
+                                                                                                            ));
+                                                                                                        }
+                                                                                                        if !doc_lines.is_empty() {
+                                                                                                            item.documentation =
+                                                                                                                Some(SharedString::from(doc_lines.join("\n")));
+                                                                                                        }
+                                                                                                        item.insert_text = Some(SharedString::from(c.insert_text));
+                                                                                                        let mut filter_parts = vec![
+                                                                                                            c.spec.clone(),
+                                                                                                            c.name.clone(),
+                                                                                                            c.version.clone(),
+                                                                                                        ];
+                                                                                                        if !c.keywords.is_empty() {
+                                                                                                            filter_parts.push(c.keywords.join(" "));
+                                                                                                        }
+                                                                                                        item.filter_text = Some(SharedString::from(filter_parts.join(" ")));
+                                                                                                        item.sort_text = Some(SharedString::from(format!("{idx:04}")));
+                                                                                                        item.range = Some(replace_range);
+                                                                                                        item
+                                                                                                    })
+                                                                                                    .collect();
+                                                                                                editor_completion_open.set(!items.is_empty());
+                                                                                                if !items.is_empty()
+                                                                                                    && let Some(api) = ed_for_comp.api::<EditorApi>()
+                                                                                                {
+                                                                                                    api.present_completions(req.id, items, Some(false));
+                                                                                                }
+                                                                                                return;
+                                                                                            }
+                                                                                        }
 
                                                                                         // Non-Typst documents OR quoted filesystem path contexts (`#image("assets/...")`,
                                                                                         // `![](...)`, imports) use our blazing-fast pure-Rust multi-source ensemble ranker!
@@ -11759,6 +12584,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     for tid in closing_ids {
                         close_preview_tab(tid);
                     }
+                    preview_area.update(|p| p.purge_workspace(ws_id));
                 }
                 let mut deleted = false;
                 cx_for_ws_pop.wb.update(|w| {
@@ -11775,11 +12601,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             },
             close_ws_dialogs,
         ))
-        // 4b. Top-Right Searchable Tab List Dropdown (Open Tabs by Workspace + Recently Closed)
+        // 4b. EcclesiaPDF-Parity Top-Right Resizable Tab List Dropdown (4 Accordion Sections)
         .child(tab_list_dropdown_overlay(
             tab_list_open,
             wb,
+            home_open,
             metrics.title_bar_height,
+            move || {
+                home_open.set(true);
+            },
             {
                 let cx_tab_list = panel_cx;
                 move |ws_id: WorkspaceId, tid: TabId| {
@@ -11803,7 +12633,42 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     sync_active_tab_into_signals(&cx_tab_close);
                 }
             },
-            move || dispatch(CommandId::RestoreLastClosed),
+            {
+                let cx_tab_dups = panel_cx;
+                move || {
+                    let dup_ids = cx_tab_dups.wb.with_untracked(duplicate_tab_ids_to_close);
+                    let closed_count = dup_ids.len();
+                    for tid in &dup_ids {
+                        close_preview_tab(*tid);
+                    }
+                    if !dup_ids.is_empty() {
+                        cx_tab_dups.wb.update(|w| {
+                            for tid in dup_ids {
+                                w.close_tab(tid);
+                            }
+                        });
+                        sync_active_tab_into_signals(&cx_tab_dups);
+                        toast_status.set(SharedString::from(format!(
+                            "Closed {closed_count} duplicate tab(s)"
+                        )));
+                    }
+                }
+            },
+            {
+                let cx_tab_restore = panel_cx;
+                move |trash_idx: usize| {
+                    let mut restored = false;
+                    cx_tab_restore.wb.update(|w| {
+                        restored = w.restore_closed_at(trash_idx);
+                    });
+                    if restored {
+                        home_open.set(false);
+                        hex_mode.set(false);
+                        sync_active_tab_into_signals(&cx_tab_restore);
+                        toast_status.set(SharedString::from("Restored closed tab"));
+                    }
+                }
+            },
             move || tab_list_open.set(false),
         ))
         // 5. Floating Document Word Count & Prose Readability Summary Popover
@@ -12288,10 +13153,128 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 )
             },
         ))
-        // 7a2. Periscope Hover Card
+        // 7a2. VS Code + Tinymist Interactive Scrollable Typst Hover Widget
         .child(when(
             move || hover_card.with(|h| h.open),
-            move || hover_periscope_card(hover_card, move || hover_card.update(|h| h.open = false)),
+            move || {
+                typst_hover_widget(hover_card, root_viewport_size, move |action| match action {
+                    TypstHoverAction::GoToDefinition { line, col } => {
+                        hover_card.update(|h| {
+                            h.open = false;
+                            h.pinned = false;
+                            h.pointer_inside = false;
+                        });
+                        run_go_to_definition_at(line, col);
+                    }
+                    TypstHoverAction::PeekDefinition { line, col } => {
+                        hover_card.update(|h| {
+                            h.open = false;
+                            h.pinned = false;
+                            h.pointer_inside = false;
+                        });
+                        if let Some(api) = editor_ref.api::<EditorApi>() {
+                            api.set_selections(vec![EditorSelection::caret(EditorPosition::new(
+                                line, col,
+                            ))]);
+                        }
+                        dispatch(CommandId::PeekDefinition);
+                    }
+                    TypstHoverAction::FindReferences { line, col } => {
+                        hover_card.update(|h| {
+                            h.open = false;
+                            h.pinned = false;
+                            h.pointer_inside = false;
+                        });
+                        if let Some(api) = editor_ref.api::<EditorApi>() {
+                            api.set_selections(vec![EditorSelection::caret(EditorPosition::new(
+                                line, col,
+                            ))]);
+                        }
+                        dispatch(CommandId::TypstFindReferences);
+                    }
+                    TypstHoverAction::CopyText { text, label } => {
+                        spawn(async move {
+                            let _ = set_clipboard_text(text).await;
+                        });
+                        toast_status.set(SharedString::from(format!("Copied {label}")));
+                    }
+                    TypstHoverAction::InsertExample(example) => {
+                        if !hover_card.with_untracked(|h| h.pinned) {
+                            hover_card.update(|h| {
+                                h.open = false;
+                                h.pointer_inside = false;
+                            });
+                        }
+                        insert_snippet_at_caret(example, "Inserted Typst hover example");
+                    }
+                    TypstHoverAction::ReplaceRange {
+                        start_byte,
+                        end_byte,
+                        replacement,
+                        label,
+                    } => {
+                        let updated_src = if let Some(api) = editor_ref.api::<EditorApi>() {
+                            let cur = api.value();
+                            let clamped_start = start_byte.min(cur.len());
+                            let clamped_end = end_byte.min(cur.len()).max(clamped_start);
+                            let range = EditorRange::new(
+                                byte_offset_to_utf16_pos(&cur, clamped_start),
+                                byte_offset_to_utf16_pos(&cur, clamped_end),
+                            );
+                            api.edit(vec![EditorEdit::new(range, replacement.clone())]);
+                            let updated = api.value();
+                            let new_caret_b =
+                                (clamped_start + replacement.len()).min(updated.len());
+                            let new_pos = byte_offset_to_utf16_pos(&updated, new_caret_b);
+                            api.set_selections(vec![EditorSelection::caret(new_pos)]);
+                            api.focus();
+                            on_editor_text_changed(updated.clone(), "Updated Typst package");
+                            updated
+                        } else {
+                            let mut next = buffer_text.get_untracked();
+                            let clamped_start = start_byte.min(next.len());
+                            let clamped_end = end_byte.min(next.len()).max(clamped_start);
+                            if next.is_char_boundary(clamped_start)
+                                && next.is_char_boundary(clamped_end)
+                            {
+                                next.replace_range(clamped_start..clamped_end, &replacement);
+                                on_editor_text_changed(next.clone(), "Updated Typst package");
+                            }
+                            next
+                        };
+                        toast_status.set(SharedString::from(label));
+                        if let Some(refreshed) =
+                            inspect_package_spec_at_cursor(&updated_src, start_byte)
+                        {
+                            let md = format_package_hover_markdown(&refreshed);
+                            hover_card.update(|h| {
+                                h.symbol_name =
+                                    format!("@{}/{}", refreshed.namespace, refreshed.name);
+                                h.symbol_kind = "Package".to_owned();
+                                h.info = LspHoverInfo {
+                                    contents: md.clone(),
+                                    markdown: md,
+                                    periscope_svg_uri: None,
+                                    range_start_line: Some(h.source_line),
+                                    range_end_line: Some(h.source_line),
+                                };
+                                h.package_info = Some(refreshed);
+                            });
+                        }
+                    }
+                    TypstHoverAction::OpenExternalUrl(url) => {
+                        on_open_external_url(url);
+                    }
+                    TypstHoverAction::Close => {
+                        hover_card.update(|h| {
+                            h.open = false;
+                            h.pinned = false;
+                            h.pointer_inside = false;
+                            h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
+                        });
+                    }
+                })
+            },
         ))
         // 7a3. Code Actions Popover (`Ctrl+.`)
         .child(when(
@@ -13122,17 +14105,65 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     )
             },
         ))
-        // 7b. Typst Command Autocomplete & Live Documentation Popup (`Ctrl+Space`)
+        // 7b. Typst Command & Package Autocomplete + Live Documentation Popup (`Ctrl+Space`)
         .child(when(
             move || typst_assist.with(|a| a.open),
             move || {
                 typst_assist_popup(
                     typst_assist,
-                    move |snippet| {
-                        typst_assist.update(|a| a.open = false);
-                        insert_snippet_at_caret(snippet, "Inserted Typst command");
+                    move |acceptance: TypstAssistAcceptance| {
+                        if !acceptance.keep_open {
+                            typst_assist.update(|a| {
+                                a.open = false;
+                                a.package_ctx = None;
+                            });
+                        }
+                        if let Some((start_b, end_b)) = acceptance.replace_range_bytes {
+                            if let Some(api) = editor_ref.api::<EditorApi>() {
+                                let cur = api.value();
+                                let clamped_start = start_b.min(cur.len());
+                                let clamped_end = end_b.min(cur.len()).max(clamped_start);
+                                let range = EditorRange::new(
+                                    byte_offset_to_utf16_pos(&cur, clamped_start),
+                                    byte_offset_to_utf16_pos(&cur, clamped_end),
+                                );
+                                api.edit(vec![EditorEdit::new(
+                                    range,
+                                    acceptance.insert_text.clone(),
+                                )]);
+                                let updated = api.value();
+                                let new_caret_b = (clamped_start + acceptance.insert_text.len())
+                                    .min(updated.len());
+                                let new_pos = byte_offset_to_utf16_pos(&updated, new_caret_b);
+                                api.set_selections(vec![EditorSelection::caret(new_pos)]);
+                                api.focus();
+                                on_editor_text_changed(updated, "Inserted Typst package");
+                            } else {
+                                let mut next = buffer_text.get_untracked();
+                                let clamped_start = start_b.min(next.len());
+                                let clamped_end = end_b.min(next.len()).max(clamped_start);
+                                next.replace_range(
+                                    clamped_start..clamped_end,
+                                    &acceptance.insert_text,
+                                );
+                                apply_buffer_edit(next, "Inserted Typst package");
+                            }
+                            if acceptance.keep_open {
+                                open_or_refresh_typst_assist(true);
+                            }
+                        } else {
+                            insert_snippet_at_caret(
+                                acceptance.insert_text,
+                                "Inserted Typst command",
+                            );
+                        }
                     },
-                    move || typst_assist.update(|a| a.open = false),
+                    move || {
+                        typst_assist.update(|a| {
+                            a.open = false;
+                            a.package_ctx = None;
+                        });
+                    },
                 )
             },
         ))
@@ -13481,9 +14512,12 @@ fn is_typst_command_position(source: &str, cursor_byte: usize, trigger: Option<&
 }
 
 /// Returns `true` when hovering `byte_offset` in a Typst buffer targets a Typst command (`#xxx`),
-/// reference (`@ref`), label (`<lbl>`), or identifier inside Typst code/math mode—never normal
-/// prose words in Markup mode.
+/// package import (`"@preview/..."` / `"@local/..."`), reference (`@ref`), label (`<lbl>`), or
+/// identifier inside Typst code/math mode (never normal prose words in Markup mode).
 fn is_typst_hover_command_target(source: &str, byte_offset: usize) -> bool {
+    if inspect_package_spec_at_cursor(source, byte_offset).is_some() {
+        return true;
+    }
     let (start, end) = typst_word_bounds_around_byte(source, byte_offset);
     if start == end {
         return false;
@@ -13719,8 +14753,15 @@ fn byte_offset_to_utf16_pos(text: &str, target_byte: usize) -> EditorPosition {
 
 fn typst_word_bounds_around_byte(text: &str, byte_offset: usize) -> (usize, usize) {
     let bytes = text.as_bytes();
-    let clamped = byte_offset.min(bytes.len());
+    let mut clamped = byte_offset.min(bytes.len());
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.';
+    if clamped < bytes.len()
+        && matches!(bytes[clamped], b'#' | b'@' | b'<')
+        && clamped + 1 < bytes.len()
+        && is_ident(bytes[clamped + 1])
+    {
+        clamped += 1;
+    }
     let mut start = clamped;
     while start > 0 && is_ident(bytes[start - 1]) {
         start -= 1;

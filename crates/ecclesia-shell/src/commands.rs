@@ -178,6 +178,8 @@ pub enum CommandId {
     TypstFindReferences,
     /// Show function signature parameter hints at cursor (`Ctrl+Shift+Space`).
     TypstSignatureHelp,
+    /// Show VS Code-style interactive scrollable Typst hover at cursor (`Ctrl+K I`).
+    TypstShowHover,
     /// Open interactive color picker for `rgb`/`luma`/`oklch` literal at cursor (`Ctrl+Alt+C`).
     TypstPickColor,
     /// Toggle live Typst HTML preview mode (`Paged` <-> `HTML`, `Ctrl+Alt+H`).
@@ -924,6 +926,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Typst LSP: Show Signature Help",
         category: "Typst",
         shortcut: "Ctrl+Shift+Space",
+    },
+    CommandSpec {
+        id: CommandId::TypstShowHover,
+        title: "Typst LSP: Show Interactive Hover",
+        category: "Typst",
+        shortcut: "Ctrl+K I",
     },
     CommandSpec {
         id: CommandId::TypstPickColor,
@@ -1999,6 +2007,7 @@ mod tests {
             CommandId::TypstRenameSymbol,
             CommandId::TypstFindReferences,
             CommandId::TypstSignatureHelp,
+            CommandId::TypstShowHover,
             CommandId::TypstPickColor,
             CommandId::TypstToggleHtmlPreview,
             CommandId::TypstProfileDocument,

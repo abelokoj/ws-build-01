@@ -696,12 +696,12 @@ mod tests {
         h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
             .expect("typst preview active");
 
-        // Icon size (`Ctrl+Alt+]`, `Ctrl+Alt+[`, `Ctrl+Alt+0`) & All 340 symbols rendered
+        // Icon size (`Ctrl+Alt+]`, `Ctrl+Alt+[`, `Ctrl+Alt+0`) & All 1,189 official Tinymist symbols rendered
         h.press_key("ctrl+shift+x").expect("Typst Studio");
-        h.wait_for("340 symbols")
-            .expect("All tab shows complete 340-symbol catalog");
-        h.wait_for("∞")
-            .expect("late-catalog symbol ∞ rendered under All (no 48-symbol truncation)");
+        h.wait_for("1189 symbols")
+            .expect("All tab shows complete 1,189-symbol official Tinymist catalog");
+        h.wait_for("id:symbol-tile-infinity")
+            .expect("late-catalog symbol infinity rendered under All (no truncation)");
         h.press_key("ctrl+alt+]")
             .expect("Ctrl+Alt+] increases Typst icon size");
         h.wait_for("22px").expect("icon size 22px via Ctrl+Alt+]");
@@ -984,11 +984,15 @@ mod tests {
         h.press_key("shift+f8")
             .expect("Shift+F8 checks previous diagnostic");
 
-        // 6. Shift+F10 -> Open Editor Right-Click Context Menu + Escape
+        // 6. Shift+F10 -> Open Notepad++-style Cascading Context Menu + Escape
         h.press_key("shift+f10")
             .expect("Shift+F10 opens context menu");
-        h.wait_for("Convert to Title Case")
+        h.wait_for("id:ctx-title-case")
             .expect("Title Case action inside context menu");
+        h.wait_for("id:ctx-sentence-case")
+            .expect("Sentence case action inside context menu");
+        h.wait_for("id:ctx-count-selected-words")
+            .expect("Count Selected Words action inside context menu");
         h.press_key("escape").expect("Escape closes context menu");
 
         // 7. Direct Case Conversion Shortcuts (`Ctrl+Shift+Alt+T/U/L`)
@@ -1033,8 +1037,6 @@ mod tests {
             ("a", "Saved 1 modified file(s)"),
             ("r", "Render Whitespace: ON"),
             ("r", "Render Whitespace: OFF"),
-            ("i", "Line Numbers: OFF"),
-            ("i", "Line Numbers: ON"),
             ("n", "Word Wrap: OFF (Alt+Z)"),
             ("n", "Word Wrap: ON (Alt+Z)"),
         ] {
@@ -1045,6 +1047,15 @@ mod tests {
                 panic!("Ctrl+K {chord_key} expected toast {expected_toast:?}: {e}")
             });
         }
+        // Toggle Line Numbers via `Ctrl+Alt+L` (while `Ctrl+K I` is standard VS Code Show Hover).
+        h.press_key("ctrl+alt+l")
+            .expect("Ctrl+Alt+L toggles Line Numbers OFF");
+        h.wait_for("Line Numbers: OFF")
+            .expect("Line Numbers OFF toast");
+        h.press_key("ctrl+alt+l")
+            .expect("Ctrl+Alt+L toggles Line Numbers ON");
+        h.wait_for("Line Numbers: ON")
+            .expect("Line Numbers ON toast");
         // Also test Ctrl+K L (Copy File Path) and Ctrl+K F (Close Folder)
         h.press_key("ctrl+k").expect("Ctrl+K prefix for Copy Path");
         h.press_key("l").expect("Ctrl+K L copies active file path");
@@ -1118,26 +1129,62 @@ mod tests {
             .expect("spelling issues metric");
         h.press_key("escape").expect("close word count summary");
 
-        // 4. Open Editor Context Menu (`Shift+F10`) -> verify combined VS Code + Zed + Notepad++
-        //    selection actions and click `Convert to Title Case` on the selected line ONLY!
+        // 4. Open Notepad++-style Cascading Editor Context Menu (`Shift+F10`) -> verify
+        //    Notepad++ top-level structure, cascading submenus (`Plugin commands >`,
+        //    `Selection & Code >`, `Style all occurrences of token >`), live `Count Selected Words`,
+        //    and click `Title Case` on the selected line ONLY!
         h.press_key("shift+f10").expect("open context menu");
-        h.wait_for("Markdown | Selection | 9w / 44ch")
-            .expect("context menu shows active Markdown selection word count");
-        h.wait_for("Copy Trimmed").expect("Zed Copy Trimmed action");
+        h.wait_for("id:editor-context-menu")
+            .expect("Notepad++-style main context menu visible");
+        h.wait_for("Begin/End Select")
+            .expect("Notepad++ Begin/End Select action");
+        h.wait_for("id:ctx-sub-style-all")
+            .expect("Style all occurrences of token cascading trigger");
+        h.wait_for("id:ctx-sub-style-one")
+            .expect("Style one token cascading trigger");
+        h.wait_for("id:ctx-sub-clear-style")
+            .expect("Clear style cascading trigger");
+        h.wait_for("UPPERCASE").expect("UPPERCASE direct action");
+        h.wait_for("lowercase").expect("lowercase direct action");
+        h.wait_for("Title Case").expect("Title Case direct action");
+        h.wait_for("Sentence case")
+            .expect("Sentence case direct action");
+        h.wait_for("9w | 44ch")
+            .expect("Count Selected Words shows live selection count pill");
+        h.wait_for("Block Uncomment")
+            .expect("Notepad++ Block Uncomment action");
+        h.wait_for("Hide Lines")
+            .expect("Notepad++ Hide Lines action");
+
+        // Open `Plugin commands >` cascading flyout and verify Notepad++ Plugin commands!
+        h.press("id:ctx-sub-plugin-commands")
+            .expect("open Plugin commands cascading submenu");
+        h.wait_for("id:editor-context-submenu")
+            .expect("cascading flyout submenu mounted");
+        h.wait_for("Base64 Encode")
+            .expect("Base64 Encode inside Plugin commands flyout");
+        h.wait_for("Base64 Decode")
+            .expect("Base64 Decode inside Plugin commands flyout");
+        h.wait_for("Copy Text with Syntax Highlighting")
+            .expect("Copy Text with Syntax Highlighting inside Plugin commands flyout");
+        h.wait_for("Copy Trimmed")
+            .expect("Zed Copy Trimmed inside Plugin commands flyout");
+
+        // Switch cascading flyout to `Selection & Code >` and verify VS Code + Zed selection items.
+        h.press("id:ctx-sub-selection-code")
+            .expect("open Selection & Code cascading submenu");
         h.wait_for("Find Selection in File")
-            .expect("Zed/Notepad++ Find Selection in File");
+            .expect("Find Selection in File inside Selection & Code flyout");
         h.wait_for("Search Selection in Project")
-            .expect("Zed/VS Code Search Selection in Project");
+            .expect("Search Selection in Project inside Selection & Code flyout");
         h.wait_for("Add Next Occurrence")
-            .expect("VS Code/Zed Add Next Occurrence");
+            .expect("Add Next Occurrence inside Selection & Code flyout");
         h.wait_for("Change All Occurrences")
-            .expect("VS Code/Zed Change All Occurrences");
-        h.wait_for("Expand Selection")
-            .expect("VS Code/Zed Expand Selection");
-        h.wait_for("STYLE ALL OCCURRENCES (NOTEPAD++)")
-            .expect("Notepad++ 5-color style token section");
-        h.press("Convert to Title Case")
-            .expect("click Convert to Title Case in context menu");
+            .expect("Change All Occurrences inside Selection & Code flyout");
+
+        // Click top-level `Title Case` and verify ONLY the selected line is converted!
+        h.press("id:ctx-title-case")
+            .expect("click Title Case in context menu");
         h.wait_for("Converted to Title Case")
             .expect("title case toast");
         h.wait_for("The Quick Brown Fox Jumps Over the Lazy Dog")
@@ -1485,15 +1532,17 @@ mod tests {
             .expect("Ctrl+Alt+S re-enables math conceal");
         h.wait_for("Math: ON").expect("Math: ON restored");
 
-        // 2. Typst-specific Right-Click Context Menu (`Shift+F10`) + Escape dismissal.
+        // 2. Typst-specific Right-Click Context Menu (`Shift+F10`) + cascading submenu + Escape dismissal.
         h.press_key("shift+f10")
             .expect("Shift+F10 opens Typst context menu");
-        h.wait_for("TYPST FORMAT & TOOLS")
-            .expect("Typst context menu section");
+        h.wait_for("Typst Format & Tools")
+            .expect("Typst context menu cascading submenu");
+        h.press("id:ctx-sub-doc-format")
+            .expect("open Typst Format & Tools cascading submenu");
         h.wait_for("Bold (*...*)")
-            .expect("Bold item in Typst context menu");
-        h.wait_for("Insert Matrix (mat(...))")
-            .expect("Insert Matrix item in Typst context menu");
+            .expect("Bold item in Typst context submenu");
+        h.wait_for("Insert Matrix")
+            .expect("Insert Matrix item in Typst context submenu");
         h.press_key("escape").expect("Escape closes context menu");
 
         // 3. Interactive Matrix Generator Modal (`Ctrl+Alt+M`) + Escape dismissal.
@@ -1987,11 +2036,15 @@ mod tests {
         h.wait_for("Cycled Markdown list type")
             .expect("Markdown cycle list toast");
 
-        // Context menu shows dedicated `MARKDOWN FORMAT & TOOLS` section.
+        // Context menu shows dedicated `Markdown Format & Tools` cascading submenu.
         h.press_key("shift+f10")
             .expect("Shift+F10 opens Markdown context menu");
-        h.wait_for("MARKDOWN FORMAT & TOOLS")
-            .expect("Markdown context menu section");
+        h.wait_for("Markdown Format & Tools")
+            .expect("Markdown context menu cascading submenu");
+        h.press("id:ctx-sub-doc-format")
+            .expect("open Markdown Format & Tools cascading submenu");
+        h.wait_for("Bold (**...**)")
+            .expect("Bold item in Markdown context submenu");
         h.press_key("escape")
             .expect("Escape closes Markdown context menu");
 
@@ -2047,8 +2100,12 @@ mod tests {
 
         h.press_key("shift+f10")
             .expect("Shift+F10 opens Typst context menu");
-        h.wait_for("TYPST FORMAT & TOOLS")
-            .expect("Typst context menu section");
+        h.wait_for("Typst Format & Tools")
+            .expect("Typst context menu cascading submenu");
+        h.press("id:ctx-sub-doc-format")
+            .expect("open Typst Format & Tools cascading submenu");
+        h.wait_for("Bold (*...*)")
+            .expect("Bold item in Typst context submenu");
         h.press_key("escape")
             .expect("Escape closes Typst context menu");
     }
@@ -2495,6 +2552,18 @@ mod tests {
             "selecting #08 in Settings must update active_app_icon immediately"
         );
 
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::default().parsed_rail_icon_pack(),
+            ecclesia_ui::rail_icons::RailIconPack::AcrobatModel,
+            "Adobe Acrobat 2026 Model pastel duotone pack must be the default"
+        );
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::default().parsed_chrome_icon_style(),
+            ecclesia_ui::icons::ChromeIconStyle::AcrobatModel,
+            "Adobe Acrobat 2026 Model toolbar/chrome icon style must be the default"
+        );
+        h.wait_for("id:rail-icon-pack-acrobat_model")
+            .expect("Adobe Acrobat 2026 Model default card visible");
         h.wait_for("id:rail-icon-pack-studio_duotone")
             .expect("Design 1 Colorful Studio Duotone card visible");
         h.wait_for("id:rail-icon-pack-precision_blueprint")
@@ -2505,6 +2574,19 @@ mod tests {
             .expect("Design 4 Classic Tactile Desktop card visible");
         h.press("id:rail-icon-pack-classic_tactile")
             .expect("select Design 4 Classic Tactile Desktop");
+
+        // Switch Toolbar, Panel & Chrome Icons from Acrobat Model default to previous Classic Monochrome option.
+        h.wait_for("id:chrome-icon-style-acrobat_model")
+            .expect("Toolbar/Chrome Acrobat 2026 Model default card visible");
+        h.wait_for("id:chrome-icon-style-classic_monochrome")
+            .expect("Toolbar/Chrome Classic Minimal Monochrome (Previous) card visible");
+        h.press("id:chrome-icon-style-classic_monochrome")
+            .expect("select previous Classic Minimal Monochrome toolbar/chrome icons");
+        assert_eq!(
+            ecclesia_ui::icons::active_chrome_icon_style(),
+            ecclesia_ui::icons::ChromeIconStyle::ClassicMonochrome,
+            "selecting Classic Minimal Monochrome in Settings must update active_chrome_icon_style immediately"
+        );
 
         // Enable "Sync Icon Colors with Active Theme" and switch theme to Dracula.
         h.wait_for("Sync Icon Colors with Active Theme")
@@ -2523,6 +2605,10 @@ mod tests {
         assert_eq!(
             saved.parsed_rail_icon_pack(),
             ecclesia_ui::rail_icons::RailIconPack::ClassicTactileAero
+        );
+        assert_eq!(
+            saved.parsed_chrome_icon_style(),
+            ecclesia_ui::icons::ChromeIconStyle::ClassicMonochrome
         );
         assert!(saved.sync_icons_with_theme);
 
@@ -2545,6 +2631,9 @@ mod tests {
             "Privacy Shield preference must persist to settings.json"
         );
 
+        ecclesia_ui::icons::set_chrome_icon_style(
+            ecclesia_ui::icons::ChromeIconStyle::AcrobatModel,
+        );
         ecclesia_ui::icons::set_icons_follow_theme(false);
         ecclesia_ui::app_icons::set_active_app_icon_quiet(prev_active);
         h.press_key("escape").expect("Escape closes Settings");
@@ -2643,8 +2732,12 @@ mod tests {
             .expect("default Option A Names: ON pill");
         h.wait_for("id:symbol-section-greek")
             .expect("Greek subcategory section heading under All");
-        h.wait_for("id:symbol-section-operators")
-            .expect("Operators subcategory section heading under All");
+        h.wait_for("id:symbol-section-arithmetic")
+            .expect("Arithmetic subcategory section heading under All");
+        h.wait_for("id:symbol-section-space")
+            .expect("Space subcategory section heading under All");
+        h.wait_for("id:symbol-section-punctuations")
+            .expect("Punctuations subcategory section heading under All");
         h.wait_for("id:symbol-section-delimiters")
             .expect("Delimiters subcategory section heading under All");
         h.wait_for("id:symbol-section-accents")
@@ -2702,25 +2795,26 @@ mod tests {
 
         // 3. Ctrl + Mouse Wheel expands symbol boxes smoothly without scrolling vertically,
         //    and persists to `.ecclesia/settings.json` after the ~300ms debounce settles.
+        //    Wheel over the visible `side-panel-scroll` container and check top tile y-stability.
         let pre_wheel_y = h
             .screen()
-            .layout("id:symbol-tile-alpha")
-            .expect("query pre-wheel alpha tile layout")
-            .expect("pre-wheel alpha tile has bounds")
+            .layout("id:symbol-tile-control.ack")
+            .expect("query pre-wheel top tile layout")
+            .expect("pre-wheel top tile has bounds")
             .bounds
             .origin
             .y
             .0;
         h.hold_keys("ctrl", true).expect("hold Ctrl for wheel zoom");
         h.wheel(
-            "id:symbol-tile-alpha",
+            "id:side-panel-scroll",
             nsh_core::geometry::point(px(0.0), px(-30.0)),
         )
         .expect("Ctrl+Wheel up step 1");
         h.wait_for("Box 70px")
             .expect("Ctrl+Wheel expanded boxes to 70px");
         h.wheel(
-            "id:symbol-tile-alpha",
+            "id:side-panel-scroll",
             nsh_core::geometry::point(px(0.0), px(-30.0)),
         )
         .expect("Ctrl+Wheel up step 2");
@@ -2730,9 +2824,9 @@ mod tests {
             .expect("release Ctrl after wheel zoom");
         let post_wheel_y = h
             .screen()
-            .layout("id:symbol-tile-alpha")
-            .expect("query post-wheel alpha tile layout")
-            .expect("post-wheel alpha tile has bounds")
+            .layout("id:symbol-tile-control.ack")
+            .expect("query post-wheel top tile layout")
+            .expect("post-wheel top tile has bounds")
             .bounds
             .origin
             .y
@@ -2768,7 +2862,7 @@ mod tests {
 
         // 4b. Focusing the Symbols search input routes Ctrl+= / Ctrl+- to symbol boxes even while
         //     the mouse pointer remains hovered outside the sidebar.
-        h.type_text("Search all 340 Typst & math symbols...", "alp")
+        h.type_text("Search all 1189 Typst & math symbols...", "alp")
             .expect("type in Symbols search input to focus it");
         h.press_key("ctrl+=")
             .expect("Ctrl+= expands symbol boxes while Symbols search input is focused");
@@ -2782,8 +2876,10 @@ mod tests {
             .expect("global zoom remained 100% while Symbols search had focus");
         h.press("Filter symbols by All")
             .expect("click All pill to clear search and return to grouped All view");
-        h.wait_for("340 symbols")
-            .expect("full 340-symbol catalog restored after clearing search");
+        h.wait_for("1189 symbols")
+            .expect("full 1,189-symbol Tinymist catalog restored after clearing search");
+        h.wait_for("id:symbol-tile-alpha")
+            .expect("grouped All sections streamed back including Greek alpha");
 
         // 5. Option A <-> Option B live toggle ("Names: ON" -> "Names: OFF") hides compact labels
         //    and turns tiles into crisp square boxes, persisted immediately.
@@ -2791,6 +2887,8 @@ mod tests {
             .expect("toggle Names OFF (Option B)");
         h.wait_for("Names: OFF")
             .expect("Option B pill shows Names: OFF");
+        h.wait_for("id:symbol-tile-alpha")
+            .expect("Option B alpha tile mounted");
         let texts_opt_b = h.screen().texts();
         assert!(
             !texts_opt_b
@@ -2967,5 +3065,503 @@ mod tests {
             .expect("Tab List dropdown opened via Ctrl+Shift+A");
         h.press_key("escape")
             .expect("Escape dismisses Tab List dropdown");
+    }
+
+    #[test]
+    fn start_page_layout_ecclesiapdf_tab_list_interactive_hover_and_package_autocomplete() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("ecclesia_start_hover_pkg_e2e");
+        let typ_path = tmp.0.join("demo.typ");
+        std::fs::write(
+            &typ_path,
+            "#figure([Hello], caption: [Demo])\n#let accent = rgb(\"#003366\")\n",
+        )
+        .expect("write demo.typ");
+        let pkg_path = tmp.0.join("pkg_demo.typ");
+        std::fs::write(&pkg_path, "#import \"@preview/cet\"").expect("write pkg_demo.typ");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![pkg_path, typ_path],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1280.0), px(820.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("start headless workbench");
+        h.wait_for("demo.typ").expect("demo.typ opened");
+
+        // 1. Open redesigned Home / Start Page and assert zero horizontal left-edge clipping!
+        h.press("Start Page").expect("open Home Start Page");
+        h.wait_for("id:start-page-root")
+            .expect("Start Page root mounted");
+        h.wait_for("id:start-page-hero")
+            .expect("Hero card rendered");
+        h.wait_for("609 Pygments Languages")
+            .expect("Updated 609 Pygments Languages capability card");
+        for test_id in [
+            "id:start-page-hero",
+            "id:start-page-workspaces",
+            "id:start-page-open-tabs",
+            "id:start-page-capabilities",
+        ] {
+            let node = h
+                .screen()
+                .layout(test_id)
+                .expect("query Start Page card layout")
+                .unwrap_or_else(|| panic!("expected layout bounds for {test_id}"));
+            assert!(
+                node.bounds.origin.x.0 >= 0.0,
+                "Start Page card {test_id} clipped off left edge: x={}",
+                node.bounds.origin.x.0
+            );
+        }
+        // Assert workspace rows & titles stay strictly contained inside `start-page-workspaces`
+        // with zero horizontal overflow past card borders.
+        let ws_card = h
+            .screen()
+            .layout("id:start-page-workspaces")
+            .expect("query workspaces card")
+            .expect("workspaces card layout");
+        let ws_card_right = ws_card.bounds.origin.x.0 + ws_card.bounds.size.width.0;
+        for id_num in [1_u64, 2_u64] {
+            let row = h
+                .screen()
+                .layout(&format!("id:start-page-ws-row-{id_num}"))
+                .expect("query workspace row")
+                .unwrap_or_else(|| panic!("workspace row {id_num} layout"));
+            let title = h
+                .screen()
+                .layout(&format!("id:start-page-ws-title-{id_num}"))
+                .expect("query workspace title")
+                .unwrap_or_else(|| panic!("workspace title {id_num} layout"));
+            let row_right = row.bounds.origin.x.0 + row.bounds.size.width.0;
+            let title_right = title.bounds.origin.x.0 + title.bounds.size.width.0;
+            assert!(
+                row_right <= ws_card_right + 0.5,
+                "workspace row {id_num} overflowed card right edge ({row_right} > {ws_card_right})"
+            );
+            assert!(
+                title_right <= row_right - 4.0,
+                "workspace title {id_num} overflowed row right edge ({title_right} > {row_right})"
+            );
+        }
+        // Verify Home / Start Page Icon & Font Size settings (+30% defaults: 24px icons, 16px text)
+        // adjust live and persist cleanly to workspace settings.json.
+        h.press_key("ctrl+,")
+            .expect("open Settings from Start Page");
+        h.wait_for("id:settings-modal")
+            .expect("Settings modal visible");
+        h.press("Settings Category: Appearance")
+            .expect("select Appearance category");
+        h.wait_for("id:settings-start-page-sizing-card")
+            .expect("Home / Start Page Icon & Font Size card visible");
+        h.wait_for("Icons 24px | Text 16px")
+            .expect("default +30% Start Page icon (24px) & font (16px) badge visible");
+        h.press("id:start-page-icon-size-preset-32")
+            .expect("set Home Page icon size to 32px");
+        h.press("id:start-page-font-size-preset-20")
+            .expect("set Home Page font size to 20px");
+        h.wait_for("Icons 32px | Text 20px")
+            .expect("Start Page sizing badge updated live to 32px / 20px");
+        let saved_sp = ecclesia_shell::settings::UserSettings::load(&tmp.0);
+        assert_eq!(saved_sp.clamped_start_page_icon_size(), 32);
+        assert_eq!(saved_sp.clamped_start_page_font_size(), 20);
+        h.press_key("escape").expect("close Settings");
+        h.press("Return to Editor")
+            .expect("return to editor from Start Page");
+
+        // 2. Open EcclesiaPDF-parity Top-Right Tab List Dropdown and verify all 4 accordion sections + controls.
+        h.press("id:titlebar-tab-list-btn")
+            .expect("open top-right Tab List dropdown");
+        h.wait_for("id:tab-list-dropdown")
+            .expect("Tab List dropdown mounted");
+        h.wait_for("id:tab-list-home-btn")
+            .expect("Home button in Tab List header");
+        h.wait_for("id:tab-list-resize-handle")
+            .expect("Left-edge resize handle mounted");
+        h.wait_for("id:tab-list-overflow-btn")
+            .expect("Overflow menu button mounted");
+        h.wait_for("id:tab-list-section-open")
+            .expect("Open Tabs accordion card");
+        h.wait_for("id:tab-list-section-inactive")
+            .expect("Inactive Tabs accordion card");
+        h.wait_for("id:tab-list-section-duplicates")
+            .expect("Duplicate Tabs accordion card");
+        h.wait_for("id:tab-list-section-closed")
+            .expect("Recently Closed Tabs accordion card");
+        h.press_key("escape")
+            .expect("Escape dismisses Tab List dropdown");
+        h.wait_for_gone(
+            "id:tab-list-dropdown",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("Tab List dropdown closed");
+
+        // 3. Invoke VS Code-style Interactive Scrollable Typst Hover via `Ctrl+K I` on `#figure` (line 1 col 0..).
+        h.press_key("ctrl+k").expect("start Ctrl+K chord");
+        h.press_key("i")
+            .expect("Ctrl+K I opens interactive Typst hover");
+        h.wait_for("id:typst-hover-periscope-card")
+            .expect("interactive Typst hover card mounted");
+        h.wait_for("id:typst-hover-scroll")
+            .expect("scrollable hover body mounted");
+        h.wait_for("id:hover-pin-btn")
+            .expect("Pin toggle button in hover header");
+        h.wait_for("id:hover-expand-btn")
+            .expect("Expand/Compact toggle in hover header");
+        h.wait_for("id:hover-action-goto-def")
+            .expect("Go to Definition footer action");
+        h.wait_for("id:hover-insert-example-0")
+            .expect("Interactive Insert Example button visible");
+
+        let compact_rect = h
+            .screen()
+            .layout("id:typst-hover-periscope-card")
+            .expect("query compact hover bounds")
+            .expect("compact hover has bounds");
+        h.press("id:hover-expand-btn")
+            .expect("toggle hover card to Expanded mode");
+        h.wait_for("id:typst-hover-periscope-card")
+            .expect("expanded hover remains visible");
+        let expanded_rect = h
+            .screen()
+            .layout("id:typst-hover-periscope-card")
+            .expect("query expanded hover bounds")
+            .expect("expanded hover has bounds");
+        assert!(
+            expanded_rect.bounds.size.width.0 > compact_rect.bounds.size.width.0 + 40.0,
+            "expanded hover width ({}) should exceed compact width ({})",
+            expanded_rect.bounds.size.width.0,
+            compact_rect.bounds.size.width.0
+        );
+
+        h.press("id:hover-pin-btn").expect("pin interactive hover");
+        h.press_key("escape")
+            .expect("Escape dismisses even pinned hover");
+        h.wait_for_gone(
+            "id:typst-hover-periscope-card",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("interactive hover dismissed on Escape");
+
+        // 4. Switch to `pkg_demo.typ` (`#import "@preview/cet"`), position caret inside quotes
+        //    after `cet`, invoke `Ctrl+Space` and verify Typst Universe `@preview` autocomplete!
+        h.press("pkg_demo.typ >> nth=0")
+            .expect("switch to pkg_demo.typ");
+        h.press_key("end").expect("move to end of import line");
+        h.press_key("left")
+            .expect("step inside closing quote after @preview/cet");
+        h.press_key("ctrl+space")
+            .expect("invoke Typst package autocomplete");
+        h.wait_for("Typst Package Autocomplete")
+            .expect("Typst Package Autocomplete header visible");
+        h.wait_for("cetz")
+            .expect("cetz package suggested from Typst Universe index");
+        h.wait_for("VERSIONS (CLICK TO INSERT)")
+            .expect("clickable version selector chips rendered in preview pane");
+        h.press_key("escape")
+            .expect("Escape dismisses Typst Package Autocomplete");
+    }
+
+    #[test]
+    fn gutter_active_line_number_fits_three_digit_lines_and_scroll_beyond_last_line_settings_work()
+    {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("ecclesia_gutter_and_scroll_beyond_e2e");
+        let long_doc = tmp.0.join("long_paper.typ");
+        let mut content = String::new();
+        for _ in 1..=400 {
+            content.push_str("Sample Typst paragraph line\n");
+        }
+        std::fs::write(&long_doc, &content).expect("write 400-line long_paper.typ");
+
+        // Pre-configure 20pt editor font (matching zoomed editing) to stress 3-digit active gutter fit,
+        // and disable frame-clock smooth glide so headless Ctrl+G reveals line 383 immediately.
+        let initial_settings = ecclesia_shell::settings::UserSettings {
+            editor_font_size_x10: 200,
+            typst_smooth_scrolling: false,
+            ..Default::default()
+        };
+        initial_settings
+            .save(&tmp.0)
+            .expect("save initial 20pt workspace settings");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![long_doc],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1280.0), px(820.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("boot headless workbench");
+        h.wait_for("long_paper.typ").expect("long_paper.typ opened");
+
+        // 1. Jump to line 383 via Ctrl+G and verify `383` stays on a single line with zero vertical
+        //    overlap against lines `382` and `384`.
+        h.press_key("ctrl+g").expect("open Go to Line modal");
+        h.wait_for("Go to Line / Column (Ctrl+G)")
+            .expect("Go to Line modal visible");
+        h.type_text(
+            "Type line[:col] (e.g. 42 or 12:8) and press Enter...",
+            "383",
+        )
+        .expect("type target line 383");
+        h.press_key("enter").expect("jump to line 383");
+
+        h.wait_for("383").expect("active line number 383 visible");
+        h.wait_for("382").expect("neighbor line number 382 visible");
+        h.wait_for("384").expect("neighbor line number 384 visible");
+
+        let n382 = h
+            .screen()
+            .layout("382")
+            .expect("query line 382 layout")
+            .expect("line 382 layout bounds");
+        let n383 = h
+            .screen()
+            .layout("383")
+            .expect("query line 383 layout")
+            .expect("line 383 layout bounds");
+        let n384 = h
+            .screen()
+            .layout("384")
+            .expect("query line 384 layout")
+            .expect("line 384 layout bounds");
+
+        let expected_row_h = 20.0 * 1.54;
+        assert!(
+            n383.bounds.size.height.0 <= expected_row_h + 2.0,
+            "active 3-digit line number `383` wrapped vertically! height={} (row_h={expected_row_h})",
+            n383.bounds.size.height.0
+        );
+        assert!(
+            n383.bounds.origin.y.0 >= n382.bounds.origin.y.0 + n382.bounds.size.height.0 - 1.5,
+            "active box `383` (top={}) overlapped `382` (bottom={})",
+            n383.bounds.origin.y.0,
+            n382.bounds.origin.y.0 + n382.bounds.size.height.0
+        );
+        assert!(
+            n383.bounds.origin.y.0 + n383.bounds.size.height.0 <= n384.bounds.origin.y.0 + 1.5,
+            "active box `383` (bottom={}) overlapped `384` (top={})",
+            n383.bounds.origin.y.0 + n383.bounds.size.height.0,
+            n384.bounds.origin.y.0
+        );
+
+        // 2. Verify Scroll Past Last Line defaults to 15 lines and is adjustable + persisted in Settings > Editor.
+        let loaded_default = ecclesia_shell::settings::UserSettings::load(&tmp.0);
+        assert!(loaded_default.scroll_beyond_last_line);
+        assert_eq!(loaded_default.clamped_scroll_beyond_last_line_count(), 15);
+
+        h.press_key("ctrl+,").expect("open Settings modal");
+        h.press("Settings Category: Editor")
+            .expect("switch to Editor category");
+        h.wait_for("Scroll Past Last Line")
+            .expect("Scroll Past Last Line setting visible");
+        h.wait_for("id:setting-scroll-beyond-value")
+            .expect("Scroll Past Last Line count badge visible");
+        h.wait_for("15 lines")
+            .expect("default 15 lines displayed in Settings");
+
+        h.press("id:setting-scroll-beyond-inc5")
+            .expect("increase extra scroll lines by +5");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0)
+                .clamped_scroll_beyond_last_line_count(),
+            20
+        );
+
+        h.press("id:setting-scroll-beyond-preset-25")
+            .expect("select 25-line preset");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0)
+                .clamped_scroll_beyond_last_line_count(),
+            25
+        );
+
+        h.press("id:setting-scroll-beyond-dec1")
+            .expect("decrease extra scroll lines by -1");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0)
+                .clamped_scroll_beyond_last_line_count(),
+            24
+        );
+
+        h.press("id:setting-scroll-beyond-preset-15")
+            .expect("restore default 15-line preset");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0)
+                .clamped_scroll_beyond_last_line_count(),
+            15
+        );
+        h.press_key("escape").expect("close Settings modal");
+    }
+
+    #[test]
+    fn typst_package_hover_shows_called_vs_latest_description_and_one_click_upgrade() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("ecclesia_pkg_hover_tinymist_e2e");
+        let doc = tmp.0.join("diagram.typ");
+        std::fs::write(&doc, "#import \"@preview/cetz:0.2.0\": *\n").expect("write diagram.typ");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files: vec![doc.clone()],
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1280.0), px(820.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("boot headless workbench");
+        h.wait_for("diagram.typ").expect("diagram.typ opened");
+
+        // Move caret directly onto `cetz` inside `#import "@preview/cetz:0.2.0": *` (line 1, col 18)
+        // via Go to Line (`Ctrl+G`) which also focuses the editor cleanly.
+        h.press_key("ctrl+g").expect("open Go to Line modal");
+        h.wait_for("Go to Line / Column (Ctrl+G)")
+            .expect("Go to Line modal visible");
+        h.type_text(
+            "Type line[:col] (e.g. 42 or 12:8) and press Enter...",
+            "1:18",
+        )
+        .expect("type 1:18 target inside @preview/cetz:0.2.0");
+        h.press_key("enter").expect("jump to line 1 col 18");
+        h.wait_for("Jumped to line 1, col 18")
+            .expect("caret positioned inside @preview/cetz:0.2.0");
+
+        // Trigger VS Code hover via `Ctrl+K I`.
+        h.press_key("ctrl+k").expect("start Ctrl+K chord");
+        h.press_key("i")
+            .expect("Ctrl+K I opens Tinymist package hover");
+
+        h.wait_for("id:typst-hover-periscope-card")
+            .expect("hover card visible");
+        h.wait_for("id:hover-pkg-body")
+            .expect("dedicated Tinymist package hover body visible");
+        h.wait_for("Called: v0.2.0")
+            .expect("called version pill displayed");
+        h.wait_for("id:hover-pkg-latest-ver")
+            .expect("latest version pill displayed");
+        h.wait_for("Newer version available")
+            .expect("upgrade available status displayed");
+        h.wait_for("id:hover-pkg-description")
+            .expect("package description card displayed");
+        h.wait_for("id:hover-pkg-versions")
+            .expect("available versions chip grid displayed");
+        h.wait_for("id:hover-pkg-universe-link")
+            .expect("Typst Universe link displayed");
+        h.wait_for("id:hover-pkg-upgrade-btn")
+            .expect("one-click Upgrade button displayed");
+
+        // Click one-click Upgrade -> buffer updates and hover card live-flips to `Up to date`!
+        h.press("id:hover-pkg-upgrade-btn")
+            .expect("click one-click Upgrade to latest");
+        h.wait_for("Up to date")
+            .expect("hover status live-updated to Up to date");
+        h.wait_for_gone(
+            "id:hover-pkg-upgrade-btn",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("Upgrade button hidden once up to date");
+
+        // Save buffer and confirm upgraded package spec was written to disk cleanly.
+        h.press_key("escape").expect("dismiss hover card");
+        h.press_key("ctrl+s").expect("save upgraded diagram.typ");
+        let saved = std::fs::read_to_string(&doc).expect("read saved diagram.typ");
+        assert!(
+            saved.contains("#import \"@preview/cetz:") && !saved.contains(":0.2.0\""),
+            "expected upgraded cetz import on disk (newer than 0.2.0), got: {saved}"
+        );
+    }
+
+    #[test]
+    fn non_active_workspaces_stay_strictly_hibernated_with_zero_activity_e2e() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("ecclesia_strict_ws_hibernation_e2e");
+        let doc = tmp.0.join("report.typ");
+        std::fs::write(&doc, "= Quarterly Report\n\nEnergy: $E = m c^2$.\n")
+            .expect("write report.typ");
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1360.0), px(860.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+        h.wait_for("main.rs").expect("Default Workspace active tab");
+
+        // 1. On startup, Default Workspace is Active and Typst Papers is ALREADY strictly hibernated.
+        h.press("id:workspace-switcher-btn")
+            .expect("open workspace dropdown");
+        h.wait_for("id:workspace-dropdown-panel")
+            .expect("workspace dropdown visible");
+        h.wait_for("2 tabs | Active")
+            .expect("Default Workspace shows Active in dropdown");
+        h.wait_for("1 tab | Hibernated")
+            .expect("Typst Papers starts strictly Hibernated in dropdown");
+        h.press_key("escape").expect("close workspace dropdown");
+
+        // 2. Open report.typ (routes to Typst Papers and opens live Typst preview).
+        h.wait_for("report.typ")
+            .expect("report.typ visible in Explorer");
+        h.press("report.typ").expect("open report.typ");
+        h.wait_for("Preview report.typ")
+            .expect("Typst preview tab opened in Typst Papers");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("live Typst preview active in Typst Papers");
+
+        // Default Workspace MUST now be strictly Hibernated while Typst Papers is Active.
+        h.press("id:workspace-switcher-btn")
+            .expect("open workspace dropdown after switching to Typst Papers");
+        h.wait_for("2 tabs | Hibernated")
+            .expect("Default Workspace automatically hibernated");
+        h.wait_for("2 tabs | Active")
+            .expect("Typst Papers is now the sole Active workspace");
+
+        // 3. Switch back to Default Workspace -> Typst Papers' preview pane & background activity
+        //    MUST tear down immediately (0 leaked preview tabs or live preview pane).
+        h.press("Default Workspace, 2 tabs | Hibernated")
+            .expect("switch back to Default Workspace");
+        h.wait_for("main.rs")
+            .expect("Default Workspace tab restored");
+        h.wait_for_gone(
+            "TYPST LIVE PREVIEW (TINYMIST SYNC)",
+            std::time::Duration::from_millis(600),
+        )
+        .expect("Typst Papers preview pane torn down when hibernated");
+        h.wait_for_gone("Preview report.typ", std::time::Duration::from_millis(600))
+            .expect("Typst Papers preview tab suspended when hibernated");
+
+        // Verify Start Page also reflects Hibernated status on non-active workspaces.
+        h.press("Start Page").expect("open Start Page");
+        h.wait_for("id:start-page-workspaces")
+            .expect("Start Page workspaces card visible");
+        h.wait_for("Active")
+            .expect("Active pill on current workspace");
+        h.wait_for("Hibernated")
+            .expect("Hibernated pill on non-active workspace");
+        h.press("Return to Editor").expect("close Start Page");
+
+        // 4. Switch BACK to Typst Papers -> wakes cleanly and restores Preview report.typ while
+        //    Default Workspace automatically returns to Hibernated.
+        h.press("id:workspace-switcher-btn")
+            .expect("open workspace dropdown to return to Typst Papers");
+        h.press("Typst Papers, 2 tabs | Hibernated")
+            .expect("wake Typst Papers");
+        h.wait_for("Preview report.typ")
+            .expect("Preview report.typ restored on waking Typst Papers");
+        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            .expect("live Typst preview cleanly restarted for active Typst Papers");
     }
 }

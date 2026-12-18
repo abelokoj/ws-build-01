@@ -1,28 +1,25 @@
 #![forbid(unsafe_code)]
-//! Four razor-sharp, vivid, high-clarity colorful vector SVG icon packs for Ecclesia Editor's
-//! Left Activity Rail:
+//! Five razor-sharp, vivid, high-clarity colorful vector SVG icon packs for Ecclesia Editor's
+//! Left Activity Rail (with the exact Adobe Acrobat 2026 v2 / Ecclesia Model Icons pattern as
+//! the new default, mirroring `EcclesiaPDF`'s `pro_tool_icons.rs`):
 //!
-//! 1. [`RailIconPack::StudioDuotone`] (`"studio_duotone"`, Default): **Design 1: Vivid Multi-Color Layered 3D**
-//!    built from bold, rounded solid 3-tier tonal layers (vivid primary plate + deep saturated
-//!    mid-slab + soft-tinted base layer separated by crisp gaps) topped with pure `#FFFFFF`
-//!    high-contrast symbols, giving each panel its own unmistakable jewel hue.
-//! 2. [`RailIconPack::PrecisionBlueprint`] (`"precision_blueprint"`): **Design 2: Electric Sapphire Layered 3D**
-//!    applying the unified 3-tier Electric Azure (`#1686FF`), Deep Royal Cobalt (`#0C52DE`),
-//!    Cool Periwinkle (`#829AC9`), and pure `#FFFFFF` layered 3D stack aesthetic across all 12
-//!    rail icons for a cohesive pro-studio look.
-//! 3. [`RailIconPack::SculptedGlyphs`] (`"sculpted_glyphs"`): **Design 3: Vivid Gradient Squircle Tiles**
-//!    pairing rich two-stop vertical `<linearGradient>` rounded squircle tiles (`rx="5"`) with a
-//!    single large, ultra-crisp `#FFFFFF` foreground glyph (macOS / iOS Settings badge style).
-//! 4. [`RailIconPack::ClassicTactileAero`] (`"classic_tactile"`): **Design 4: Classic Tactile Desktop (Aero / Silk)**
-//!    crafted in the classic Windows Aero / Silk / XYplorer desktop toolbar tradition with crisp
-//!    `1px` dark material contours, multi-stop gradients, golden-manila folders, dog-eared paper
-//!    sheets, walnut clipboards, brushed-steel gears, and glossy cyan LCD glass.
-//!
-//! Every icon across all four packs renders crisply on both Dark (`#14151A`) and Light
-//! (`#F5F7FA`) activity rails and undergoes `84%` optical `viewBox` normalization.
+//! 1. [`RailIconPack::AcrobatModel`] (`"acrobat_model"`, Default): **Acrobat 2026 Model (Pastel Duotone)**
+//!    built with the exact `EcclesiaPDF` `assets/pro_tools_acrobat_v2/` pattern: standalone `48x48`
+//!    pure-vector SVGs (`assets/rail_icons_acrobat_v2/`), `2.05px` rounded monoline strokes,
+//!    single-hue `20-24%` translucent pastel fills, `#FFFFFF` layered front sheets, and crisp
+//!    white-halo corner badges verified on both Light and Dark surfaces.
+//! 2. [`RailIconPack::StudioDuotone`] (`"studio_duotone"`): **Design 1: Vivid Multi-Color Layered 3D**
+//!    built from bold, rounded solid 3-tier tonal layers topped with pure `#FFFFFF` symbols.
+//! 3. [`RailIconPack::PrecisionBlueprint`] (`"precision_blueprint"`): **Design 2: Electric Sapphire Layered 3D**
+//!    applying the unified 3-tier Electric Azure / Royal Cobalt / Periwinkle stack aesthetic.
+//! 4. [`RailIconPack::SculptedGlyphs`] (`"sculpted_glyphs"`): **Design 3: Vivid Gradient Squircle Tiles**
+//!    pairing rich two-stop vertical `<linearGradient>` rounded squircle tiles (`rx="5"`) with bold
+//!    `#FFFFFF` symbols.
+//! 5. [`RailIconPack::ClassicTactileAero`] (`"classic_tactile"`): **Design 4: Classic Tactile Desktop (Aero / Silk)**
+//!    with crisp `1px` dark material contours, multi-stop gradients, golden folders, paper sheets & glass.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use base64::Engine as _;
 use nsh_core::prelude::*;
@@ -31,6 +28,10 @@ use serde::{Deserialize, Serialize};
 /// Process-wide active theme family index (`0..crate::theme::FAMILIES.len()`), updated by
 /// [`crate::theme::apply`] so theme-synced rail icons always reflect the active theme preset.
 static ACTIVE_THEME_FAMILY_IDX: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide dark-mode indicator updated by [`crate::theme::apply`] so AcrobatModel icons
+/// adapt stroke luminosity, search-lens specular arc, and badge moats live between Light & Dark.
+static ACTIVE_DARK_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Records the active [`crate::theme::ThemeFamily`] identifier for theme-synced rail icons.
 pub fn set_active_theme_family_id(family_id: &str) {
@@ -47,14 +48,50 @@ pub fn active_theme_family_index() -> usize {
     ACTIVE_THEME_FAMILY_IDX.load(Ordering::Relaxed) % crate::theme::FAMILIES.len()
 }
 
+/// Records whether the active UI theme uses a dark appearance.
+pub fn set_active_dark_mode(dark: bool) {
+    ACTIVE_DARK_MODE.store(dark, Ordering::Relaxed);
+}
+
+/// Returns `true` when the active UI theme uses a dark appearance.
+#[must_use]
+pub fn active_dark_mode() -> bool {
+    ACTIVE_DARK_MODE.load(Ordering::Relaxed)
+}
+
 /// Target optical ink fill ratio for bold solid-layered rail icons.
 const RAIL_OPTICAL_FILL_RATIO: f32 = 0.84;
+
+/// Embedded standalone `48x48` Adobe Acrobat 2026 v2 / Ecclesia Model rail SVG assets
+/// (mirrors `EcclesiaPDF`'s `embed_pack!` compile-time SVG embedding pattern).
+macro_rules! embed_acrobat_rail_pack {
+    () => {
+        [
+            include_str!("../assets/rail_icons_acrobat_v2/01-home.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/02-explorer.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/03-workspaces.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/04-buffer-notes.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/05-search.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/06-source-control.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/07-typst-studio.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/08-outline.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/09-diagnostics.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/10-sessions.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/11-terminal.svg"),
+            include_str!("../assets/rail_icons_acrobat_v2/12-settings.svg"),
+        ]
+    };
+}
+
+const PACK_ACROBAT_MODEL_SVGS: [&str; RailIcon::COUNT] = embed_acrobat_rail_pack!();
 
 /// Selectable colorful vector icon design pack for the Left Activity Rail (and top-left Home button).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum RailIconPack {
-    /// Design 1 (Default): 3-layer solid tonal 3D icons with a distinct vivid hue per panel + `#FFFFFF` glyphs.
+    /// Exact Adobe Acrobat 2026 v2 / Ecclesia Model Icons (`48x48` monoline + `22%` pastel duotone).
     #[default]
+    AcrobatModel,
+    /// Design 1: 3-layer solid tonal 3D icons with a distinct vivid hue per panel + `#FFFFFF` glyphs.
     StudioDuotone,
     /// Design 2: Unified Electric Azure / Royal Cobalt / Periwinkle 3-layer 3D icons + `#FFFFFF` glyphs.
     PrecisionBlueprint,
@@ -66,8 +103,9 @@ pub enum RailIconPack {
 }
 
 impl RailIconPack {
-    /// All 4 selectable left-rail icon designs in Settings & preview order.
-    pub const ALL: [Self; 4] = [
+    /// All 5 selectable left-rail icon designs in Settings & preview order.
+    pub const ALL: [Self; 5] = [
+        Self::AcrobatModel,
         Self::StudioDuotone,
         Self::PrecisionBlueprint,
         Self::SculptedGlyphs,
@@ -75,16 +113,17 @@ impl RailIconPack {
     ];
 
     /// Total number of selectable rail icon packs.
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
 
     /// Dense 0-based index (`0..Self::COUNT`).
     #[must_use]
     pub const fn index(self) -> usize {
         match self {
-            Self::StudioDuotone => 0,
-            Self::PrecisionBlueprint => 1,
-            Self::SculptedGlyphs => 2,
-            Self::ClassicTactileAero => 3,
+            Self::AcrobatModel => 0,
+            Self::StudioDuotone => 1,
+            Self::PrecisionBlueprint => 2,
+            Self::SculptedGlyphs => 3,
+            Self::ClassicTactileAero => 4,
         }
     }
 
@@ -92,6 +131,7 @@ impl RailIconPack {
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
+            Self::AcrobatModel => "acrobat_model",
             Self::StudioDuotone => "studio_duotone",
             Self::PrecisionBlueprint => "precision_blueprint",
             Self::SculptedGlyphs => "sculpted_glyphs",
@@ -99,12 +139,16 @@ impl RailIconPack {
         }
     }
 
-    /// Parses a persisted pack identifier (accepting numbers `"1".."4"` and slug aliases).
+    /// Parses a persisted pack identifier (accepting numbers `"0".."5"` and slug aliases).
     #[must_use]
     pub fn from_id(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "01" | "studio_duotone" | "studio-duotone" | "duotone" | "multicolor_3d"
-            | "default" => Some(Self::StudioDuotone),
+            "0" | "5" | "05" | "acrobat_model" | "acrobat-model" | "acrobat_2026"
+            | "acrobat-2026" | "acrobat_v2" | "acrobat" | "ecclesia_model" | "model"
+            | "default" => Some(Self::AcrobatModel),
+            "1" | "01" | "studio_duotone" | "studio-duotone" | "duotone" | "multicolor_3d" => {
+                Some(Self::StudioDuotone)
+            }
             "2"
             | "02"
             | "precision_blueprint"
@@ -125,6 +169,7 @@ impl RailIconPack {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::AcrobatModel => "Acrobat 2026 Model (Pastel Duotone)",
             Self::StudioDuotone => "Design 1: Vivid Multi-Color Layered 3D",
             Self::PrecisionBlueprint => "Design 2: Electric Sapphire Layered 3D",
             Self::SculptedGlyphs => "Design 3: Vivid Gradient Squircle Tiles",
@@ -136,6 +181,9 @@ impl RailIconPack {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
+            Self::AcrobatModel => {
+                "Exact EcclesiaPDF Acrobat 2026 v2 pattern: 48x48 pure vectors, 2.05px rounded monoline strokes, 22% pastel fills & white-halo badges"
+            }
             Self::StudioDuotone => {
                 "Bold 3-tier stepped tonal slabs with distinct vivid panel colors & crisp white glyphs"
             }
@@ -239,10 +287,12 @@ impl RailIcon {
         }
     }
 
-    /// Returns the raw inner multi-color SVG elements (`0 0 24 24` coordinate space) for `(pack, self)`.
+    /// Returns the raw inner multi-color SVG elements (`0 0 24 24` coordinate space) for legacy
+    /// inline packs, or the complete standalone `48x48` SVG markup for [`RailIconPack::AcrobatModel`].
     #[must_use]
     pub const fn svg_body(self, pack: RailIconPack) -> &'static str {
         match pack {
+            RailIconPack::AcrobatModel => PACK_ACROBAT_MODEL_SVGS[self.index()],
             RailIconPack::StudioDuotone => self.vivid_multicolor_3d_body(),
             RailIconPack::PrecisionBlueprint => self.sapphire_3d_body(),
             RailIconPack::SculptedGlyphs => self.gradient_tile_body(),
@@ -473,9 +523,27 @@ impl RailIcon {
         })
     }
 
-    /// Returns standalone optically normalized full-color SVG markup for `(pack, self)`.
+    /// Returns standalone full-color SVG markup for `(pack, self)` in Light mode (`dark_mode = false`).
+    ///
+    /// [`RailIconPack::AcrobatModel`] returns the precision-authored `48x48` SVG asset directly
+    /// (exact `EcclesiaPDF` `pro_tool_icons.rs` pattern); legacy `24x24` packs undergo `84%`
+    /// optical viewBox normalization.
     #[must_use]
-    pub fn to_svg(self, pack: RailIconPack, _fallback_color: &str) -> String {
+    pub fn to_svg(self, pack: RailIconPack, fallback_color: &str) -> String {
+        self.to_svg_for_mode(pack, fallback_color, false)
+    }
+
+    /// Returns standalone full-color SVG markup for `(pack, self)` adapted for Light or Dark mode.
+    #[must_use]
+    pub fn to_svg_for_mode(
+        self,
+        pack: RailIconPack,
+        _fallback_color: &str,
+        dark_mode: bool,
+    ) -> String {
+        if matches!(pack, RailIconPack::AcrobatModel) {
+            return adapt_acrobat_svg_for_mode(PACK_ACROBAT_MODEL_SVGS[self.index()], dark_mode);
+        }
         let (vx, vy, vw, vh) = self.normalized_view_box(pack);
         format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="{vx:.2} {vy:.2} {vw:.2} {vh:.2}" fill="none" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
@@ -483,15 +551,22 @@ impl RailIcon {
         )
     }
 
-    /// Cached inline `data:image/svg+xml;base64,...` URI for zero-allocation multi-color UI redraws.
+    /// Cached inline `data:image/svg+xml;base64,...` URI for Light mode (`dark_mode = false`).
     #[must_use]
     pub fn data_uri(self, pack: RailIconPack) -> String {
-        const TOTAL: usize = RailIconPack::COUNT * RailIcon::COUNT;
+        self.data_uri_for_mode(pack, false)
+    }
+
+    /// Cached inline `data:image/svg+xml;base64,...` URI adapted for Light or Dark mode.
+    #[must_use]
+    pub fn data_uri_for_mode(self, pack: RailIconPack, dark_mode: bool) -> String {
+        const TOTAL: usize = RailIconPack::COUNT * RailIcon::COUNT * 2;
         static CACHE: [OnceLock<String>; TOTAL] = [const { OnceLock::new() }; TOTAL];
-        let slot = pack.index() * Self::COUNT + self.index();
+        let mode_slot = usize::from(dark_mode);
+        let slot = (pack.index() * Self::COUNT + self.index()) * 2 + mode_slot;
         CACHE[slot]
             .get_or_init(|| {
-                let markup = self.to_svg(pack, "currentColor");
+                let markup = self.to_svg_for_mode(pack, "currentColor", dark_mode);
                 format!(
                     "data:image/svg+xml;base64,{}",
                     base64::engine::general_purpose::STANDARD.encode(markup.as_bytes())
@@ -504,22 +579,56 @@ impl RailIcon {
     /// (`0..crate::theme::FAMILIES.len()`, wrapping safely).
     #[must_use]
     pub fn themed_svg(self, pack: RailIconPack, family_idx: usize) -> String {
+        self.themed_svg_for_mode(pack, family_idx, false)
+    }
+
+    /// Returns standalone SVG markup recolored for built-in theme `family_idx` and Light/Dark mode.
+    #[must_use]
+    pub fn themed_svg_for_mode(
+        self,
+        pack: RailIconPack,
+        family_idx: usize,
+        dark_mode: bool,
+    ) -> String {
         let palette = ThemeIconPalette::for_family_index(family_idx);
-        let base = self.to_svg(pack, "currentColor");
-        palette.apply_to_svg(&base, pack)
+        let base = if matches!(pack, RailIconPack::AcrobatModel) {
+            PACK_ACROBAT_MODEL_SVGS[self.index()].to_owned()
+        } else {
+            self.to_svg(pack, "currentColor")
+        };
+        let recolored = palette.apply_to_svg(&base, pack);
+        if matches!(pack, RailIconPack::AcrobatModel) {
+            let moat = if dark_mode { "#161B22" } else { "#FFFFFF" };
+            recolored.replace("#FEFEFE", moat)
+        } else {
+            recolored
+        }
     }
 
     /// Cached inline `data:image/svg+xml;base64,...` URI recolored for built-in theme `family_idx`.
     #[must_use]
     pub fn themed_data_uri(self, pack: RailIconPack, family_idx: usize) -> String {
+        self.themed_data_uri_for_mode(pack, family_idx, false)
+    }
+
+    /// Cached inline `data:image/svg+xml;base64,...` URI recolored for `family_idx` and Light/Dark mode.
+    #[must_use]
+    pub fn themed_data_uri_for_mode(
+        self,
+        pack: RailIconPack,
+        family_idx: usize,
+        dark_mode: bool,
+    ) -> String {
         const FAMILY_COUNT: usize = crate::theme::FAMILIES.len();
-        const TOTAL: usize = RailIconPack::COUNT * RailIcon::COUNT * FAMILY_COUNT;
+        const TOTAL: usize = RailIconPack::COUNT * RailIcon::COUNT * FAMILY_COUNT * 2;
         static THEMED_CACHE: [OnceLock<String>; TOTAL] = [const { OnceLock::new() }; TOTAL];
         let fam = family_idx % FAMILY_COUNT;
-        let slot = (pack.index() * Self::COUNT + self.index()) * FAMILY_COUNT + fam;
+        let mode_slot = usize::from(dark_mode);
+        let slot =
+            ((pack.index() * Self::COUNT + self.index()) * FAMILY_COUNT + fam) * 2 + mode_slot;
         THEMED_CACHE[slot]
             .get_or_init(|| {
-                let markup = self.themed_svg(pack, fam);
+                let markup = self.themed_svg_for_mode(pack, fam, dark_mode);
                 format!(
                     "data:image/svg+xml;base64,{}",
                     base64::engine::general_purpose::STANDARD.encode(markup.as_bytes())
@@ -572,7 +681,7 @@ impl ThemeIconPalette {
             mint_deep: "#15803D",
             violet: "#EC4899",
             violet_deep: "#BE185D",
-            rose: "#F43F5E",
+            rose: "#FF79C6",
             rose_deep: "#9F1239",
         },
         // 2: Material ("material" - #14B8A6 teal, #0F766E deep teal, #80CBC4 soft aqua)
@@ -682,6 +791,26 @@ impl ThemeIconPalette {
     fn apply_to_svg(self, base_svg: &str, pack: RailIconPack) -> String {
         // Use simultaneous placeholder tokens so sequential hex swaps never collide.
         let pairs: &[(&str, &str)] = match pack {
+            RailIconPack::AcrobatModel => &[
+                ("#2584EA", self.bright),
+                ("#2E8CEB", self.bright),
+                ("#6874E8", self.deep),
+                ("#6B77E8", self.deep),
+                ("#D46D0B", self.warm),
+                ("#E5821A", self.warm),
+                ("#E0821B", self.warm),
+                ("#E29E10", self.warm),
+                ("#E2B319", self.warm),
+                ("#C47F05", self.warm_deep),
+                ("#B87404", self.warm_deep),
+                ("#D9A310", self.warm_deep),
+                ("#3FA318", self.mint),
+                ("#67C52E", self.mint),
+                ("#179A94", self.mint),
+                ("#8B57E6", self.violet),
+                ("#DE359B", self.rose),
+                ("#E04444", self.rose_deep),
+            ],
             RailIconPack::PrecisionBlueprint => &[
                 ("#1686FF", self.bright),
                 ("#0C52DE", self.deep),
@@ -785,15 +914,68 @@ impl ThemeIconPalette {
     }
 }
 
+/// Adapts any Adobe Acrobat 2026 v2 (`48x48` pastel duotone) SVG for crisp Light or Dark mode
+/// contrast: resolves surface-knockout badge moats (`#FEFEFE` -> `#FFFFFF` / `#161B22`), elevates
+/// hues cleanly for dark surfaces, and adapts the search-lens reflection arc (`#B87404` -> `#FDE68A`).
+#[must_use]
+pub fn adapt_acrobat_svg_for_mode(base_svg: &str, dark_mode: bool) -> String {
+    if !dark_mode {
+        return base_svg.replace("#FEFEFE", "#FFFFFF");
+    }
+    const DARK_PAIRS: &[(&str, &str)] = &[
+        ("#FEFEFE", "#161B22"),
+        ("#B87404", "#FDE68A"),
+        ("#C47F05", "#F2B824"),
+        ("#E29E10", "#F2B824"),
+        ("#D9A310", "#F2B824"),
+        ("#E2B319", "#F2B824"),
+        ("#D46D0B", "#F0922B"),
+        ("#E5821A", "#F0922B"),
+        ("#E0821B", "#F0922B"),
+        ("#3FA318", "#67C52E"),
+        ("#179A94", "#26B8B0"),
+        ("#2584EA", "#4EA1FF"),
+        ("#2E8CEB", "#4EA1FF"),
+        ("#6874E8", "#818CF8"),
+        ("#6B77E8", "#818CF8"),
+        ("#8B57E6", "#A77BF6"),
+        ("#DE359B", "#F058B4"),
+        ("#E04444", "#F45B5B"),
+    ];
+    let mut staged = base_svg.to_owned();
+    for (i, &(src, _)) in DARK_PAIRS.iter().enumerate() {
+        staged = staged.replace(src, &format!("__DARK_SLOT_{i:02}__"));
+    }
+    for (i, &(_, dst)) in DARK_PAIRS.iter().enumerate() {
+        staged = staged.replace(&format!("__DARK_SLOT_{i:02}__"), dst);
+    }
+    staged
+}
+
+/// Recolors any Adobe Acrobat 2026 v2 (`48x48` pastel duotone) SVG into the palette of built-in
+/// theme `family_idx`, adapting surface-knockout badge moats for Light or Dark mode.
+#[must_use]
+pub(crate) fn apply_acrobat_theme_palette_for_mode(
+    base_svg: &str,
+    family_idx: usize,
+    dark_mode: bool,
+) -> String {
+    let recolored = ThemeIconPalette::for_family_index(family_idx)
+        .apply_to_svg(base_svg, RailIconPack::AcrobatModel);
+    let moat = if dark_mode { "#161B22" } else { "#FFFFFF" };
+    recolored.replace("#FEFEFE", moat)
+}
+
 /// Renders `icon` from `pack` at `size_px` preserving its vivid multi-color vector palette (or
 /// dynamically recoloring to the active theme family when [`crate::icons::icons_follow_theme`] is enabled).
 pub fn rail_icon_view(icon: RailIcon, pack: RailIconPack, size_px: f32) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
+        let dark = active_dark_mode();
         if crate::icons::icons_follow_theme() {
-            icon.themed_data_uri(pack, active_theme_family_index())
+            icon.themed_data_uri_for_mode(pack, active_theme_family_index(), dark)
         } else {
-            icon.data_uri(pack)
+            icon.data_uri_for_mode(pack, dark)
         }
     })
     .w(px(size_px))
@@ -811,11 +993,12 @@ pub fn rail_icon_view_reactive(
 ) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
+        let dark = active_dark_mode();
         let p = pack();
         if crate::icons::icons_follow_theme() {
-            icon.themed_data_uri(p, active_theme_family_index())
+            icon.themed_data_uri_for_mode(p, active_theme_family_index(), dark)
         } else {
-            icon.data_uri(p)
+            icon.data_uri_for_mode(p, dark)
         }
     })
     .w(move || px(size_px()))
@@ -835,11 +1018,13 @@ pub fn rail_icon_view_themed(
     tint: impl Fn() -> nsh_core::element::AdaptiveColor + Copy + 'static,
 ) -> impl IntoElement {
     svg(move || {
+        let _ = nsh_base::theme();
+        let dark = active_dark_mode();
         let p = pack();
         if sync_with_theme() {
-            icon.themed_data_uri(p, family_idx())
+            icon.themed_data_uri_for_mode(p, family_idx(), dark)
         } else {
-            icon.data_uri(p)
+            icon.data_uri_for_mode(p, dark)
         }
     })
     .w(move || px(size_px()))
@@ -854,10 +1039,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_four_rail_icon_packs_round_trip_and_render_colorful_svgs() {
-        assert_eq!(RailIconPack::default(), RailIconPack::StudioDuotone);
+    fn all_five_rail_icon_packs_round_trip_and_render_colorful_svgs() {
+        assert_eq!(RailIconPack::default(), RailIconPack::AcrobatModel);
         for pack in RailIconPack::ALL {
             assert_eq!(RailIconPack::from_id(pack.id()), Some(pack));
+        }
+        for alias in [
+            "0",
+            "5",
+            "05",
+            "acrobat",
+            "acrobat_2026",
+            "acrobat-2026",
+            "acrobat_v2",
+            "acrobat_model",
+            "ecclesia_model",
+        ] {
+            assert_eq!(
+                RailIconPack::from_id(alias),
+                Some(RailIconPack::AcrobatModel),
+                "alias {alias:?} must parse as AcrobatModel"
+            );
         }
         for alias in [
             "4",
@@ -877,19 +1079,25 @@ mod tests {
         for icon in RailIcon::ALL {
             let mut pack_uris = HashSet::new();
             for pack in RailIconPack::ALL {
-                // Home & Workspaces & Terminal & Settings in Design 1 and Design 2 intentionally share
-                // the signature Electric Sapphire 3-tier palette while sibling panels vary by hue in Design 1.
                 let uri = icon.data_uri(pack);
                 assert!(uri.starts_with("data:image/svg+xml;base64,"));
                 if matches!(
                     pack,
-                    RailIconPack::SculptedGlyphs | RailIconPack::ClassicTactileAero
+                    RailIconPack::AcrobatModel
+                        | RailIconPack::SculptedGlyphs
+                        | RailIconPack::ClassicTactileAero
                 ) {
                     assert!(!pack_uris.contains(&uri));
                 }
                 pack_uris.insert(uri);
 
                 let markup = icon.to_svg(pack, "currentColor");
+                if matches!(pack, RailIconPack::AcrobatModel) {
+                    assert!(
+                        markup.contains(r#"viewBox="0 0 48 48""#),
+                        "AcrobatModel rail icon {icon:?} must use exact 48x48 viewBox"
+                    );
+                }
                 let drawing = nsh_core::svg::drawing(&markup).unwrap_or_else(|e| {
                     panic!("rail icon ({pack:?}, {icon:?}) failed svg::drawing: {e}")
                 });
@@ -959,5 +1167,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn acrobat_model_rail_icons_adapt_cleanly_to_light_and_dark_modes_with_transparent_cutouts() {
+        for icon in RailIcon::ALL {
+            let light_svg = icon.to_svg_for_mode(RailIconPack::AcrobatModel, "currentColor", false);
+            let dark_svg = icon.to_svg_for_mode(RailIconPack::AcrobatModel, "currentColor", true);
+            assert!(
+                !light_svg.contains("#FEFEFE") && !dark_svg.contains("#FEFEFE"),
+                "{icon:?} leaked unresolved moat placeholder #FEFEFE"
+            );
+            assert!(
+                !dark_svg.contains("__DARK_SLOT_"),
+                "{icon:?} leaked dark-mode placeholder"
+            );
+            assert_ne!(
+                light_svg, dark_svg,
+                "AcrobatModel {icon:?} must adapt hues/moats between Light and Dark mode"
+            );
+            for (mode_name, markup) in [("light", &light_svg), ("dark", &dark_svg)] {
+                let raster = nsh_core::svg::rasterize(markup.as_bytes(), 64).unwrap_or_else(|e| {
+                    panic!("AcrobatModel {icon:?} ({mode_name}) failed rasterize: {e}")
+                });
+                let visible = raster
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[3] > 24)
+                    .count();
+                assert!(
+                    visible > 120,
+                    "AcrobatModel {icon:?} ({mode_name}) rendered too few pixels ({visible})"
+                );
+            }
+        }
+
+        // Verify true transparent cutouts (alpha == 0) in Settings gear hole, Home door,
+        // Explorer inner card, and Workspaces front pane (never solid white blobs in Dark mode!).
+        let check_transparent = |icon: RailIcon, x_48: f32, y_48: f32, part: &str| {
+            let dark_svg = icon.to_svg_for_mode(RailIconPack::AcrobatModel, "currentColor", true);
+            let raster = nsh_core::svg::rasterize(dark_svg.as_bytes(), 96)
+                .unwrap_or_else(|e| panic!("{icon:?} rasterize failed: {e}"));
+            let px_x = ((x_48 / 48.0) * raster.width as f32) as usize;
+            let px_y = ((y_48 / 48.0) * raster.height as f32) as usize;
+            let idx = (px_y * raster.width as usize + px_x) * 4;
+            let rgba = &raster.pixels[idx..idx + 4];
+            assert_eq!(
+                rgba[3], 0,
+                "{icon:?} {part} at ({x_48}, {y_48}) must be genuinely transparent in Dark mode, got RGBA {rgba:?}"
+            );
+        };
+        check_transparent(RailIcon::Settings, 24.0, 24.0, "gear center hole");
+        check_transparent(RailIcon::Home, 24.0, 34.0, "door cutout");
+        check_transparent(RailIcon::Explorer, 31.0, 31.0, "inner folder card");
+        check_transparent(RailIcon::Workspaces, 31.0, 26.5, "front window body");
+        check_transparent(RailIcon::Sessions, 24.0, 27.5, "archive drawer pull");
+
+        // Verify Search icon has a visible dark-gold lens arc in Light mode (never invisible white)
+        // and a warm luminous gold arc in Dark mode.
+        let search_light =
+            RailIcon::Search.to_svg_for_mode(RailIconPack::AcrobatModel, "currentColor", false);
+        let search_dark =
+            RailIcon::Search.to_svg_for_mode(RailIconPack::AcrobatModel, "currentColor", true);
+        assert!(
+            !search_light.contains("#FFFFFF"),
+            "Light-mode Search icon must not draw an invisible white arc"
+        );
+        assert!(
+            search_light.contains("#C47F05") && search_light.contains("#B87404"),
+            "Light-mode Search icon must use WCAG-crisp amber gold & visible lens arc"
+        );
+        assert!(
+            search_dark.contains("#F2B824") && search_dark.contains("#FDE68A"),
+            "Dark-mode Search icon must use luminous gold & warm highlight arc"
+        );
     }
 }

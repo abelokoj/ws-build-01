@@ -487,10 +487,15 @@ fn workspace_dropdown_row(
     let name = move || ws.with(|w| display_workspace_name(&w.name));
     let subtitle = move || {
         let count = wb.with(|w| w.workspace_tab_count(ws_id));
-        if count == 1 {
+        let tabs_part = if count == 1 {
             "1 tab".to_owned()
         } else {
             format!("{count} tabs")
+        };
+        if is_active() {
+            format!("{tabs_part} | Active")
+        } else {
+            format!("{tabs_part} | Hibernated")
         }
     };
     let can_delete = move || wb.with(|w| w.workspaces.len() > 1);

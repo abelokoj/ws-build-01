@@ -19,6 +19,7 @@ regex = "1"
 log.workspace = true
 png = "0.18"
 flate2 = "1"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip", "platform-verifier"] }
 typst.workspace = true
 typst-ide.workspace = true
 typst-layout.workspace = true

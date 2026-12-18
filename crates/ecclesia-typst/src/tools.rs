@@ -1,5 +1,5 @@
 //! Typst author productivity tools:
-//! - Curated 340-symbol categorized Typst catalog with fuzzy search & context-aware insertion
+//! - Complete live Typst 0.15.1 `sym.*` symbol catalog across all 26 official Tinymist categories
 //! - Pure-Rust offline Detypify-style k-NN resampled stroke handwriting classifier
 //! - Smart drag-and-drop & paste asset formatting (`#image`, `#include`, `#bibliography`, `#csv`, etc.)
 //! - Typst outline, `<label>` / `@ref`, and BibTeX / Hayagriva citation indexers
@@ -9,10 +9,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use ecclesia_net::{NetGate, NetGateError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use typst::foundations::{Scope, Value};
+
+use crate::in_process::shared_library;
 
 /// Number of equidistant resampled points per stroke used by the offline stroke classifier.
 const RESAMPLE_POINTS: usize = 16;
@@ -27,52 +31,94 @@ pub enum InsertContext {
     Math,
 }
 
-/// Logical grouping of entries in the built-in Typst symbol catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Official Tinymist logical grouping of entries in the built-in Typst `sym.*` symbol catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SymbolCategory {
-    /// Lowercase Greek letters (`alpha`..`omega`).
-    GreekLower,
-    /// Uppercase Greek letters (`Gamma`..`Omega`).
-    GreekUpper,
-    /// Arrows and maps (`arrow.r`, `arrow.r.double`, `arrow.r.bar`, ...).
-    Arrow,
-    /// Binary and unary mathematical operators (`plus.minus`, `times`, `div`, ...).
-    Operator,
-    /// Order and equivalence relations (`lt.eq`, `approx`, `equiv`, ...).
-    Relation,
-    /// Logic connectives and quantifiers (`forall`, `exists`, `and`, `or`, `not`, ...).
-    Logic,
-    /// Set theory symbols (`in`, `subset.eq`, `union`, `sect`, `emptyset`, ...).
-    Set,
-    /// Calculus and analysis operators (`integral`, `sum`, `product`, `nabla`, `partial`, ...).
-    Calculus,
-    /// Delimiters and brackets (`angle.l`, `floor.l`, `ceil.l`, ...).
+    /// Invisible format and control picture symbols (`wj`, `zwj`, `control.*`).
+    Control,
+    /// Whitespace symbols (`space`, `space.nobreak`, `space.quad`, ...).
+    Space,
+    /// Delimiters and brackets (`paren.*`, `brace.*`, `bracket.*`, `chevron.*`, `floor.*`, `ceil.*`, ...).
     Delimiter,
-    /// Geometric shapes, angles, and perpendicularity (`angle`, `perp`, `parallel`, `triangle.t`, ...).
-    Geometry,
-    /// Diacritics and math accents (`hat`, `tilde`, `macron`, `breve`, ...).
+    /// Punctuation and editorial symbols (`amp`, `ast`, `colon`, `dagger`, `dash.*`, `dots.*`, `tilde.*`, ...).
+    Punctuation,
+    /// Accents, quotes, and primes (`acute`, `breve`, `caron`, `hat`, `diaer`, `grave`, `macron`, `quote.*`, `prime.*`).
     Accent,
-    /// Miscellaneous technical, musical, and editorial symbols (`degree`, `dots.h`, `qed`, ...).
+    /// Arithmetic operators (`plus.*`, `minus.*`, `div.*`, `times.*`, `ratio`).
+    Arithmetic,
+    /// Order and equivalence relations (`eq.*`, `gt.*`, `lt.*`, `approx.*`, `prec.*`, `succ.*`, `equiv.*`, ...).
+    Relation,
+    /// Set theory symbols (`emptyset.*`, `nothing.*`, `without`, `complement`, `in.*`, `subset.*`, `supset.*`, `union.*`, `inter.*`).
+    SetTheory,
+    /// Calculus and analysis operators (`infinity.*`, `oo`, `partial`, `gradient`, `nabla`, `sum.*`, `product.*`, `integral.*`, `laplace`).
+    Calculus,
+    /// Logic connectives and quantifiers (`forall`, `exists.*`, `top`, `bot`, `not`, `and.*`, `or.*`, `xor.*`, `models`, `forces.*`, `therefore`, `because`, `qed`).
+    Logic,
+    /// Function and category theory symbols (`mapsto.*`, `mapsfrom.*`, `compose.*`, `convolve.*`, `multimap.*`).
+    FunctionAndCategory,
+    /// Combinatorial game theory symbols (`tiny`, `miny`).
+    GameTheory,
+    /// Number theory symbols (`divides.*`).
+    NumberTheory,
+    /// Algebra symbols (`wreath`).
+    Algebra,
+    /// Geometric angles and parallelism (`angle.*`, `angzarr`, `parallel.*`, `perp.*`).
+    Geometry,
+    /// Astronomical and planetary symbols (`earth`, `jupiter`, `mars`, `mercury`, `neptune`, `saturn`, `sun`, `uranus`, `venus`).
+    Astronomical,
+    /// World currency symbols (`afghani`, `baht`, `bitcoin`, `dollar`, `euro`, `naira`, `pound`, `rupee.*`, `yen`, ...).
+    Currency,
+    /// Musical notation symbols (`note.*`, `rest.*`, `natural.*`, `flat.*`, `sharp.*`).
+    Music,
+    /// Geometric shapes (`bullet.*`, `circle.*`, `ellipse.*`, `triangle.*`, `square.*`, `rect.*`, `penta.*`, `hexa.*`, `diamond.*`, `lozenge.*`, `parallelogram.*`, `star.*`).
+    Shape,
+    /// Arrows, harpoons, and tacks (`arrow.*`, `arrows.*`, `arrowhead.*`, `harpoon.*`, `harpoons.*`, `tack.*`).
+    Arrow,
+    /// Lowercase and uppercase Greek letters (`alpha`..`zeta`, `Alpha`..`Zeta`, `digamma`, `Digamma`).
+    Greek,
+    /// Cyrillic letters (`sha`, `Sha`).
+    Cyrillic,
+    /// Hebrew letters (`aleph`, `beth`, `gimel`, `daleth`).
+    Hebrew,
+    /// Double-struck blackboard bold letters (`AA`..`ZZ`).
+    DoubleStruck,
+    /// Dice, error bars, gender, and keyboard symbols (`die.*`, `errorbar.*`, `gender.*`, `spacebar`).
+    Miscellany,
+    /// Miscellaneous technical, editorial, letterlike, and card-suit symbols.
     Misc,
 }
 
 impl SymbolCategory {
-    /// Human-readable category name used in search and UI filtering.
+    /// Human-readable lowercase category label used in search and UI filtering.
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::GreekLower => "greek lowercase",
-            Self::GreekUpper => "greek uppercase",
-            Self::Arrow => "arrow",
-            Self::Operator => "operator",
-            Self::Relation => "relation",
-            Self::Logic => "logic",
-            Self::Set => "set",
-            Self::Calculus => "calculus",
+            Self::Control => "control",
+            Self::Space => "space",
             Self::Delimiter => "delimiter",
-            Self::Geometry => "geometry",
+            Self::Punctuation => "punctuation",
             Self::Accent => "accent",
-            Self::Misc => "misc",
+            Self::Arithmetic => "arithmetic",
+            Self::Relation => "relation",
+            Self::SetTheory => "set theory",
+            Self::Calculus => "calculus",
+            Self::Logic => "logic",
+            Self::FunctionAndCategory => "function & category",
+            Self::GameTheory => "game theory",
+            Self::NumberTheory => "number theory",
+            Self::Algebra => "algebra",
+            Self::Geometry => "geometry",
+            Self::Astronomical => "astronomical",
+            Self::Currency => "currency",
+            Self::Music => "music",
+            Self::Shape => "shape",
+            Self::Arrow => "arrow",
+            Self::Greek => "greek",
+            Self::Cyrillic => "cyrillic",
+            Self::Hebrew => "hebrew",
+            Self::DoubleStruck => "double struck",
+            Self::Miscellany => "miscellany",
+            Self::Misc => "miscellaneous",
         }
     }
 
@@ -80,32 +126,64 @@ impl SymbolCategory {
     #[must_use]
     pub const fn ui_category(&self) -> &'static str {
         match self {
-            Self::GreekLower | Self::GreekUpper => "Greek",
-            Self::Operator => "Operators",
-            Self::Relation => "Relations",
-            Self::Arrow => "Arrows",
-            Self::Set | Self::Logic => "Sets & Logic",
+            Self::Control => "Control",
+            Self::Space => "Space",
             Self::Delimiter => "Delimiters",
-            Self::Calculus => "Calculus",
-            Self::Geometry => "Geometry",
+            Self::Punctuation => "Punctuations",
             Self::Accent => "Accents",
-            Self::Misc => "Misc",
+            Self::Arithmetic => "Arithmetic",
+            Self::Relation => "Relations",
+            Self::SetTheory => "Set Theory",
+            Self::Calculus => "Calculus",
+            Self::Logic => "Logic",
+            Self::FunctionAndCategory => "Function & Category",
+            Self::GameTheory => "Game Theory",
+            Self::NumberTheory => "Number Theory",
+            Self::Algebra => "Algebra",
+            Self::Geometry => "Geometry",
+            Self::Astronomical => "Astronomical",
+            Self::Currency => "Currency",
+            Self::Music => "Music",
+            Self::Shape => "Shapes",
+            Self::Arrow => "Arrows",
+            Self::Greek => "Greek",
+            Self::Cyrillic => "Cyrillic",
+            Self::Hebrew => "Hebrew",
+            Self::DoubleStruck => "Double Struck",
+            Self::Miscellany => "Miscellany",
+            Self::Misc => "Miscellaneous",
         }
     }
 }
 
-/// Ordered list of the 10 VS Code Tinymist Math & Typst symbol picker categories.
-pub const SYMBOL_CATEGORIES: [&str; 10] = [
-    "Greek",
-    "Operators",
-    "Relations",
-    "Arrows",
-    "Sets & Logic",
+/// Ordered list of all 26 official VS Code Tinymist Symbol View categories.
+pub const SYMBOL_CATEGORIES: [&str; 26] = [
+    "Control",
+    "Space",
     "Delimiters",
-    "Calculus",
-    "Geometry",
+    "Punctuations",
     "Accents",
-    "Misc",
+    "Arithmetic",
+    "Relations",
+    "Set Theory",
+    "Calculus",
+    "Logic",
+    "Function & Category",
+    "Game Theory",
+    "Number Theory",
+    "Algebra",
+    "Geometry",
+    "Astronomical",
+    "Currency",
+    "Music",
+    "Shapes",
+    "Arrows",
+    "Greek",
+    "Cyrillic",
+    "Hebrew",
+    "Double Struck",
+    "Miscellany",
+    "Miscellaneous",
 ];
 
 /// Alias for [`SymbolEntry`] representing one categorized Typst symbol.
@@ -664,7 +742,6 @@ const ST_INFINITY: &[&[(f32, f32)]] = &[&[
     (0.24, 0.78),
     (0.50, 0.50),
 ]];
-const ST_SQRT: &[&[(f32, f32)]] = &[&[(0.06, 0.58), (0.22, 0.88), (0.46, 0.14), (0.94, 0.14)]];
 
 const ST_ANGLE_L: &[&[(f32, f32)]] = &[&[(0.76, 0.10), (0.24, 0.50), (0.76, 0.90)]];
 const ST_ANGLE_R: &[&[(f32, f32)]] = &[&[(0.24, 0.10), (0.76, 0.50), (0.24, 0.90)]];
@@ -720,1879 +797,883 @@ const ST_PLANCK: &[&[(f32, f32)]] = &[
     &[(0.14, 0.26), (0.64, 0.16)],
 ];
 
-const fn sym(
-    typst_name: &'static str,
-    unicode: &'static str,
-    category: SymbolCategory,
-    description: &'static str,
-) -> SymbolEntry {
-    SymbolEntry {
-        typst_name,
-        unicode,
-        category,
-        description,
-        reference_strokes: &[],
+static SYMBOL_CATALOG: OnceLock<Vec<SymbolEntry>> = OnceLock::new();
+
+fn build_typst_symbol_catalog() -> Vec<SymbolEntry> {
+    let lib = shared_library();
+    let sym_binding = match lib.std.read() {
+        Value::Module(std_mod) => std_mod.scope().get("sym"),
+        _ => None,
+    }
+    .or_else(|| lib.global.scope().get("sym"));
+
+    let mut entries = Vec::with_capacity(1280);
+    if let Some(binding) = sym_binding
+        && let Value::Module(sym_mod) = binding.read()
+    {
+        populate_sym_scope(sym_mod.scope(), "", None, &mut entries);
+    }
+
+    entries.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.typst_name.cmp(b.typst_name))
+    });
+    entries.shrink_to_fit();
+    entries
+}
+
+fn populate_sym_scope(
+    scope: &Scope,
+    prefix: &str,
+    top_level: Option<&str>,
+    out: &mut Vec<SymbolEntry>,
+) {
+    for (name, binding) in scope.iter() {
+        if binding.deprecation().is_some() {
+            continue;
+        }
+        let full_base = if prefix.is_empty() {
+            name.as_str().to_owned()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        let root_ident = top_level.unwrap_or(name.as_str());
+
+        match binding.read() {
+            Value::Symbol(sym) => {
+                let category = classify_symbol_category(root_ident);
+                for (modifiers, value_str, deprecation) in sym.variants() {
+                    if deprecation.is_some() {
+                        continue;
+                    }
+                    let mod_str = modifiers.as_str();
+                    let typst_name_owned = if mod_str.is_empty() {
+                        full_base.clone()
+                    } else {
+                        format!("{full_base}.{mod_str}")
+                    };
+                    let reference_strokes = reference_strokes_for(&typst_name_owned);
+                    let description: &'static str =
+                        if let Some(curated) = curated_symbol_description(&typst_name_owned) {
+                            curated
+                        } else {
+                            Box::leak(
+                                synthesize_symbol_description(&typst_name_owned, category)
+                                    .into_boxed_str(),
+                            )
+                        };
+                    // One-time process-lifetime interning inside OnceLock preserves the &'static str API.
+                    let typst_name: &'static str = Box::leak(typst_name_owned.into_boxed_str());
+                    let unicode: &'static str = Box::leak(value_str.to_owned().into_boxed_str());
+                    out.push(SymbolEntry {
+                        typst_name,
+                        unicode,
+                        category,
+                        description,
+                        reference_strokes,
+                    });
+                }
+            }
+            Value::Module(sub_mod) => {
+                populate_sym_scope(sub_mod.scope(), &full_base, Some(root_ident), out);
+            }
+            _ => {}
+        }
     }
 }
 
-/// Curated catalog of 340 Typst standard-library symbols (`sym.*`) across all 10 Tinymist categories.
-const SYMBOL_CATALOG: &[SymbolEntry] = &[
-    // Greek Lowercase (23)
-    SymbolEntry {
-        typst_name: "alpha",
-        unicode: "α",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter alpha",
-        reference_strokes: ST_ALPHA,
-    },
-    SymbolEntry {
-        typst_name: "beta",
-        unicode: "β",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter beta",
-        reference_strokes: ST_BETA,
-    },
-    SymbolEntry {
-        typst_name: "gamma",
-        unicode: "γ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter gamma",
-        reference_strokes: ST_GAMMA,
-    },
-    SymbolEntry {
-        typst_name: "delta",
-        unicode: "δ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter delta",
-        reference_strokes: ST_DELTA,
-    },
-    SymbolEntry {
-        typst_name: "epsilon",
-        unicode: "ϵ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek lunate epsilon",
-        reference_strokes: ST_EPSILON,
-    },
-    SymbolEntry {
-        typst_name: "zeta",
-        unicode: "ζ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter zeta",
-        reference_strokes: ST_ZETA,
-    },
-    SymbolEntry {
-        typst_name: "eta",
-        unicode: "η",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter eta",
-        reference_strokes: ST_ETA,
-    },
-    SymbolEntry {
-        typst_name: "theta",
-        unicode: "θ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter theta",
-        reference_strokes: ST_THETA,
-    },
-    SymbolEntry {
-        typst_name: "iota",
-        unicode: "ι",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter iota",
-        reference_strokes: ST_IOTA,
-    },
-    SymbolEntry {
-        typst_name: "kappa",
-        unicode: "κ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter kappa",
-        reference_strokes: ST_KAPPA,
-    },
-    SymbolEntry {
-        typst_name: "lambda",
-        unicode: "λ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter lambda",
-        reference_strokes: ST_LAMBDA,
-    },
-    SymbolEntry {
-        typst_name: "mu",
-        unicode: "μ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter mu",
-        reference_strokes: ST_MU,
-    },
-    SymbolEntry {
-        typst_name: "nu",
-        unicode: "ν",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter nu",
-        reference_strokes: ST_NU,
-    },
-    SymbolEntry {
-        typst_name: "xi",
-        unicode: "ξ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter xi",
-        reference_strokes: ST_XI,
-    },
-    SymbolEntry {
-        typst_name: "pi",
-        unicode: "π",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter pi",
-        reference_strokes: ST_PI,
-    },
-    SymbolEntry {
-        typst_name: "rho",
-        unicode: "ρ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter rho",
-        reference_strokes: ST_RHO,
-    },
-    SymbolEntry {
-        typst_name: "sigma",
-        unicode: "σ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter sigma",
-        reference_strokes: ST_SIGMA_LOWER,
-    },
-    SymbolEntry {
-        typst_name: "tau",
-        unicode: "τ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter tau",
-        reference_strokes: ST_TAU,
-    },
-    SymbolEntry {
-        typst_name: "upsilon",
-        unicode: "υ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter upsilon",
-        reference_strokes: ST_UPSILON,
-    },
-    SymbolEntry {
-        typst_name: "phi",
-        unicode: "ϕ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter phi",
-        reference_strokes: ST_PHI,
-    },
-    SymbolEntry {
-        typst_name: "chi",
-        unicode: "χ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter chi",
-        reference_strokes: ST_CHI,
-    },
-    SymbolEntry {
-        typst_name: "psi",
-        unicode: "ψ",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter psi",
-        reference_strokes: ST_PSI,
-    },
-    SymbolEntry {
-        typst_name: "omega",
-        unicode: "ω",
-        category: SymbolCategory::GreekLower,
-        description: "Greek small letter omega",
-        reference_strokes: ST_OMEGA_LOWER,
-    },
-    // Greek Uppercase (10)
-    SymbolEntry {
-        typst_name: "Gamma",
-        unicode: "Γ",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Gamma",
-        reference_strokes: ST_GAMMA_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Delta",
-        unicode: "Δ",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Delta",
-        reference_strokes: ST_DELTA_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Theta",
-        unicode: "Θ",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Theta",
-        reference_strokes: ST_THETA_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Lambda",
-        unicode: "Λ",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Lambda",
-        reference_strokes: ST_LAMBDA_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Xi",
-        unicode: "Ξ",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Xi",
-        reference_strokes: ST_XI_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Pi",
-        unicode: "Π",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Pi",
-        reference_strokes: ST_PI_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Sigma",
-        unicode: "Σ",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Sigma",
-        reference_strokes: ST_SIGMA_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Phi",
-        unicode: "Φ",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Phi",
-        reference_strokes: ST_PHI_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Psi",
-        unicode: "Ψ",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Psi",
-        reference_strokes: ST_PSI_UPPER,
-    },
-    SymbolEntry {
-        typst_name: "Omega",
-        unicode: "Ω",
-        category: SymbolCategory::GreekUpper,
-        description: "Greek capital letter Omega",
-        reference_strokes: ST_OMEGA_UPPER,
-    },
-    // Arrows (12)
-    SymbolEntry {
-        typst_name: "arrow.r",
-        unicode: "→",
-        category: SymbolCategory::Arrow,
-        description: "Rightwards arrow",
-        reference_strokes: ST_ARROW_R,
-    },
-    SymbolEntry {
-        typst_name: "arrow.l",
-        unicode: "←",
-        category: SymbolCategory::Arrow,
-        description: "Leftwards arrow",
-        reference_strokes: ST_ARROW_L,
-    },
-    SymbolEntry {
-        typst_name: "arrow.t",
-        unicode: "↑",
-        category: SymbolCategory::Arrow,
-        description: "Upwards arrow",
-        reference_strokes: ST_ARROW_T,
-    },
-    SymbolEntry {
-        typst_name: "arrow.b",
-        unicode: "↓",
-        category: SymbolCategory::Arrow,
-        description: "Downwards arrow",
-        reference_strokes: ST_ARROW_B,
-    },
-    SymbolEntry {
-        typst_name: "arrow.l.r",
-        unicode: "↔",
-        category: SymbolCategory::Arrow,
-        description: "Left right arrow",
-        reference_strokes: ST_ARROW_LR,
-    },
-    SymbolEntry {
-        typst_name: "arrow.r.double",
-        unicode: "⇒",
-        category: SymbolCategory::Arrow,
-        description: "Rightwards double arrow implies",
-        reference_strokes: ST_ARROW_R_DOUBLE,
-    },
-    SymbolEntry {
-        typst_name: "arrow.l.double",
-        unicode: "⇐",
-        category: SymbolCategory::Arrow,
-        description: "Leftwards double arrow",
-        reference_strokes: ST_ARROW_L_DOUBLE,
-    },
-    SymbolEntry {
-        typst_name: "arrow.l.r.double",
-        unicode: "⇔",
-        category: SymbolCategory::Arrow,
-        description: "Left right double arrow iff",
-        reference_strokes: ST_ARROW_LR_DOUBLE,
-    },
-    SymbolEntry {
-        typst_name: "arrow.r.bar",
-        unicode: "↦",
-        category: SymbolCategory::Arrow,
-        description: "Rightwards arrow from bar mapsto",
-        reference_strokes: ST_ARROW_R_BAR,
-    },
-    SymbolEntry {
-        typst_name: "arrow.tr",
-        unicode: "↗",
-        category: SymbolCategory::Arrow,
-        description: "North east arrow",
-        reference_strokes: ST_ARROW_TR,
-    },
-    SymbolEntry {
-        typst_name: "arrow.br",
-        unicode: "↘",
-        category: SymbolCategory::Arrow,
-        description: "South east arrow",
-        reference_strokes: ST_ARROW_BR,
-    },
-    SymbolEntry {
-        typst_name: "arrow.r.hook",
-        unicode: "↪",
-        category: SymbolCategory::Arrow,
-        description: "Rightwards arrow with hook",
-        reference_strokes: ST_ARROW_R_HOOK,
-    },
-    // Operators (9)
-    SymbolEntry {
-        typst_name: "plus.minus",
-        unicode: "±",
-        category: SymbolCategory::Operator,
-        description: "Plus-minus sign",
-        reference_strokes: ST_PLUS_MINUS,
-    },
-    SymbolEntry {
-        typst_name: "minus.plus",
-        unicode: "∓",
-        category: SymbolCategory::Operator,
-        description: "Minus-plus sign",
-        reference_strokes: ST_MINUS_PLUS,
-    },
-    SymbolEntry {
-        typst_name: "times",
-        unicode: "×",
-        category: SymbolCategory::Operator,
-        description: "Multiplication cross sign",
-        reference_strokes: ST_TIMES,
-    },
-    SymbolEntry {
-        typst_name: "div",
-        unicode: "÷",
-        category: SymbolCategory::Operator,
-        description: "Division sign",
-        reference_strokes: ST_DIV,
-    },
-    SymbolEntry {
-        typst_name: "dot.op",
-        unicode: "⋅",
-        category: SymbolCategory::Operator,
-        description: "Dot multiplication operator",
-        reference_strokes: ST_DOT_OP,
-    },
-    SymbolEntry {
-        typst_name: "plus.circle",
-        unicode: "⊕",
-        category: SymbolCategory::Operator,
-        description: "Circled plus direct sum",
-        reference_strokes: ST_PLUS_CIRCLE,
-    },
-    SymbolEntry {
-        typst_name: "times.circle",
-        unicode: "⊗",
-        category: SymbolCategory::Operator,
-        description: "Circled times tensor product",
-        reference_strokes: ST_TIMES_CIRCLE,
-    },
-    SymbolEntry {
-        typst_name: "star.op",
-        unicode: "⋆",
-        category: SymbolCategory::Operator,
-        description: "Star operator",
-        reference_strokes: ST_STAR_OP,
-    },
-    SymbolEntry {
-        typst_name: "compose",
-        unicode: "∘",
-        category: SymbolCategory::Operator,
-        description: "Function composition ring operator",
-        reference_strokes: ST_COMPOSE,
-    },
-    // Relations (10)
-    SymbolEntry {
-        typst_name: "lt.eq",
-        unicode: "≤",
-        category: SymbolCategory::Relation,
-        description: "Less-than or equal to",
-        reference_strokes: ST_LT_EQ,
-    },
-    SymbolEntry {
-        typst_name: "gt.eq",
-        unicode: "≥",
-        category: SymbolCategory::Relation,
-        description: "Greater-than or equal to",
-        reference_strokes: ST_GT_EQ,
-    },
-    SymbolEntry {
-        typst_name: "eq.not",
-        unicode: "≠",
-        category: SymbolCategory::Relation,
-        description: "Not equal to",
-        reference_strokes: ST_EQ_NOT,
-    },
-    SymbolEntry {
-        typst_name: "approx",
-        unicode: "≈",
-        category: SymbolCategory::Relation,
-        description: "Almost equal to approximately",
-        reference_strokes: ST_APPROX,
-    },
-    SymbolEntry {
-        typst_name: "equiv",
-        unicode: "≡",
-        category: SymbolCategory::Relation,
-        description: "Identical to equivalent",
-        reference_strokes: ST_EQUIV,
-    },
-    SymbolEntry {
-        typst_name: "tilde.op",
-        unicode: "∼",
-        category: SymbolCategory::Relation,
-        description: "Tilde similarity operator",
-        reference_strokes: ST_TILDE_OP,
-    },
-    SymbolEntry {
-        typst_name: "tilde.equiv",
-        unicode: "≅",
-        category: SymbolCategory::Relation,
-        description: "Approximately equal congruent",
-        reference_strokes: ST_TILDE_EQ,
-    },
-    SymbolEntry {
-        typst_name: "prop",
-        unicode: "∝",
-        category: SymbolCategory::Relation,
-        description: "Proportional to",
-        reference_strokes: ST_PROP,
-    },
-    SymbolEntry {
-        typst_name: "prec",
-        unicode: "≺",
-        category: SymbolCategory::Relation,
-        description: "Precedes",
-        reference_strokes: ST_PREC,
-    },
-    SymbolEntry {
-        typst_name: "succ",
-        unicode: "≻",
-        category: SymbolCategory::Relation,
-        description: "Succeeds",
-        reference_strokes: ST_SUCC,
-    },
-    // Logic (9)
-    SymbolEntry {
-        typst_name: "forall",
-        unicode: "∀",
-        category: SymbolCategory::Logic,
-        description: "For all universal quantifier",
-        reference_strokes: ST_FORALL,
-    },
-    SymbolEntry {
-        typst_name: "exists",
-        unicode: "∃",
-        category: SymbolCategory::Logic,
-        description: "There exists existential quantifier",
-        reference_strokes: ST_EXISTS,
-    },
-    SymbolEntry {
-        typst_name: "and",
-        unicode: "∧",
-        category: SymbolCategory::Logic,
-        description: "Logical and conjunction",
-        reference_strokes: ST_AND,
-    },
-    SymbolEntry {
-        typst_name: "or",
-        unicode: "∨",
-        category: SymbolCategory::Logic,
-        description: "Logical or disjunction",
-        reference_strokes: ST_OR,
-    },
-    SymbolEntry {
-        typst_name: "not",
-        unicode: "¬",
-        category: SymbolCategory::Logic,
-        description: "Logical not negation",
-        reference_strokes: ST_NOT,
-    },
-    SymbolEntry {
-        typst_name: "tack.r",
-        unicode: "⊢",
-        category: SymbolCategory::Logic,
-        description: "Right tack proves turnstile",
-        reference_strokes: ST_TACK_R,
-    },
-    SymbolEntry {
-        typst_name: "models",
-        unicode: "⊨",
-        category: SymbolCategory::Logic,
-        description: "Models semantic entailment",
-        reference_strokes: ST_MODELS,
-    },
-    SymbolEntry {
-        typst_name: "bot",
-        unicode: "⊥",
-        category: SymbolCategory::Logic,
-        description: "Bottom falsum contradiction",
-        reference_strokes: ST_BOT,
-    },
-    SymbolEntry {
-        typst_name: "top",
-        unicode: "⊤",
-        category: SymbolCategory::Logic,
-        description: "Top verum tautology",
-        reference_strokes: ST_TOP,
-    },
-    // Sets (8)
-    SymbolEntry {
-        typst_name: "in",
-        unicode: "∈",
-        category: SymbolCategory::Set,
-        description: "Element of set membership",
-        reference_strokes: ST_IN,
-    },
-    SymbolEntry {
-        typst_name: "in.not",
-        unicode: "∉",
-        category: SymbolCategory::Set,
-        description: "Not an element of",
-        reference_strokes: ST_IN_NOT,
-    },
-    SymbolEntry {
-        typst_name: "subset",
-        unicode: "⊂",
-        category: SymbolCategory::Set,
-        description: "Strict subset of",
-        reference_strokes: ST_SUBSET,
-    },
-    SymbolEntry {
-        typst_name: "subset.eq",
-        unicode: "⊆",
-        category: SymbolCategory::Set,
-        description: "Subset of or equal to",
-        reference_strokes: ST_SUBSET_EQ,
-    },
-    SymbolEntry {
-        typst_name: "supset",
-        unicode: "⊃",
-        category: SymbolCategory::Set,
-        description: "Superset of",
-        reference_strokes: ST_SUPSET,
-    },
-    SymbolEntry {
-        typst_name: "union",
-        unicode: "∪",
-        category: SymbolCategory::Set,
-        description: "Set union cup",
-        reference_strokes: ST_UNION,
-    },
-    SymbolEntry {
-        typst_name: "sect",
-        unicode: "∩",
-        category: SymbolCategory::Set,
-        description: "Set intersection cap",
-        reference_strokes: ST_SECT,
-    },
-    SymbolEntry {
-        typst_name: "emptyset",
-        unicode: "∅",
-        category: SymbolCategory::Set,
-        description: "Empty set",
-        reference_strokes: ST_EMPTYSET,
-    },
-    // Calculus (8)
-    SymbolEntry {
-        typst_name: "integral",
-        unicode: "∫",
-        category: SymbolCategory::Calculus,
-        description: "Integral",
-        reference_strokes: ST_INTEGRAL,
-    },
-    SymbolEntry {
-        typst_name: "integral.cont",
-        unicode: "∮",
-        category: SymbolCategory::Calculus,
-        description: "Contour integral",
-        reference_strokes: ST_INTEGRAL_CONT,
-    },
-    SymbolEntry {
-        typst_name: "sum",
-        unicode: "∑",
-        category: SymbolCategory::Calculus,
-        description: "N-ary summation",
-        reference_strokes: ST_SUM,
-    },
-    SymbolEntry {
-        typst_name: "product",
-        unicode: "∏",
-        category: SymbolCategory::Calculus,
-        description: "N-ary product",
-        reference_strokes: ST_PRODUCT,
-    },
-    SymbolEntry {
-        typst_name: "partial",
-        unicode: "∂",
-        category: SymbolCategory::Calculus,
-        description: "Partial differential",
-        reference_strokes: ST_PARTIAL,
-    },
-    SymbolEntry {
-        typst_name: "nabla",
-        unicode: "∇",
-        category: SymbolCategory::Calculus,
-        description: "Nabla gradient del operator",
-        reference_strokes: ST_NABLA,
-    },
-    SymbolEntry {
-        typst_name: "infinity",
-        unicode: "∞",
-        category: SymbolCategory::Calculus,
-        description: "Infinity",
-        reference_strokes: ST_INFINITY,
-    },
-    SymbolEntry {
-        typst_name: "sqrt",
-        unicode: "√",
-        category: SymbolCategory::Calculus,
-        description: "Square root radical",
-        reference_strokes: ST_SQRT,
-    },
-    // Delimiters (4)
-    SymbolEntry {
-        typst_name: "angle.l",
-        unicode: "⟨",
-        category: SymbolCategory::Delimiter,
-        description: "Left angle bracket",
-        reference_strokes: ST_ANGLE_L,
-    },
-    SymbolEntry {
-        typst_name: "angle.r",
-        unicode: "⟩",
-        category: SymbolCategory::Delimiter,
-        description: "Right angle bracket",
-        reference_strokes: ST_ANGLE_R,
-    },
-    SymbolEntry {
-        typst_name: "floor.l",
-        unicode: "⌊",
-        category: SymbolCategory::Delimiter,
-        description: "Left floor bracket",
-        reference_strokes: ST_FLOOR_L,
-    },
-    SymbolEntry {
-        typst_name: "ceil.l",
-        unicode: "⌈",
-        category: SymbolCategory::Delimiter,
-        description: "Left ceiling bracket",
-        reference_strokes: ST_CEIL_L,
-    },
-    // Geometry (3 stroke-calibrated + 18 extended)
-    SymbolEntry {
-        typst_name: "angle",
-        unicode: "∠",
-        category: SymbolCategory::Geometry,
-        description: "Geometric angle",
-        reference_strokes: ST_ANGLE,
-    },
-    SymbolEntry {
-        typst_name: "perp",
-        unicode: "⟂",
-        category: SymbolCategory::Geometry,
-        description: "Perpendicular orthogonal",
-        reference_strokes: ST_PERP,
-    },
-    SymbolEntry {
-        typst_name: "parallel",
-        unicode: "∥",
-        category: SymbolCategory::Geometry,
-        description: "Parallel to norm",
-        reference_strokes: ST_PARALLEL,
-    },
-    // Misc (7 stroke-calibrated + 32 extended)
-    SymbolEntry {
-        typst_name: "degree",
-        unicode: "°",
-        category: SymbolCategory::Misc,
-        description: "Degree sign",
-        reference_strokes: ST_DEGREE,
-    },
-    SymbolEntry {
-        typst_name: "dots.h",
-        unicode: "…",
-        category: SymbolCategory::Misc,
-        description: "Horizontal ellipsis dots",
-        reference_strokes: ST_DOTS_H,
-    },
-    SymbolEntry {
-        typst_name: "dots.v",
-        unicode: "⋮",
-        category: SymbolCategory::Misc,
-        description: "Vertical ellipsis dots",
-        reference_strokes: ST_DOTS_V,
-    },
-    SymbolEntry {
-        typst_name: "therefore",
-        unicode: "∴",
-        category: SymbolCategory::Misc,
-        description: "Therefore three dots",
-        reference_strokes: ST_THEREFORE,
-    },
-    SymbolEntry {
-        typst_name: "because",
-        unicode: "∵",
-        category: SymbolCategory::Misc,
-        description: "Because three dots",
-        reference_strokes: ST_BECAUSE,
-    },
-    SymbolEntry {
-        typst_name: "qed",
-        unicode: "∎",
-        category: SymbolCategory::Misc,
-        description: "End of proof tombstone",
-        reference_strokes: ST_QED,
-    },
-    SymbolEntry {
-        typst_name: "planck.reduce",
-        unicode: "ℏ",
-        category: SymbolCategory::Misc,
-        description: "Reduced Planck constant h-bar",
-        reference_strokes: ST_PLANCK,
-    },
-    // -----------------------------------------------------------------------
-    // Extended Greek (25)
-    // -----------------------------------------------------------------------
-    sym(
-        "omicron",
-        "ο",
-        SymbolCategory::GreekLower,
-        "Greek small letter omicron",
-    ),
-    sym(
-        "epsilon.alt",
-        "ε",
-        SymbolCategory::GreekLower,
-        "Greek small letter varepsilon",
-    ),
-    sym(
-        "theta.alt",
-        "ϑ",
-        SymbolCategory::GreekLower,
-        "Greek theta symbol vartheta",
-    ),
-    sym(
-        "kappa.alt",
-        "ϰ",
-        SymbolCategory::GreekLower,
-        "Greek kappa symbol varkappa",
-    ),
-    sym(
-        "phi.alt",
-        "φ",
-        SymbolCategory::GreekLower,
-        "Greek small letter varphi",
-    ),
-    sym(
-        "pi.alt",
-        "ϖ",
-        SymbolCategory::GreekLower,
-        "Greek pi symbol varpi",
-    ),
-    sym(
-        "rho.alt",
-        "ϱ",
-        SymbolCategory::GreekLower,
-        "Greek rho symbol varrho",
-    ),
-    sym(
-        "sigma.alt",
-        "ς",
-        SymbolCategory::GreekLower,
-        "Greek small letter final sigma",
-    ),
-    sym(
-        "beta.alt",
-        "ϐ",
-        SymbolCategory::GreekLower,
-        "Greek beta symbol varbeta",
-    ),
-    sym(
-        "digamma",
-        "ϝ",
-        SymbolCategory::GreekLower,
-        "Greek small letter digamma",
-    ),
-    sym("kai", "ϗ", SymbolCategory::GreekLower, "Greek kai symbol"),
-    sym(
-        "Alpha",
-        "Α",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Alpha",
-    ),
-    sym(
-        "Beta",
-        "Β",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Beta",
-    ),
-    sym(
-        "Epsilon",
-        "Ε",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Epsilon",
-    ),
-    sym(
-        "Zeta",
-        "Ζ",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Zeta",
-    ),
-    sym(
-        "Eta",
-        "Η",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Eta",
-    ),
-    sym(
-        "Iota",
-        "Ι",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Iota",
-    ),
-    sym(
-        "Kappa",
-        "Κ",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Kappa",
-    ),
-    sym(
-        "Mu",
-        "Μ",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Mu",
-    ),
-    sym(
-        "Nu",
-        "Ν",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Nu",
-    ),
-    sym(
-        "Omicron",
-        "Ο",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Omicron",
-    ),
-    sym(
-        "Rho",
-        "Ρ",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Rho",
-    ),
-    sym(
-        "Tau",
-        "Τ",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Tau",
-    ),
-    sym(
-        "Upsilon",
-        "Υ",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Upsilon",
-    ),
-    sym(
-        "Chi",
-        "Χ",
-        SymbolCategory::GreekUpper,
-        "Greek capital letter Chi",
-    ),
-    // -----------------------------------------------------------------------
-    // Extended Operators (27)
-    // -----------------------------------------------------------------------
-    sym("plus", "+", SymbolCategory::Operator, "Plus sign"),
-    sym("minus", "−", SymbolCategory::Operator, "Minus sign"),
-    sym(
-        "ast.op",
-        "∗",
-        SymbolCategory::Operator,
-        "Asterisk convolution operator",
-    ),
-    sym("dot.c", "·", SymbolCategory::Operator, "Middle dot"),
-    sym("bullet", "•", SymbolCategory::Operator, "Bullet operator"),
-    sym(
-        "dot.circle",
-        "⊙",
-        SymbolCategory::Operator,
-        "Circled dot Hadamard product",
-    ),
-    sym(
-        "minus.circle",
-        "⊖",
-        SymbolCategory::Operator,
-        "Circled minus",
-    ),
-    sym(
-        "div.circle",
-        "⊘",
-        SymbolCategory::Operator,
-        "Circled division slash",
-    ),
-    sym("eq.circle", "⊜", SymbolCategory::Operator, "Circled equals"),
-    sym("plus.square", "⊞", SymbolCategory::Operator, "Squared plus"),
-    sym(
-        "minus.square",
-        "⊟",
-        SymbolCategory::Operator,
-        "Squared minus",
-    ),
-    sym(
-        "times.square",
-        "⊠",
-        SymbolCategory::Operator,
-        "Squared times",
-    ),
-    sym(
-        "dot.square",
-        "⊡",
-        SymbolCategory::Operator,
-        "Squared dot operator",
-    ),
-    sym(
-        "times.l",
-        "⋉",
-        SymbolCategory::Operator,
-        "Left normal factor semidirect product",
-    ),
-    sym(
-        "times.r",
-        "⋊",
-        SymbolCategory::Operator,
-        "Right normal factor semidirect product",
-    ),
-    sym(
-        "times.three.l",
-        "⋋",
-        SymbolCategory::Operator,
-        "Left semidirect product",
-    ),
-    sym(
-        "times.three.r",
-        "⋌",
-        SymbolCategory::Operator,
-        "Right semidirect product",
-    ),
-    sym("wreath", "≀", SymbolCategory::Operator, "Wreath product"),
-    sym(
-        "diamond.op",
-        "⋄",
-        SymbolCategory::Operator,
-        "Diamond operator",
-    ),
-    sym("plus.dot", "∔", SymbolCategory::Operator, "Dot plus"),
-    sym("minus.dot", "∸", SymbolCategory::Operator, "Dot minus"),
-    sym("dagger", "†", SymbolCategory::Operator, "Dagger adjoint"),
-    sym(
-        "dagger.double",
-        "‡",
-        SymbolCategory::Operator,
-        "Double dagger",
-    ),
-    sym("div.slash", "∕", SymbolCategory::Operator, "Division slash"),
-    sym(
-        "without",
-        "∖",
-        SymbolCategory::Operator,
-        "Set minus backslash",
-    ),
-    sym("xor", "⊻", SymbolCategory::Operator, "Logical exclusive or"),
-    sym(
-        "interleave",
-        "⫴",
-        SymbolCategory::Operator,
-        "Triple vertical bar binary relation",
-    ),
-    // -----------------------------------------------------------------------
-    // Extended Relations (30)
-    // -----------------------------------------------------------------------
-    sym(
-        "lt.eq.slant",
-        "⩽",
-        SymbolCategory::Relation,
-        "Less-than or slanted equal to",
-    ),
-    sym(
-        "gt.eq.slant",
-        "⩾",
-        SymbolCategory::Relation,
-        "Greater-than or slanted equal to",
-    ),
-    sym("lt.double", "≪", SymbolCategory::Relation, "Much less-than"),
-    sym(
-        "gt.double",
-        "≫",
-        SymbolCategory::Relation,
-        "Much greater-than",
-    ),
-    sym(
-        "lt.triple",
-        "⋘",
-        SymbolCategory::Relation,
-        "Very much less-than",
-    ),
-    sym(
-        "gt.triple",
-        "⋙",
-        SymbolCategory::Relation,
-        "Very much greater-than",
-    ),
-    sym("lt.not", "≮", SymbolCategory::Relation, "Not less-than"),
-    sym("gt.not", "≯", SymbolCategory::Relation, "Not greater-than"),
-    sym(
-        "lt.eq.not",
-        "≰",
-        SymbolCategory::Relation,
-        "Neither less-than nor equal to",
-    ),
-    sym(
-        "gt.eq.not",
-        "≱",
-        SymbolCategory::Relation,
-        "Neither greater-than nor equal to",
-    ),
-    sym(
-        "approx.not",
-        "≉",
-        SymbolCategory::Relation,
-        "Not almost equal to",
-    ),
-    sym(
-        "equiv.not",
-        "≢",
-        SymbolCategory::Relation,
-        "Not identical to",
-    ),
-    sym(
-        "tilde.eq",
-        "≃",
-        SymbolCategory::Relation,
-        "Asymptotically equal to",
-    ),
-    sym(
-        "tilde.eq.not",
-        "≄",
-        SymbolCategory::Relation,
-        "Not asymptotically equal to",
-    ),
-    sym(
-        "tilde.equiv.not",
-        "≇",
-        SymbolCategory::Relation,
-        "Neither approximately nor actually equal",
-    ),
-    sym(
-        "eq.def",
-        "≝",
-        SymbolCategory::Relation,
-        "Equal to by definition",
-    ),
-    sym(
-        "eq.delta",
-        "≜",
-        SymbolCategory::Relation,
-        "Delta equal to defined as",
-    ),
-    sym(
-        "eq.quest",
-        "≟",
-        SymbolCategory::Relation,
-        "Questioned equal to",
-    ),
-    sym("eq.colon", "≕", SymbolCategory::Relation, "Equals colon"),
-    sym(
-        "colon.eq",
-        "≔",
-        SymbolCategory::Relation,
-        "Colon equals definition",
-    ),
-    sym(
-        "prec.eq",
-        "≼",
-        SymbolCategory::Relation,
-        "Precedes or equal to",
-    ),
-    sym(
-        "succ.eq",
-        "≽",
-        SymbolCategory::Relation,
-        "Succeeds or equal to",
-    ),
-    sym(
-        "prec.not",
-        "⊀",
-        SymbolCategory::Relation,
-        "Does not precede",
-    ),
-    sym(
-        "succ.not",
-        "⊁",
-        SymbolCategory::Relation,
-        "Does not succeed",
-    ),
-    sym(
-        "asymp",
-        "≍",
-        SymbolCategory::Relation,
-        "Equivalent to asymptotic",
-    ),
-    sym(
-        "divides",
-        "∣",
-        SymbolCategory::Relation,
-        "Divides vertical bar",
-    ),
-    sym(
-        "divides.not",
-        "∤",
-        SymbolCategory::Relation,
-        "Does not divide",
-    ),
-    sym(
-        "bowtie",
-        "⋈",
-        SymbolCategory::Relation,
-        "Bowtie natural join",
-    ),
-    sym("smile", "⌣", SymbolCategory::Relation, "Smile curve"),
-    sym("frown", "⌢", SymbolCategory::Relation, "Frown curve"),
-    // -----------------------------------------------------------------------
-    // Extended Arrows (24)
-    // -----------------------------------------------------------------------
-    sym("arrow.t.b", "↕", SymbolCategory::Arrow, "Up down arrow"),
-    sym(
-        "arrow.t.double",
-        "⇑",
-        SymbolCategory::Arrow,
-        "Upwards double arrow",
-    ),
-    sym(
-        "arrow.b.double",
-        "⇓",
-        SymbolCategory::Arrow,
-        "Downwards double arrow",
-    ),
-    sym(
-        "arrow.t.b.double",
-        "⇕",
-        SymbolCategory::Arrow,
-        "Up down double arrow",
-    ),
-    sym("arrow.tl", "↖", SymbolCategory::Arrow, "North west arrow"),
-    sym("arrow.bl", "↙", SymbolCategory::Arrow, "South west arrow"),
-    sym(
-        "arrow.r.long",
-        "⟶",
-        SymbolCategory::Arrow,
-        "Long rightwards arrow",
-    ),
-    sym(
-        "arrow.l.long",
-        "⟵",
-        SymbolCategory::Arrow,
-        "Long leftwards arrow",
-    ),
-    sym(
-        "arrow.l.r.long",
-        "⟷",
-        SymbolCategory::Arrow,
-        "Long left right arrow",
-    ),
-    sym(
-        "arrow.r.double.long",
-        "⟹",
-        SymbolCategory::Arrow,
-        "Long rightwards double arrow",
-    ),
-    sym(
-        "arrow.l.double.long",
-        "⟸",
-        SymbolCategory::Arrow,
-        "Long leftwards double arrow",
-    ),
-    sym(
-        "arrow.l.r.double.long",
-        "⟺",
-        SymbolCategory::Arrow,
-        "Long left right double arrow",
-    ),
-    sym(
-        "arrow.r.long.bar",
-        "⟼",
-        SymbolCategory::Arrow,
-        "Long rightwards arrow from bar",
-    ),
-    sym(
-        "arrow.l.hook",
-        "↩",
-        SymbolCategory::Arrow,
-        "Leftwards arrow with hook",
-    ),
-    sym(
-        "arrow.r.twohead",
-        "↠",
-        SymbolCategory::Arrow,
-        "Rightwards two headed arrow surjection",
-    ),
-    sym(
-        "arrow.r.tail",
-        "↣",
-        SymbolCategory::Arrow,
-        "Rightwards arrow with tail injection",
-    ),
-    sym(
-        "arrow.r.squiggly",
-        "⇝",
-        SymbolCategory::Arrow,
-        "Rightwards squiggle arrow",
-    ),
-    sym(
-        "arrow.r.dashed",
-        "⇢",
-        SymbolCategory::Arrow,
-        "Rightwards dashed arrow",
-    ),
-    sym(
-        "harpoon.rt",
-        "⇀",
-        SymbolCategory::Arrow,
-        "Rightwards harpoon with barb upwards",
-    ),
-    sym(
-        "harpoon.rb",
-        "⇁",
-        SymbolCategory::Arrow,
-        "Rightwards harpoon with barb downwards",
-    ),
-    sym(
-        "harpoon.lt",
-        "↼",
-        SymbolCategory::Arrow,
-        "Leftwards harpoon with barb upwards",
-    ),
-    sym(
-        "harpoon.lb",
-        "↽",
-        SymbolCategory::Arrow,
-        "Leftwards harpoon with barb downwards",
-    ),
-    sym(
-        "harpoons.rtlb",
-        "⇌",
-        SymbolCategory::Arrow,
-        "Rightwards harpoon over leftwards harpoon equilibrium",
-    ),
-    sym(
-        "arrows.rl",
-        "⇄",
-        SymbolCategory::Arrow,
-        "Rightwards arrow over leftwards arrow",
-    ),
-    // -----------------------------------------------------------------------
-    // Extended Sets & Logic (31)
-    // -----------------------------------------------------------------------
-    sym(
-        "exists.not",
-        "∄",
-        SymbolCategory::Logic,
-        "There does not exist",
-    ),
-    sym("and.big", "⋀", SymbolCategory::Logic, "N-ary logical and"),
-    sym("or.big", "⋁", SymbolCategory::Logic, "N-ary logical or"),
-    sym("tack.l", "⊣", SymbolCategory::Logic, "Left tack adjoint"),
-    sym("tack.r.not", "⊬", SymbolCategory::Logic, "Does not prove"),
-    sym(
-        "models.not",
-        "⊭",
-        SymbolCategory::Logic,
-        "Not true does not model",
-    ),
-    sym(
-        "tack.r.double",
-        "⊨",
-        SymbolCategory::Logic,
-        "Double right tack",
-    ),
-    sym(
-        "tack.l.double",
-        "⫤",
-        SymbolCategory::Logic,
-        "Double left tack",
-    ),
-    sym("in.rev", "∋", SymbolCategory::Set, "Contains as member"),
-    sym(
-        "in.rev.not",
-        "∌",
-        SymbolCategory::Set,
-        "Does not contain as member",
-    ),
-    sym("subset.not", "⊄", SymbolCategory::Set, "Not a subset of"),
-    sym(
-        "subset.eq.not",
-        "⊈",
-        SymbolCategory::Set,
-        "Neither a subset of nor equal to",
-    ),
-    sym(
-        "supset.eq",
-        "⊇",
-        SymbolCategory::Set,
-        "Superset of or equal to",
-    ),
-    sym("supset.not", "⊅", SymbolCategory::Set, "Not a superset of"),
-    sym(
-        "supset.eq.not",
-        "⊉",
-        SymbolCategory::Set,
-        "Neither a superset of nor equal to",
-    ),
-    sym("subset.sq", "⊏", SymbolCategory::Set, "Square image of"),
-    sym(
-        "subset.eq.sq",
-        "⊑",
-        SymbolCategory::Set,
-        "Square image of or equal to",
-    ),
-    sym("supset.sq", "⊐", SymbolCategory::Set, "Square original of"),
-    sym(
-        "supset.eq.sq",
-        "⊒",
-        SymbolCategory::Set,
-        "Square original of or equal to",
-    ),
-    sym("union.sq", "⊔", SymbolCategory::Set, "Square cup join"),
-    sym("sect.sq", "⊓", SymbolCategory::Set, "Square cap meet"),
-    sym("union.plus", "⊎", SymbolCategory::Set, "Multiset union"),
-    sym("union.big", "⋃", SymbolCategory::Set, "N-ary union"),
-    sym("sect.big", "⋂", SymbolCategory::Set, "N-ary intersection"),
-    sym("aleph", "ℵ", SymbolCategory::Set, "Aleph cardinal symbol"),
-    sym("beth", "ℶ", SymbolCategory::Set, "Beth cardinal symbol"),
-    sym(
-        "NN",
-        "ℕ",
-        SymbolCategory::Set,
-        "Natural numbers blackboard bold N",
-    ),
-    sym("ZZ", "ℤ", SymbolCategory::Set, "Integers blackboard bold Z"),
-    sym(
-        "QQ",
-        "ℚ",
-        SymbolCategory::Set,
-        "Rational numbers blackboard bold Q",
-    ),
-    sym(
-        "RR",
-        "ℝ",
-        SymbolCategory::Set,
-        "Real numbers blackboard bold R",
-    ),
-    sym(
-        "CC",
-        "ℂ",
-        SymbolCategory::Set,
-        "Complex numbers blackboard bold C",
-    ),
-    // -----------------------------------------------------------------------
-    // Extended Delimiters (19)
-    // -----------------------------------------------------------------------
-    sym(
-        "floor.r",
-        "⌋",
-        SymbolCategory::Delimiter,
-        "Right floor bracket",
-    ),
-    sym(
-        "ceil.r",
-        "⌉",
-        SymbolCategory::Delimiter,
-        "Right ceiling bracket",
-    ),
-    sym(
-        "angle.l.double",
-        "⟪",
-        SymbolCategory::Delimiter,
-        "Mathematical left double angle bracket",
-    ),
-    sym(
-        "angle.r.double",
-        "⟫",
-        SymbolCategory::Delimiter,
-        "Mathematical right double angle bracket",
-    ),
-    sym(
-        "bracket.l.double",
-        "⟦",
-        SymbolCategory::Delimiter,
-        "Mathematical left white square bracket",
-    ),
-    sym(
-        "bracket.r.double",
-        "⟧",
-        SymbolCategory::Delimiter,
-        "Mathematical right white square bracket",
-    ),
-    sym(
-        "brace.l.double",
-        "⦃",
-        SymbolCategory::Delimiter,
-        "Left white curly bracket",
-    ),
-    sym(
-        "brace.r.double",
-        "⦄",
-        SymbolCategory::Delimiter,
-        "Right white curly bracket",
-    ),
-    sym(
-        "paren.l.double",
-        "⦅",
-        SymbolCategory::Delimiter,
-        "Left white parenthesis",
-    ),
-    sym(
-        "paren.r.double",
-        "⦆",
-        SymbolCategory::Delimiter,
-        "Right white parenthesis",
-    ),
-    sym(
-        "bar.v",
-        "|",
-        SymbolCategory::Delimiter,
-        "Vertical bar delimiter",
-    ),
-    sym(
-        "bar.v.double",
-        "‖",
-        SymbolCategory::Delimiter,
-        "Double vertical line norm delimiter",
-    ),
-    sym(
-        "bar.v.triple",
-        "⦀",
-        SymbolCategory::Delimiter,
-        "Triple vertical bar delimiter",
-    ),
-    sym(
-        "shell.l",
-        "〔",
-        SymbolCategory::Delimiter,
-        "Left tortoise shell bracket",
-    ),
-    sym(
-        "shell.r",
-        "〕",
-        SymbolCategory::Delimiter,
-        "Right tortoise shell bracket",
-    ),
-    sym(
-        "corner.tl",
-        "⌜",
-        SymbolCategory::Delimiter,
-        "Top left corner Quine quote",
-    ),
-    sym(
-        "corner.tr",
-        "⌝",
-        SymbolCategory::Delimiter,
-        "Top right corner Quine quote",
-    ),
-    sym(
-        "corner.bl",
-        "⌞",
-        SymbolCategory::Delimiter,
-        "Bottom left corner",
-    ),
-    sym(
-        "corner.br",
-        "⌟",
-        SymbolCategory::Delimiter,
-        "Bottom right corner",
-    ),
-    // -----------------------------------------------------------------------
-    // Extended Calculus (17)
-    // -----------------------------------------------------------------------
-    sym(
-        "integral.double",
-        "∬",
-        SymbolCategory::Calculus,
-        "Double integral",
-    ),
-    sym(
-        "integral.triple",
-        "∭",
-        SymbolCategory::Calculus,
-        "Triple integral",
-    ),
-    sym(
-        "integral.quad",
-        "⨌",
-        SymbolCategory::Calculus,
-        "Quadruple integral",
-    ),
-    sym(
-        "integral.surf",
-        "∯",
-        SymbolCategory::Calculus,
-        "Surface integral",
-    ),
-    sym(
-        "integral.vol",
-        "∰",
-        SymbolCategory::Calculus,
-        "Volume integral",
-    ),
-    sym(
-        "integral.cw",
-        "∱",
-        SymbolCategory::Calculus,
-        "Clockwise integral",
-    ),
-    sym(
-        "integral.ccw",
-        "⨑",
-        SymbolCategory::Calculus,
-        "Anticlockwise integration",
-    ),
-    sym(
-        "product.co",
-        "∐",
-        SymbolCategory::Calculus,
-        "N-ary coproduct",
-    ),
-    sym("root.three", "∛", SymbolCategory::Calculus, "Cube root"),
-    sym("root.four", "∜", SymbolCategory::Calculus, "Fourth root"),
-    sym(
-        "laplace",
-        "∆",
-        SymbolCategory::Calculus,
-        "Laplace increment operator",
-    ),
-    sym(
-        "prime",
-        "′",
-        SymbolCategory::Calculus,
-        "Prime first derivative",
-    ),
-    sym(
-        "prime.double",
-        "″",
-        SymbolCategory::Calculus,
-        "Double prime second derivative",
-    ),
-    sym(
-        "prime.triple",
-        "‴",
-        SymbolCategory::Calculus,
-        "Triple prime third derivative",
-    ),
-    sym(
-        "plus.circle.big",
-        "⨁",
-        SymbolCategory::Calculus,
-        "N-ary circled plus direct sum",
-    ),
-    sym(
-        "times.circle.big",
-        "⨂",
-        SymbolCategory::Calculus,
-        "N-ary circled times tensor product",
-    ),
-    sym(
-        "dot.circle.big",
-        "⨀",
-        SymbolCategory::Calculus,
-        "N-ary circled dot operator",
-    ),
-    // -----------------------------------------------------------------------
-    // Extended Geometry (18)
-    // -----------------------------------------------------------------------
-    sym("angle.acute", "⦟", SymbolCategory::Geometry, "Acute angle"),
-    sym("angle.arc", "∡", SymbolCategory::Geometry, "Measured angle"),
-    sym("angle.right", "∟", SymbolCategory::Geometry, "Right angle"),
-    sym(
-        "angle.spheric",
-        "∢",
-        SymbolCategory::Geometry,
-        "Spherical angle",
-    ),
-    sym(
-        "parallel.not",
-        "∦",
-        SymbolCategory::Geometry,
-        "Not parallel to",
-    ),
-    sym(
-        "triangle.t",
-        "△",
-        SymbolCategory::Geometry,
-        "White up-pointing triangle",
-    ),
-    sym(
-        "triangle.b",
-        "▽",
-        SymbolCategory::Geometry,
-        "White down-pointing triangle",
-    ),
-    sym(
-        "triangle.l",
-        "◁",
-        SymbolCategory::Geometry,
-        "White left-pointing triangle",
-    ),
-    sym(
-        "triangle.r",
-        "▷",
-        SymbolCategory::Geometry,
-        "White right-pointing triangle",
-    ),
-    sym(
-        "triangle.filled.t",
-        "▲",
-        SymbolCategory::Geometry,
-        "Black up-pointing triangle",
-    ),
-    sym(
-        "square.stroked",
-        "□",
-        SymbolCategory::Geometry,
-        "White square d'Alembertian",
-    ),
-    sym(
-        "square.filled",
-        "■",
-        SymbolCategory::Geometry,
-        "Black square",
-    ),
-    sym(
-        "circle.stroked",
-        "○",
-        SymbolCategory::Geometry,
-        "White circle",
-    ),
-    sym(
-        "circle.filled",
-        "●",
-        SymbolCategory::Geometry,
-        "Black circle",
-    ),
-    sym(
-        "diamond.stroked",
-        "◇",
-        SymbolCategory::Geometry,
-        "White diamond",
-    ),
-    sym(
-        "lozenge",
-        "◊",
-        SymbolCategory::Geometry,
-        "Lozenge modal possibility",
-    ),
-    sym(
-        "pentagon.stroked",
-        "⬠",
-        SymbolCategory::Geometry,
-        "White pentagon",
-    ),
-    sym(
-        "hexagon.stroked",
-        "⬡",
-        SymbolCategory::Geometry,
-        "White hexagon",
-    ),
-    // -----------------------------------------------------------------------
-    // Accents & Diacritics (14)
-    // -----------------------------------------------------------------------
-    sym("hat", "^", SymbolCategory::Accent, "Circumflex hat accent"),
-    sym("tilde", "~", SymbolCategory::Accent, "Tilde accent"),
-    sym("macron", "¯", SymbolCategory::Accent, "Macron bar accent"),
-    sym("breve", "˘", SymbolCategory::Accent, "Breve accent"),
-    sym("caron", "ˇ", SymbolCategory::Accent, "Caron hacek accent"),
-    sym("acute", "´", SymbolCategory::Accent, "Acute accent"),
-    sym(
-        "acute.double",
-        "˝",
-        SymbolCategory::Accent,
-        "Double acute accent",
-    ),
-    sym("grave", "`", SymbolCategory::Accent, "Grave accent"),
-    sym(
-        "diaer",
-        "¨",
-        SymbolCategory::Accent,
-        "Diaeresis umlaut accent",
-    ),
-    sym("dot", "˙", SymbolCategory::Accent, "Dot above accent"),
-    sym(
-        "dot.double",
-        "̈",
-        SymbolCategory::Accent,
-        "Double dot above combining accent",
-    ),
-    sym("ring", "˚", SymbolCategory::Accent, "Ring above accent"),
-    sym("cedilla", "¸", SymbolCategory::Accent, "Cedilla diacritic"),
-    sym("ogonek", "˛", SymbolCategory::Accent, "Ogonek diacritic"),
-    // -----------------------------------------------------------------------
-    // Extended Misc (32)
-    // -----------------------------------------------------------------------
-    sym(
-        "dots.c",
-        "⋯",
-        SymbolCategory::Misc,
-        "Midline horizontal ellipsis",
-    ),
-    sym(
-        "dots.down",
-        "⋱",
-        SymbolCategory::Misc,
-        "Down right diagonal ellipsis",
-    ),
-    sym(
-        "dots.up",
-        "⋰",
-        SymbolCategory::Misc,
-        "Up right diagonal ellipsis",
-    ),
-    sym("planck", "ℎ", SymbolCategory::Misc, "Planck constant h"),
-    sym("ell", "ℓ", SymbolCategory::Misc, "Script small letter ell"),
-    sym(
-        "Re",
-        "ℜ",
-        SymbolCategory::Misc,
-        "Black-letter capital R real part",
-    ),
-    sym(
-        "Im",
-        "ℑ",
-        SymbolCategory::Misc,
-        "Black-letter capital I imaginary part",
-    ),
-    sym(
-        "wp",
-        "℘",
-        SymbolCategory::Misc,
-        "Weierstrass elliptic function p",
-    ),
-    sym("angstrom", "Å", SymbolCategory::Misc, "Angstrom sign"),
-    sym(
-        "ohm.inv",
-        "℧",
-        SymbolCategory::Misc,
-        "Inverted ohm sign mho",
-    ),
-    sym(
-        "kelvin",
-        "K",
-        SymbolCategory::Misc,
-        "Kelvin temperature sign",
-    ),
-    sym("celsius", "℃", SymbolCategory::Misc, "Degree Celsius"),
-    sym("fahrenheit", "℉", SymbolCategory::Misc, "Degree Fahrenheit"),
-    sym("section", "§", SymbolCategory::Misc, "Section sign"),
-    sym(
-        "pilcrow",
-        "¶",
-        SymbolCategory::Misc,
-        "Pilcrow paragraph sign",
-    ),
-    sym("copyright", "©", SymbolCategory::Misc, "Copyright sign"),
-    sym(
-        "registered",
-        "®",
-        SymbolCategory::Misc,
-        "Registered trade mark sign",
-    ),
-    sym("trademark", "™", SymbolCategory::Misc, "Trade mark sign"),
-    sym("checkmark", "✓", SymbolCategory::Misc, "Check mark"),
-    sym(
-        "crossmark",
-        "✗",
-        SymbolCategory::Misc,
-        "Ballot X cross mark",
-    ),
-    sym("maltese", "✠", SymbolCategory::Misc, "Maltese cross"),
-    sym("star.filled", "★", SymbolCategory::Misc, "Black star"),
-    sym("star.stroked", "☆", SymbolCategory::Misc, "White star"),
-    sym(
-        "suit.spade.filled",
-        "♠",
-        SymbolCategory::Misc,
-        "Black spade suit",
-    ),
-    sym(
-        "suit.heart.filled",
-        "♥",
-        SymbolCategory::Misc,
-        "Black heart suit",
-    ),
-    sym(
-        "suit.diamond.filled",
-        "♦",
-        SymbolCategory::Misc,
-        "Black diamond suit",
-    ),
-    sym(
-        "suit.club.filled",
-        "♣",
-        SymbolCategory::Misc,
-        "Black club suit",
-    ),
-    sym(
-        "note.quarter",
-        "♩",
-        SymbolCategory::Misc,
-        "Musical quarter note",
-    ),
-    sym(
-        "note.eighth",
-        "♪",
-        SymbolCategory::Misc,
-        "Musical eighth note",
-    ),
-    sym("flat", "♭", SymbolCategory::Misc, "Music flat sign"),
-    sym("natural", "♮", SymbolCategory::Misc, "Music natural sign"),
-    sym("sharp", "♯", SymbolCategory::Misc, "Music sharp sign"),
-];
+fn classify_symbol_category(root_ident: &str) -> SymbolCategory {
+    if is_double_struck_ident(root_ident) {
+        return SymbolCategory::DoubleStruck;
+    }
+    match root_ident {
+        "wj" | "zwj" | "zwnj" | "zws" | "lrm" | "rlm" | "control" => SymbolCategory::Control,
+        "space" => SymbolCategory::Space,
+        "paren" | "brace" | "bracket" | "shell" | "bag" | "mustache" | "bar" | "fence"
+        | "chevron" | "ceil" | "floor" | "corner" => SymbolCategory::Delimiter,
+        "amp" | "ast" | "at" | "backslash" | "co" | "colon" | "comma" | "dagger" | "dash"
+        | "underscore" | "dot" | "excl" | "quest" | "interrobang" | "hash" | "hyph" | "numero"
+        | "percent" | "permille" | "permyriad" | "pilcrow" | "section" | "semi" | "slash"
+        | "dots" | "tilde" => SymbolCategory::Punctuation,
+        "acute" | "breve" | "caret" | "caron" | "hat" | "diaer" | "grave" | "macron" | "quote"
+        | "prime" | "ring" | "cedilla" | "ogonek" => SymbolCategory::Accent,
+        "plus" | "minus" | "div" | "times" | "ratio" => SymbolCategory::Arithmetic,
+        "eq" | "gt" | "lt" | "approx" | "prec" | "succ" | "equiv" | "smt" | "lat" | "prop"
+        | "original" | "image" | "asymp" => SymbolCategory::Relation,
+        "emptyset" | "nothing" | "without" | "complement" | "in" | "subset" | "supset"
+        | "union" | "inter" | "sect" => SymbolCategory::SetTheory,
+        "infinity" | "oo" | "diff" | "partial" | "gradient" | "nabla" | "sum" | "product"
+        | "integral" | "laplace" | "sqrt" | "root" => SymbolCategory::Calculus,
+        "forall" | "exists" | "top" | "bot" | "not" | "and" | "or" | "xor" | "models"
+        | "forces" | "therefore" | "because" | "qed" => SymbolCategory::Logic,
+        "mapsto" | "mapsfrom" | "compose" | "convolve" | "multimap" => {
+            SymbolCategory::FunctionAndCategory
+        }
+        "tiny" | "miny" => SymbolCategory::GameTheory,
+        "divides" => SymbolCategory::NumberTheory,
+        "wreath" => SymbolCategory::Algebra,
+        "angle" | "angzarr" | "parallel" | "perp" => SymbolCategory::Geometry,
+        "earth" | "jupiter" | "mars" | "mercury" | "neptune" | "saturn" | "sun" | "uranus"
+        | "venus" => SymbolCategory::Astronomical,
+        "afghani" | "baht" | "bitcoin" | "cedi" | "cent" | "currency" | "dollar" | "dong"
+        | "dorome" | "dram" | "euro" | "franc" | "guarani" | "hryvnia" | "kip" | "lari"
+        | "lira" | "manat" | "naira" | "pataca" | "peso" | "pound" | "riel" | "riyal" | "ruble"
+        | "rupee" | "shekel" | "som" | "taka" | "taman" | "tenge" | "togrog" | "won" | "yen"
+        | "yuan" => SymbolCategory::Currency,
+        "note" | "rest" | "natural" | "flat" | "sharp" => SymbolCategory::Music,
+        "bullet" | "circle" | "ellipse" | "triangle" | "square" | "rect" | "penta" | "hexa"
+        | "diamond" | "lozenge" | "parallelogram" | "star" => SymbolCategory::Shape,
+        "arrow" | "arrows" | "arrowhead" | "harpoon" | "harpoons" | "tack" => SymbolCategory::Arrow,
+        "alpha" | "beta" | "chi" | "delta" | "digamma" | "epsilon" | "eta" | "gamma" | "iota"
+        | "kappa" | "lambda" | "mu" | "nu" | "omega" | "omicron" | "phi" | "pi" | "psi" | "rho"
+        | "sigma" | "tau" | "theta" | "upsilon" | "xi" | "zeta" | "kai" | "Alpha" | "Beta"
+        | "Chi" | "Delta" | "Digamma" | "Epsilon" | "Eta" | "Gamma" | "Iota" | "Kappa"
+        | "Lambda" | "Mu" | "Nu" | "Omega" | "Omicron" | "Phi" | "Pi" | "Psi" | "Rho" | "Sigma"
+        | "Tau" | "Theta" | "Upsilon" | "Xi" | "Zeta" => SymbolCategory::Greek,
+        "sha" | "Sha" => SymbolCategory::Cyrillic,
+        "aleph" | "alef" | "beth" | "bet" | "gimel" | "gimmel" | "daleth" | "dalet" | "shin" => {
+            SymbolCategory::Hebrew
+        }
+        "die" | "errorbar" | "gender" | "keyboard" | "spacebar" => SymbolCategory::Miscellany,
+        _ => SymbolCategory::Misc,
+    }
+}
 
-/// Returns the full built-in Typst symbol catalog.
+fn is_double_struck_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_uppercase() && bytes[0] == bytes[1]
+}
+
+fn reference_strokes_for(typst_name: &str) -> &'static [&'static [(f32, f32)]] {
+    match typst_name {
+        "alpha" => ST_ALPHA,
+        "beta" => ST_BETA,
+        "gamma" => ST_GAMMA,
+        "delta" => ST_DELTA,
+        "epsilon" => ST_EPSILON,
+        "zeta" => ST_ZETA,
+        "eta" => ST_ETA,
+        "theta" => ST_THETA,
+        "iota" => ST_IOTA,
+        "kappa" => ST_KAPPA,
+        "lambda" => ST_LAMBDA,
+        "mu" => ST_MU,
+        "nu" => ST_NU,
+        "xi" => ST_XI,
+        "pi" => ST_PI,
+        "rho" => ST_RHO,
+        "sigma" => ST_SIGMA_LOWER,
+        "tau" => ST_TAU,
+        "upsilon" => ST_UPSILON,
+        "phi" => ST_PHI,
+        "chi" => ST_CHI,
+        "psi" => ST_PSI,
+        "omega" => ST_OMEGA_LOWER,
+        "Gamma" => ST_GAMMA_UPPER,
+        "Delta" => ST_DELTA_UPPER,
+        "Theta" => ST_THETA_UPPER,
+        "Lambda" => ST_LAMBDA_UPPER,
+        "Xi" => ST_XI_UPPER,
+        "Pi" => ST_PI_UPPER,
+        "Sigma" => ST_SIGMA_UPPER,
+        "Phi" => ST_PHI_UPPER,
+        "Psi" => ST_PSI_UPPER,
+        "Omega" => ST_OMEGA_UPPER,
+        "arrow.r" => ST_ARROW_R,
+        "arrow.l" => ST_ARROW_L,
+        "arrow.t" => ST_ARROW_T,
+        "arrow.b" => ST_ARROW_B,
+        "arrow.l.r" => ST_ARROW_LR,
+        "arrow.r.double" => ST_ARROW_R_DOUBLE,
+        "arrow.l.double" => ST_ARROW_L_DOUBLE,
+        "arrow.l.r.double" => ST_ARROW_LR_DOUBLE,
+        "arrow.r.bar" => ST_ARROW_R_BAR,
+        "arrow.tr" => ST_ARROW_TR,
+        "arrow.br" => ST_ARROW_BR,
+        "arrow.r.hook" => ST_ARROW_R_HOOK,
+        "plus.minus" => ST_PLUS_MINUS,
+        "minus.plus" => ST_MINUS_PLUS,
+        "times" => ST_TIMES,
+        "div" => ST_DIV,
+        "dot.op" => ST_DOT_OP,
+        "plus.o" => ST_PLUS_CIRCLE,
+        "times.o" => ST_TIMES_CIRCLE,
+        "star.op" => ST_STAR_OP,
+        "compose" => ST_COMPOSE,
+        "lt.eq" => ST_LT_EQ,
+        "gt.eq" => ST_GT_EQ,
+        "eq.not" => ST_EQ_NOT,
+        "approx" => ST_APPROX,
+        "equiv" => ST_EQUIV,
+        "tilde.op" => ST_TILDE_OP,
+        "tilde.equiv" => ST_TILDE_EQ,
+        "prop" => ST_PROP,
+        "prec" => ST_PREC,
+        "succ" => ST_SUCC,
+        "forall" => ST_FORALL,
+        "exists" => ST_EXISTS,
+        "and" => ST_AND,
+        "or" => ST_OR,
+        "not" => ST_NOT,
+        "tack.r" => ST_TACK_R,
+        "models" => ST_MODELS,
+        "bot" => ST_BOT,
+        "top" => ST_TOP,
+        "in" => ST_IN,
+        "in.not" => ST_IN_NOT,
+        "subset" => ST_SUBSET,
+        "subset.eq" => ST_SUBSET_EQ,
+        "supset" => ST_SUPSET,
+        "union" => ST_UNION,
+        "inter" => ST_SECT,
+        "emptyset" => ST_EMPTYSET,
+        "integral" => ST_INTEGRAL,
+        "integral.cont" => ST_INTEGRAL_CONT,
+        "sum" => ST_SUM,
+        "product" => ST_PRODUCT,
+        "partial" => ST_PARTIAL,
+        "nabla" => ST_NABLA,
+        "infinity" => ST_INFINITY,
+        "chevron.l" => ST_ANGLE_L,
+        "chevron.r" => ST_ANGLE_R,
+        "floor.l" => ST_FLOOR_L,
+        "ceil.l" => ST_CEIL_L,
+        "angle" => ST_ANGLE,
+        "perp" => ST_PERP,
+        "parallel" => ST_PARALLEL,
+        "degree" => ST_DEGREE,
+        "dots.h" => ST_DOTS_H,
+        "dots.v" => ST_DOTS_V,
+        "therefore" => ST_THEREFORE,
+        "because" => ST_BECAUSE,
+        "qed" => ST_QED,
+        "planck" => ST_PLANCK,
+        _ => &[],
+    }
+}
+
+fn curated_symbol_description(typst_name: &str) -> Option<&'static str> {
+    let desc = match typst_name {
+        // Control & Space
+        "wj" => "Word joiner (zero-width no-break)",
+        "zwj" => "Zero-width joiner",
+        "zwnj" => "Zero-width non-joiner",
+        "zws" => "Zero-width space (zwsp)",
+        "lrm" => "Left-to-right mark",
+        "rlm" => "Right-to-left mark",
+        "control.nul" => "Control picture NULL (NUL)",
+        "control.soh" => "Control picture Start of Heading (SOH)",
+        "control.stx" => "Control picture Start of Text (STX)",
+        "control.etx" => "Control picture End of Text (ETX)",
+        "control.eot" => "Control picture End of Transmission (EOT)",
+        "control.enq" => "Control picture Enquiry (ENQ)",
+        "control.ack" => "Control picture Acknowledge (ACK)",
+        "control.bel" => "Control picture Bell (BEL)",
+        "control.bs" => "Control picture Backspace (BS)",
+        "control.ht" => "Control picture Horizontal Tabulation (HT)",
+        "control.lf" => "Control picture Line Feed (LF)",
+        "control.vt" => "Control picture Vertical Tabulation (VT)",
+        "control.ff" => "Control picture Form Feed (FF)",
+        "control.cr" => "Control picture Carriage Return (CR)",
+        "control.so" => "Control picture Shift Out (SO)",
+        "control.si" => "Control picture Shift In (SI)",
+        "control.dle" => "Control picture Data Link Escape (DLE)",
+        "control.dc.one" => "Control picture Device Control One (DC1)",
+        "control.dc.two" => "Control picture Device Control Two (DC2)",
+        "control.dc.three" => "Control picture Device Control Three (DC3)",
+        "control.dc.four" => "Control picture Device Control Four (DC4)",
+        "control.nak" => "Control picture Negative Acknowledge (NAK)",
+        "control.syn" => "Control picture Synchronous Idle (SYN)",
+        "control.etb" => "Control picture End of Transmission Block (ETB)",
+        "control.can" => "Control picture Cancel (CAN)",
+        "control.em" => "Control picture End of Medium (EM)",
+        "control.sub" => "Control picture Substitute (SUB)",
+        "control.esc" => "Control picture Escape (ESC)",
+        "control.fs" => "Control picture File Separator (FS)",
+        "control.gs" => "Control picture Group Separator (GS)",
+        "control.rs" => "Control picture Record Separator (RS)",
+        "control.us" => "Control picture Unit Separator (US)",
+        "control.sp" => "Control picture Space (SP)",
+        "control.del" => "Control picture Delete (DEL)",
+        "control.nl" => "Control picture New Line (NL)",
+        "space" => "Regular space",
+        "space.nobreak" => "No-break space (nbsp)",
+        "space.nobreak.narrow" => "Narrow no-break space (nnbsp)",
+        "space.en" => "En quad space (ensp)",
+        "space.quad" => "Em quad space (emsp)",
+        "space.third" => "Three-per-em space",
+        "space.quarter" => "Four-per-em space",
+        "space.sixth" => "Six-per-em space",
+        "space.med" => "Medium mathematical space (mmsp)",
+        "space.fig" => "Figure space (numsp)",
+        "space.punct" => "Punctuation space (punctsp)",
+        "space.thin" => "Thin space (thinsp)",
+        "space.hair" => "Hair space (hairsp)",
+        // Greek
+        "alpha" => "Greek small letter alpha",
+        "beta" => "Greek small letter beta",
+        "beta.alt" => "Greek beta symbol varbeta",
+        "gamma" => "Greek small letter gamma",
+        "delta" => "Greek small letter delta",
+        "digamma" => "Greek small letter digamma",
+        "epsilon" => "Greek small letter epsilon varepsilon",
+        "epsilon.alt" => "Greek lunate epsilon",
+        "epsilon.alt.rev" => "Greek reversed lunate epsilon",
+        "zeta" => "Greek small letter zeta",
+        "eta" => "Greek small letter eta",
+        "theta" => "Greek small letter theta",
+        "theta.alt" => "Greek theta symbol vartheta",
+        "iota" => "Greek small letter iota",
+        "iota.inv" => "Turned Greek small letter iota",
+        "kappa" => "Greek small letter kappa",
+        "kappa.alt" => "Greek kappa symbol varkappa",
+        "lambda" => "Greek small letter lambda",
+        "mu" => "Greek small letter mu",
+        "nu" => "Greek small letter nu",
+        "xi" => "Greek small letter xi",
+        "omicron" => "Greek small letter omicron",
+        "pi" => "Greek small letter pi",
+        "pi.alt" => "Greek pi symbol varpi",
+        "rho" => "Greek small letter rho",
+        "rho.alt" => "Greek rho symbol varrho",
+        "sigma" => "Greek small letter sigma",
+        "sigma.alt" => "Greek small letter final sigma",
+        "tau" => "Greek small letter tau",
+        "upsilon" => "Greek small letter upsilon",
+        "phi" => "Greek small letter phi varphi",
+        "phi.alt" => "Greek phi symbol",
+        "chi" => "Greek small letter chi",
+        "psi" => "Greek small letter psi",
+        "omega" => "Greek small letter omega",
+        "Alpha" => "Greek capital letter Alpha",
+        "Beta" => "Greek capital letter Beta",
+        "Gamma" => "Greek capital letter Gamma",
+        "Delta" => "Greek capital letter Delta",
+        "Digamma" => "Greek capital letter Digamma",
+        "Epsilon" => "Greek capital letter Epsilon",
+        "Zeta" => "Greek capital letter Zeta",
+        "Eta" => "Greek capital letter Eta",
+        "Theta" => "Greek capital letter Theta",
+        "Theta.alt" => "Greek capital theta symbol",
+        "Iota" => "Greek capital letter Iota",
+        "Kappa" => "Greek capital letter Kappa",
+        "Lambda" => "Greek capital letter Lambda",
+        "Mu" => "Greek capital letter Mu",
+        "Nu" => "Greek capital letter Nu",
+        "Xi" => "Greek capital letter Xi",
+        "Omicron" => "Greek capital letter Omicron",
+        "Pi" => "Greek capital letter Pi",
+        "Rho" => "Greek capital letter Rho",
+        "Sigma" => "Greek capital letter Sigma",
+        "Tau" => "Greek capital letter Tau",
+        "Upsilon" => "Greek capital letter Upsilon",
+        "Phi" => "Greek capital letter Phi",
+        "Chi" => "Greek capital letter Chi",
+        "Psi" => "Greek capital letter Psi",
+        "Omega" => "Greek capital letter Omega",
+        "Omega.inv" => "Inverted ohm sign mho",
+        // Arithmetic & Operators
+        "plus" => "Plus sign",
+        "plus.minus" => "Plus-minus sign",
+        "plus.o" => "Circled plus direct sum",
+        "plus.o.big" => "N-ary circled plus direct sum",
+        "plus.dot" => "Dot plus",
+        "plus.square" => "Squared plus",
+        "minus" => "Minus sign",
+        "minus.plus" => "Minus-plus sign",
+        "minus.o" => "Circled minus",
+        "minus.dot" => "Dot minus",
+        "minus.square" => "Squared minus",
+        "times" => "Multiplication cross sign",
+        "times.o" => "Circled times tensor product",
+        "times.o.big" => "N-ary circled times tensor product",
+        "times.square" => "Squared times",
+        "times.l" => "Left normal factor semidirect product",
+        "times.r" => "Right normal factor semidirect product",
+        "times.three.l" => "Left semidirect product",
+        "times.three.r" => "Right semidirect product",
+        "div" => "Division sign",
+        "div.o" => "Circled division sign",
+        "ratio" => "Mathematical ratio colon",
+        // Punctuations & Dots
+        "ast.op" => "Asterisk convolution operator",
+        "dot.op" => "Dot multiplication operator",
+        "dot.c" => "Middle dot",
+        "dot.o" => "Circled dot Hadamard product",
+        "dot.o.big" => "N-ary circled dot operator",
+        "dot.square" => "Squared dot operator",
+        "dot.double" => "Double dot above diaeresis",
+        "dot.triple" => "Combining three dots above",
+        "dot.quad" => "Combining four dots above",
+        "dots.h" => "Horizontal ellipsis dots",
+        "dots.h.c" => "Midline horizontal ellipsis",
+        "dots.v" => "Vertical ellipsis dots",
+        "dots.down" => "Down right diagonal ellipsis",
+        "dots.up" => "Up right diagonal ellipsis",
+        "colon.eq" => "Colon equals definition",
+        "dagger" => "Dagger adjoint",
+        "dagger.double" => "Double dagger",
+        "hyph.soft" => "Soft hyphen (shy)",
+        "pilcrow" => "Pilcrow paragraph sign",
+        "section" => "Section sign",
+        "slash" => "Division slash solidus",
+        "tilde.op" => "Tilde similarity operator",
+        "tilde.eq" => "Asymptotically equal to",
+        "tilde.eq.not" => "Not asymptotically equal to",
+        "tilde.equiv" => "Approximately equal congruent",
+        "tilde.equiv.not" => "Neither approximately nor actually equal",
+        // Accents, Quotes, Primes
+        "acute" => "Acute accent",
+        "acute.double" => "Double acute accent",
+        "breve" => "Breve accent",
+        "caret" => "Insertion caret",
+        "caron" => "Caron hacek accent",
+        "hat" => "Circumflex hat accent",
+        "diaer" => "Diaeresis umlaut accent",
+        "grave" => "Grave accent",
+        "macron" => "Macron bar accent",
+        "prime" => "Prime first derivative",
+        "prime.double" => "Double prime second derivative",
+        "prime.triple" => "Triple prime third derivative",
+        "prime.quad" => "Quadruple prime fourth derivative",
+        // Relations
+        "eq" => "Equals sign",
+        "eq.not" => "Not equal to",
+        "eq.o" => "Circled equals",
+        "eq.def" => "Equal to by definition",
+        "eq.delta" => "Delta equal to defined as",
+        "eq.quest" => "Questioned equal to",
+        "eq.colon" => "Equals colon",
+        "lt" => "Less-than sign",
+        "lt.eq" => "Less-than or equal to",
+        "lt.eq.slant" => "Less-than or slanted equal to",
+        "lt.double" => "Much less-than",
+        "lt.triple" => "Very much less-than",
+        "lt.not" => "Not less-than",
+        "lt.eq.not" => "Neither less-than nor equal to",
+        "gt" => "Greater-than sign",
+        "gt.eq" => "Greater-than or equal to",
+        "gt.eq.slant" => "Greater-than or slanted equal to",
+        "gt.double" => "Much greater-than",
+        "gt.triple" => "Very much greater-than",
+        "gt.not" => "Not greater-than",
+        "gt.eq.not" => "Neither greater-than nor equal to",
+        "approx" => "Almost equal to approximately",
+        "approx.not" => "Not almost equal to",
+        "equiv" => "Identical to equivalent",
+        "equiv.not" => "Not identical to",
+        "prop" => "Proportional to",
+        "prec" => "Precedes",
+        "prec.eq" => "Precedes or equal to",
+        "prec.not" => "Does not precede",
+        "succ" => "Succeeds",
+        "succ.eq" => "Succeeds or equal to",
+        "succ.not" => "Does not succeed",
+        "asymp" => "Equivalent to asymptotic",
+        // Set Theory
+        "emptyset" => "Empty set",
+        "nothing" => "Empty set nothing",
+        "without" => "Set minus backslash",
+        "complement" => "Set complement",
+        "in" => "Element of set membership",
+        "in.not" => "Not an element of",
+        "in.rev" => "Contains as member",
+        "in.rev.not" => "Does not contain as member",
+        "subset" => "Strict subset of",
+        "subset.eq" => "Subset of or equal to",
+        "subset.not" => "Not a subset of",
+        "subset.eq.not" => "Neither a subset of nor equal to",
+        "subset.sq" => "Square image of",
+        "subset.eq.sq" => "Square image of or equal to",
+        "supset" => "Superset of",
+        "supset.eq" => "Superset of or equal to",
+        "supset.not" => "Not a superset of",
+        "supset.eq.not" => "Neither a superset of nor equal to",
+        "supset.sq" => "Square original of",
+        "supset.eq.sq" => "Square original of or equal to",
+        "union" => "Set union cup",
+        "union.sq" => "Square cup join",
+        "union.plus" => "Multiset union",
+        "union.big" => "N-ary union",
+        "inter" => "Set intersection cap (sect)",
+        "inter.sq" => "Square cap meet (sect.sq)",
+        "inter.big" => "N-ary intersection (sect.big)",
+        // Calculus
+        "infinity" => "Infinity",
+        "oo" => "Infinity shorthand",
+        "partial" => "Partial differential",
+        "gradient" => "Nabla gradient del operator",
+        "nabla" => "Nabla gradient del operator",
+        "sum" => "N-ary summation",
+        "product" => "N-ary product",
+        "product.co" => "N-ary coproduct",
+        "integral" => "Integral",
+        "integral.cont" => "Contour integral",
+        "integral.double" => "Double integral",
+        "integral.triple" => "Triple integral",
+        "integral.quad" => "Quadruple integral",
+        "integral.surf" => "Surface integral",
+        "integral.vol" => "Volume integral",
+        "integral.cw" => "Clockwise integral",
+        "integral.ccw" => "Anticlockwise integration",
+        "laplace" => "Laplace increment operator",
+        // Logic
+        "forall" => "For all universal quantifier",
+        "exists" => "There exists existential quantifier",
+        "exists.not" => "There does not exist",
+        "top" => "Top verum tautology",
+        "bot" => "Bottom falsum contradiction",
+        "not" => "Logical not negation",
+        "and" => "Logical and conjunction",
+        "and.big" => "N-ary logical and",
+        "or" => "Logical or disjunction",
+        "or.big" => "N-ary logical or",
+        "xor" => "Logical exclusive or circled plus",
+        "models" => "Models semantic entailment",
+        "forces" => "Forces relation",
+        "therefore" => "Therefore three dots",
+        "because" => "Because three dots",
+        "qed" => "End of proof tombstone",
+        // Function & Category / Number Theory / Algebra / Geometry
+        "mapsto" => "Maps to arrow from bar",
+        "mapsfrom" => "Maps from left arrow from bar",
+        "compose" => "Function composition ring operator",
+        "convolve" => "Convolution asterisk operator",
+        "multimap" => "Linear implication multimap",
+        "divides" => "Divides vertical bar",
+        "divides.not" => "Does not divide",
+        "wreath" => "Wreath product",
+        "angle" => "Geometric angle",
+        "angle.acute" => "Acute angle",
+        "angle.arc" => "Measured angle",
+        "angle.right" => "Right angle",
+        "angle.spheric" => "Spherical angle",
+        "parallel" => "Parallel to norm",
+        "parallel.not" => "Not parallel to",
+        "perp" => "Perpendicular orthogonal",
+        // Delimiters
+        "chevron.l" => "Left angle chevron bracket (angle.l)",
+        "chevron.r" => "Right angle chevron bracket (angle.r)",
+        "chevron.l.double" => "Left double angle chevron bracket (angle.l.double)",
+        "chevron.r.double" => "Right double angle chevron bracket (angle.r.double)",
+        "floor.l" => "Left floor bracket",
+        "floor.r" => "Right floor bracket",
+        "ceil.l" => "Left ceiling bracket",
+        "ceil.r" => "Right ceiling bracket",
+        "bracket.l.stroked" => "Left white square bracket (double bracket)",
+        "bracket.r.stroked" => "Right white square bracket (double bracket)",
+        "brace.l.stroked" => "Left white curly bracket (double brace)",
+        "brace.r.stroked" => "Right white curly bracket (double brace)",
+        "paren.l.stroked" => "Left white parenthesis (double paren)",
+        "paren.r.stroked" => "Right white parenthesis (double paren)",
+        "bar.v" => "Vertical bar delimiter",
+        "bar.v.double" => "Double vertical line norm delimiter",
+        "bar.v.triple" => "Triple vertical bar delimiter",
+        "shell.l" => "Left tortoise shell bracket",
+        "shell.r" => "Right tortoise shell bracket",
+        "corner.l.t" => "Top left corner Quine quote",
+        "corner.r.t" => "Top right corner Quine quote",
+        "corner.l.b" => "Bottom left corner",
+        "corner.r.b" => "Bottom right corner",
+        // Arrows & Tacks
+        "arrow.r" => "Rightwards arrow",
+        "arrow.l" => "Leftwards arrow",
+        "arrow.t" => "Upwards arrow",
+        "arrow.b" => "Downwards arrow",
+        "arrow.l.r" => "Left right arrow",
+        "arrow.t.b" => "Up down arrow",
+        "arrow.r.double" => "Rightwards double arrow implies",
+        "arrow.l.double" => "Leftwards double arrow",
+        "arrow.t.double" => "Upwards double arrow",
+        "arrow.b.double" => "Downwards double arrow",
+        "arrow.l.r.double" => "Left right double arrow iff",
+        "arrow.t.b.double" => "Up down double arrow",
+        "arrow.r.bar" => "Rightwards arrow from bar mapsto",
+        "arrow.r.long" => "Long rightwards arrow",
+        "arrow.l.long" => "Long leftwards arrow",
+        "arrow.l.r.long" => "Long left right arrow",
+        "arrow.r.double.long" => "Long rightwards double arrow",
+        "arrow.l.double.long" => "Long leftwards double arrow",
+        "arrow.l.r.double.long" => "Long left right double arrow",
+        "arrow.r.long.bar" => "Long rightwards arrow from bar",
+        "arrow.r.hook" => "Rightwards arrow with hook",
+        "arrow.l.hook" => "Leftwards arrow with hook",
+        "arrow.r.twohead" => "Rightwards two headed arrow surjection",
+        "arrow.r.tail" => "Rightwards arrow with tail injection",
+        "arrow.r.squiggly" => "Rightwards squiggle arrow",
+        "arrow.r.dashed" => "Rightwards dashed arrow",
+        "arrow.tr" => "North east arrow",
+        "arrow.br" => "South east arrow",
+        "arrow.tl" => "North west arrow",
+        "arrow.bl" => "South west arrow",
+        "harpoons.rtlb" => "Rightwards harpoon over leftwards harpoon equilibrium",
+        "arrows.rl" => "Rightwards arrow over leftwards arrow",
+        "tack.r" => "Right tack proves turnstile",
+        "tack.l" => "Left tack adjoint",
+        "tack.r.not" => "Does not prove",
+        "tack.rr" => "Double right tack models",
+        "tack.rr.not" => "Not true does not model",
+        "tack.ll" => "Double left tack",
+        // Shapes
+        "bullet" => "Bullet operator",
+        "square.stroked" => "White square d'Alembertian",
+        "square.filled" => "Black square",
+        "circle.stroked" => "White circle",
+        "circle.filled" => "Black circle",
+        "diamond.stroked" => "White diamond",
+        "diamond.stroked.small" => "Small diamond operator",
+        "lozenge.stroked" => "White lozenge modal possibility",
+        "penta.stroked" => "White pentagon",
+        "hexa.stroked" => "White hexagon",
+        "star.op" => "Star operator",
+        "star.filled" => "Black star",
+        "star.stroked" => "White star",
+        // Hebrew & Double Struck & Misc
+        "aleph" => "Aleph Hebrew cardinal symbol",
+        "beth" => "Beth Hebrew cardinal symbol",
+        "gimel" => "Gimel Hebrew cardinal symbol",
+        "daleth" => "Daleth Hebrew cardinal symbol",
+        "NN" => "Natural numbers blackboard bold N",
+        "ZZ" => "Integers blackboard bold Z",
+        "QQ" => "Rational numbers blackboard bold Q",
+        "RR" => "Real numbers blackboard bold R",
+        "CC" => "Complex numbers blackboard bold C",
+        "HH" => "Quaternions blackboard bold H",
+        "PP" => "Probability or projective space blackboard bold P",
+        "EE" => "Expectation blackboard bold E",
+        "FF" => "Field blackboard bold F",
+        "degree" => "Degree sign",
+        "planck" => "Reduced Planck constant h-bar",
+        "ell" => "Script small letter ell",
+        "pee" => "Weierstrass elliptic function p (wp)",
+        "Re" => "Black-letter capital R real part",
+        "Im" => "Black-letter capital I imaginary part",
+        "angstrom" => "Angstrom sign",
+        "bowtie.stroked" => "Bowtie natural join",
+        "interleave" => "Triple vertical bar binary relation",
+        "copyright" => "Copyright sign",
+        "trademark" => "Trade mark sign",
+        "trademark.registered" => "Registered trade mark sign",
+        "checkmark" => "Check mark",
+        "crossmark" => "Ballot X cross mark",
+        "maltese" => "Maltese cross",
+        "suit.spade.filled" => "Black spade suit",
+        "suit.heart.filled" => "Black heart suit",
+        "suit.diamond.filled" => "Black diamond suit",
+        "suit.club.filled" => "Black club suit",
+        "note.quarter" => "Musical quarter note",
+        "note.eighth" => "Musical eighth note",
+        "flat" => "Music flat sign",
+        "natural" => "Music natural sign",
+        "sharp" => "Music sharp sign",
+        "smile" => "Smile curve",
+        "frown" => "Frown curve",
+        _ => return None,
+    };
+    Some(desc)
+}
+
+fn synthesize_symbol_description(typst_name: &str, category: SymbolCategory) -> String {
+    if category == SymbolCategory::DoubleStruck && is_double_struck_ident(typst_name) {
+        return format!("Double-struck capital {}", &typst_name[..1]);
+    }
+
+    let mut parts = typst_name.split('.');
+    let Some(root) = parts.next() else {
+        return typst_name.to_owned();
+    };
+
+    let mut words: Vec<String> = Vec::new();
+    let root_word = match root {
+        "lt" => "Less-than".to_owned(),
+        "gt" => "Greater-than".to_owned(),
+        "eq" => "Equals".to_owned(),
+        "smt" => "Smaller than".to_owned(),
+        "lat" => "Larger than".to_owned(),
+        "amp" => "Ampersand".to_owned(),
+        "ast" => "Asterisk".to_owned(),
+        "co" => "Care of".to_owned(),
+        "excl" => "Exclamation mark".to_owned(),
+        "quest" => "Question mark".to_owned(),
+        "hyph" => "Hyphen".to_owned(),
+        "semi" => "Semicolon".to_owned(),
+        "paren" => "Parenthesis".to_owned(),
+        "penta" => "Pentagon".to_owned(),
+        "hexa" => "Hexagon".to_owned(),
+        "rect" => "Rectangle".to_owned(),
+        "cc" => "Creative Commons".to_owned(),
+        "angzarr" => "Right angle with downwards zigzag arrow".to_owned(),
+        "refmark" => "Reference mark".to_owned(),
+        "errorbar" => "Error bar".to_owned(),
+        "spacebar" => "Spacebar".to_owned(),
+        "dotless" => "Dotless".to_owned(),
+        "sha" => "Cyrillic small letter sha".to_owned(),
+        "Sha" => "Cyrillic capital letter Sha".to_owned(),
+        "die" => "Die face".to_owned(),
+        other => capitalize_ascii_first(other),
+    };
+    words.push(root_word);
+
+    for modifier in parts {
+        let expanded = match (root, modifier) {
+            ("harpoon" | "harpoons", "rt") => "right-up",
+            ("harpoon" | "harpoons", "rb") => "right-down",
+            ("harpoon" | "harpoons", "lt") => "left-up",
+            ("harpoon" | "harpoons", "lb") => "left-down",
+            ("harpoon" | "harpoons", "tl") => "up-left",
+            ("harpoon" | "harpoons", "tr") => "up-right",
+            ("harpoon" | "harpoons", "bl") => "down-left",
+            ("harpoon" | "harpoons", "br") => "down-right",
+            ("harpoons", "rtrb") => "right-up over right-down",
+            ("harpoons", "blbr") => "down-left beside down-right",
+            ("harpoons", "bltr") => "down-left beside up-right",
+            ("harpoons", "lbrb") => "left-down over right-down",
+            ("harpoons", "ltlb") => "left-up over left-down",
+            ("harpoons", "ltrb") => "left-up over right-down",
+            ("harpoons", "ltrt") => "left-up over right-up",
+            ("harpoons", "rblb") => "right-down over left-down",
+            ("harpoons", "rtlb") => "right-up over left-down",
+            ("harpoons", "rtlt") => "right-up over left-up",
+            ("harpoons", "tlbr") => "up-left beside down-right",
+            ("harpoons", "tltr") => "up-left beside up-right",
+            ("arrows", "rr") => "paired right",
+            ("arrows", "ll") => "paired left",
+            ("arrows", "tt") => "paired up",
+            ("arrows", "bb") => "paired down",
+            ("arrows", "lr") => "left over right",
+            ("arrows", "rl") => "right over left",
+            ("arrows", "tb") => "up beside down",
+            ("arrows", "bt") => "down beside up",
+            ("arrows", "rrr") => "triple right",
+            ("arrows", "lll") => "triple left",
+            (_, "l") => "left",
+            (_, "r") => "right",
+            (_, "t") => "up",
+            (_, "b") => "down",
+            (_, "tl") => "top-left",
+            (_, "tr") => "top-right",
+            (_, "bl") => "bottom-left",
+            (_, "br") => "bottom-right",
+            (_, "h") => "horizontal",
+            (_, "v") => "vertical",
+            (_, "o") => "circled",
+            (_, "sq") => "square",
+            (_, "c") => "centered",
+            (_, "alt") => "alternate",
+            (_, "rev") => "reversed",
+            (_, "inv") => "inverted",
+            (_, "not") => "negated",
+            (_, "eq") => "equal",
+            (_, "neq") => "not equal",
+            (_, "equiv") => "equivalent",
+            (_, "nequiv") => "not equivalent",
+            (_, "napprox") => "not approximately",
+            (_, "ntilde") => "not tilde",
+            (_, "lt") => "less-than",
+            (_, "gt") => "greater-than",
+            (_, "cw") => "clockwise",
+            (_, "ccw") => "counterclockwise",
+            (_, "dstruck") => "double-struck",
+            (_, "tri") => "triple",
+            (_, "rr") => "double right",
+            (_, "ll") => "double left",
+            (_, "tt") => "double up",
+            (_, "bb") => "double down",
+            (_, "rrr") => "triple right",
+            (_, "cont") => "contour",
+            (_, "surf") => "surface",
+            (_, "vol") => "volume",
+            (_, "def") => "by definition",
+            (_, "est") => "estimates",
+            (_, "equi") => "equiangular",
+            (_, "quest") => "questioned",
+            (_, "m") => "measured",
+            (_, "hyph") => "hyphen",
+            (_, "excl") => "exclamation",
+            (_, "nobreak") => "no-break",
+            (_, "fig") => "figure",
+            (_, "punct") => "punctuation",
+            (_, "med") => "medium",
+            (_, "nc") => "non-commercial",
+            (_, "nd") => "no derivatives",
+            (_, "sa") => "share-alike",
+            (_, "by") => "attribution",
+            (_, "dc") => "device control",
+            (_, other) => other,
+        };
+        words.push(expanded.to_owned());
+    }
+
+    words.join(" ")
+}
+
+fn capitalize_ascii_first(s: &str) -> String {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push(first.to_ascii_uppercase());
+    out.push_str(chars.as_str());
+    out
+}
+
+/// Returns the complete live Typst 0.15.1 `sym.*` symbol catalog across all 26 Tinymist categories.
 #[must_use]
 pub fn typst_symbol_catalog() -> &'static [SymbolEntry] {
     SYMBOL_CATALOG
+        .get_or_init(build_typst_symbol_catalog)
+        .as_slice()
 }
 
 /// Returns all symbols belonging to `category` (one of [`SYMBOL_CATEGORIES`], or `"All"` to
-/// return the entire catalog). Matches both UI category names (`"Sets & Logic"`, `"Greek"`)
-/// and fine-grained [`SymbolCategory::label`] values case-insensitively.
+/// return the entire catalog). Matches official Tinymist UI category names (`"Set Theory"`,
+/// `"Arithmetic"`, `"Greek"`), fine-grained [`SymbolCategory::label`] values, and backward-compatible
+/// legacy aliases (`"Operators"`, `"Arithmetic operators"`, `"Sets & Logic"`, `"Misc"`) case-insensitively.
 #[must_use]
 pub fn symbols_by_category(category: &str) -> Vec<&'static TypstSymbol> {
+    let catalog = typst_symbol_catalog();
     let trimmed = category.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("All") {
-        return SYMBOL_CATALOG.iter().collect();
+        return catalog.iter().collect();
     }
-    SYMBOL_CATALOG
+    let lower = trimmed.to_ascii_lowercase();
+    catalog
         .iter()
         .filter(|sym| {
             sym.category.ui_category().eq_ignore_ascii_case(trimmed)
                 || sym.category.label().eq_ignore_ascii_case(trimmed)
+                || match lower.as_str() {
+                    "operators" | "operator" | "arithmetic operators" => {
+                        sym.category == SymbolCategory::Arithmetic
+                    }
+                    "sets & logic" | "sets and logic" => {
+                        matches!(
+                            sym.category,
+                            SymbolCategory::SetTheory | SymbolCategory::Logic
+                        )
+                    }
+                    "set" | "sets" => sym.category == SymbolCategory::SetTheory,
+                    "misc" => sym.category == SymbolCategory::Misc,
+                    "greek lowercase" => {
+                        sym.category == SymbolCategory::Greek
+                            && sym
+                                .typst_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_lowercase())
+                    }
+                    "greek uppercase" => {
+                        sym.category == SymbolCategory::Greek
+                            && sym
+                                .typst_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_uppercase())
+                    }
+                    _ => false,
+                }
         })
         .collect()
 }
@@ -2615,12 +1696,13 @@ pub fn search_symbols(query: &str, limit: usize) -> Vec<&'static SymbolEntry> {
     if limit == 0 {
         return Vec::new();
     }
+    let catalog = typst_symbol_catalog();
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
-        return SYMBOL_CATALOG.iter().take(limit).collect();
+        return catalog.iter().take(limit).collect();
     }
 
-    let mut scored: Vec<(i32, &'static SymbolEntry)> = SYMBOL_CATALOG
+    let mut scored: Vec<(i32, &'static SymbolEntry)> = catalog
         .iter()
         .filter_map(|sym| {
             let name = sym.typst_name.to_ascii_lowercase();
@@ -2696,7 +1778,7 @@ pub fn classify_handwritten_strokes(strokes: &[Vec<(f32, f32)>], top_k: usize) -
     }
 
     let query = normalize_drawing(&slice_refs);
-    let mut matches: Vec<SymbolMatch> = SYMBOL_CATALOG
+    let mut matches: Vec<SymbolMatch> = typst_symbol_catalog()
         .iter()
         .filter(|symbol| !symbol.reference_strokes.is_empty())
         .map(|symbol| {
@@ -4025,15 +3107,15 @@ mod tests {
     }
 
     #[test]
-    fn expanded_symbol_catalog_covers_all_10_categories_with_unique_names() {
+    fn expanded_symbol_catalog_covers_all_26_tinymist_categories_with_unique_names() {
         let catalog = typst_symbol_catalog();
         assert!(
-            catalog.len() >= 240,
-            "expected >= 240 Typst symbols, got {}",
+            catalog.len() >= 1000,
+            "expected >= 1000 official Typst 0.15.1 symbols, got {}",
             catalog.len()
         );
 
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::with_capacity(catalog.len());
         for sym in catalog {
             assert!(
                 seen.insert(sym.typst_name),
@@ -4042,9 +3124,15 @@ mod tests {
             );
             assert!(!sym.unicode.is_empty());
             assert!(!sym.description.is_empty());
+            assert!(
+                !sym.description.contains('\u{00B7}') && !sym.description.contains('\u{2014}'),
+                "description `{}` for `{}` must not contain centered dots or em dashes",
+                sym.description,
+                sym.typst_name
+            );
         }
 
-        assert_eq!(SYMBOL_CATEGORIES.len(), 10);
+        assert_eq!(SYMBOL_CATEGORIES.len(), 26);
         assert_eq!(symbols_by_category("All").len(), catalog.len());
 
         let mut category_sum = 0usize;
@@ -4052,11 +3140,33 @@ mod tests {
             let group = symbols_by_category(category);
             assert!(
                 !group.is_empty(),
-                "expected non-empty symbol list for category `{category}`"
+                "expected non-empty symbol list for Tinymist category `{category}`"
             );
+            for window in group.windows(2) {
+                assert!(
+                    window[0].typst_name < window[1].typst_name,
+                    "category `{category}` not sorted: `{}` >= `{}`",
+                    window[0].typst_name,
+                    window[1].typst_name
+                );
+            }
             category_sum += group.len();
         }
         assert_eq!(category_sum, catalog.len());
+
+        // Legacy category aliases remain backward-compatible.
+        assert_eq!(
+            symbols_by_category("Operators").len(),
+            symbols_by_category("Arithmetic").len()
+        );
+        assert_eq!(
+            symbols_by_category("Sets & Logic").len(),
+            symbols_by_category("Set Theory").len() + symbols_by_category("Logic").len()
+        );
+        assert_eq!(
+            symbols_by_category("Misc").len(),
+            symbols_by_category("Miscellaneous").len()
+        );
     }
 
     #[test]
@@ -4082,6 +3192,18 @@ mod tests {
         ]];
         let int_matches = classify_handwritten_strokes(&drawn_integral, 3);
         assert_eq!(int_matches[0].symbol.typst_name, "integral");
+
+        // Verify Typst 0.15.1 canonical names (inter, chevron.l, plus.o, planck) carry stroke templates.
+        for expected in ["inter", "chevron.l", "plus.o", "planck"] {
+            let entry = typst_symbol_catalog()
+                .iter()
+                .find(|s| s.typst_name == expected)
+                .unwrap_or_else(|| panic!("missing expected symbol `{expected}`"));
+            assert!(
+                !entry.reference_strokes.is_empty(),
+                "expected Detypify reference strokes for `{expected}`"
+            );
+        }
     }
 
     #[test]

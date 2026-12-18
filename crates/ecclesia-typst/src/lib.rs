@@ -32,6 +32,7 @@ pub mod export;
 pub mod in_process;
 pub mod lsp_client;
 pub mod math_conceal;
+pub mod packages;
 pub mod pdf_text;
 pub mod preview_sync;
 pub mod project;
@@ -51,8 +52,9 @@ pub use backend::{
     normalize_user_binary_path, parse_cli_diagnostics,
 };
 pub use completions::{
-    TypstDocEntry, TypstTemplateSpec, complete_typst_prefix, extract_identifier_at_end,
-    lookup_typst_doc, typst_command_catalog, typst_template_gallery,
+    TypstDocEntry, TypstTemplateSpec, build_rich_typst_hover_markdown, complete_typst_prefix,
+    extract_identifier_at_end, extract_tidy_doc_comment, lookup_typst_doc, typst_command_catalog,
+    typst_template_gallery,
 };
 pub use config::{
     CompileStatusMode, ConfigError, CopyAndPasteMode, DragAndDropMode, ExportTarget, ExportTrigger,
@@ -96,6 +98,13 @@ pub use math_conceal::{
     filter_conceals_for_active_lines, format_typst_color_literal, lookup_math_symbol,
     math_symbol_count, to_blackboard_bold, to_calligraphic, to_fraktur, to_unicode_subscript,
     to_unicode_superscript,
+};
+pub use packages::{
+    PackageCompletionCandidate, PackageHoverInfo, PackageImportContext, PackageVersionStatus,
+    TypstPackageEntry, all_typst_packages, detect_package_import_context,
+    format_package_hover_markdown, format_unix_date_ymd, inspect_package_spec_at_cursor,
+    refresh_typst_packages_from_disk, search_typst_packages, sync_typst_universe_index_online,
+    typst_universe_package_count,
 };
 pub use pdf_text::{
     PageTextLayer, SelectionHighlightRect, TextRun, extract_typst_pdf_text_layers,

@@ -96,7 +96,7 @@ const TYPST_COMMANDS: &[TypstDocEntry] = &[
         insert_text: "#set terms(separator: [: ], hanging-indent: 2em)",
         summary: "Configures term/definition list formatting, separators, and hanging indentation.",
         details: "Styles `/ Term: Description` lists by setting the separator between term and description as well as indentation.",
-        example: "#set terms(separator: [ — ], indent: 0.5em)",
+        example: "#set terms(separator: [ -- ], indent: 0.5em)",
     },
     TypstDocEntry {
         name: "#set table",
@@ -1403,10 +1403,364 @@ pub fn lookup_typst_doc(identifier: &str) -> Option<&'static TypstDocEntry> {
 
     // 3. Match after stripping `math.` (e.g. `integral` -> `math.integral`).
     let bare = strip_typst_prefixes(&normalized);
-    TYPST_COMMANDS.iter().find(|e| {
+    if let Some(found) = TYPST_COMMANDS.iter().find(|e| {
         let en = e.name.to_ascii_lowercase();
         strip_typst_prefixes(&en) == bare
-    })
+    }) {
+        return Some(found);
+    }
+
+    // 4. Match `#set <element>` rules when looked up by element name (e.g. `#page` -> `#set page`).
+    let set_candidate = format!("#set {no_hash}");
+    TYPST_COMMANDS
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(&set_candidate))
+}
+
+/// Scans `source` for a user `#let <symbol_name>` or code-block `let <symbol_name>` definition
+/// (handling both variable and function bindings) and extracts any contiguous `///` Tinymist /
+/// `tidy` documentation comment block immediately above it.
+///
+/// Returns Markdown formatted as a fenced `typst` signature block followed by the extracted
+/// documentation prose when at least one `///` doc line is present.
+#[must_use]
+pub fn extract_tidy_doc_comment(source: &str, symbol_name: &str) -> Option<String> {
+    let raw = symbol_name.trim();
+    let clean_name = raw.strip_prefix('#').unwrap_or(raw);
+    if clean_name.is_empty() {
+        return None;
+    }
+
+    let lines: Vec<&str> = source.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let after_let = if let Some(rest) = trimmed.strip_prefix("#let") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("let") {
+            rest
+        } else {
+            continue;
+        };
+
+        // Require whitespace immediately after `let` / `#let`.
+        if !after_let.starts_with([' ', '\t']) {
+            continue;
+        }
+        let binding = after_let.trim_start();
+        let Some(after_name) = binding.strip_prefix(clean_name) else {
+            continue;
+        };
+
+        // Ensure an exact identifier boundary (`(`, `=`, `:`, whitespace, or end of line).
+        let boundary_ok =
+            after_name.is_empty() || after_name.starts_with(['(', '=', ':', ' ', '\t']);
+        if !boundary_ok {
+            continue;
+        }
+
+        // Collect contiguous `///` doc comment lines immediately above the definition.
+        let mut doc_lines_rev: Vec<&str> = Vec::new();
+        let mut cursor = idx;
+        while cursor > 0 {
+            let prev = lines[cursor - 1].trim_start();
+            if let Some(rest) = prev.strip_prefix("///") {
+                if rest.starts_with('/') {
+                    break;
+                }
+                let cleaned = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+                doc_lines_rev.push(cleaned);
+                cursor -= 1;
+            } else {
+                break;
+            }
+        }
+
+        if doc_lines_rev.is_empty() {
+            continue;
+        }
+        doc_lines_rev.reverse();
+        let docs = doc_lines_rev.join("\n");
+        let docs_trimmed = docs.trim();
+        if docs_trimmed.is_empty() {
+            continue;
+        }
+
+        let signature = extract_let_signature(&lines, idx, clean_name);
+        return Some(format!("```typst\n{signature}\n```\n\n{docs_trimmed}"));
+    }
+
+    None
+}
+
+/// Formats a rich VS Code + Tinymist Markdown hover document for a built-in [`TypstDocEntry`].
+///
+/// Includes an optional live evaluated value section (when `evaluated_tip` is non-empty and
+/// distinct from `entry.signature`), a fenced `typst` signature, summary, details, parsed
+/// parameter breakdown, and a runnable fenced `typst` example block.
+#[must_use]
+pub fn build_rich_typst_hover_markdown(
+    entry: &TypstDocEntry,
+    evaluated_tip: Option<&str>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let sig_trimmed = entry.signature.trim();
+
+    if let Some(val) = evaluated_tip
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != sig_trimmed)
+    {
+        sections.push(format!(
+            "**Evaluated value**\n\n```typst\n{val}\n```\n\n---"
+        ));
+    }
+
+    if !sig_trimmed.is_empty() {
+        sections.push(format!("```typst\n{sig_trimmed}\n```"));
+    }
+
+    let summary = entry.summary.trim();
+    if !summary.is_empty() {
+        sections.push(summary.to_owned());
+    }
+
+    let details = entry.details.trim();
+    if !details.is_empty() && details != summary {
+        sections.push(details.to_owned());
+    }
+
+    let params = parse_signature_parameters(sig_trimmed);
+    if !params.is_empty() {
+        let mut param_block = String::from("**Parameters**\n\n");
+        for (i, (name, ty)) in params.iter().enumerate() {
+            if i > 0 {
+                param_block.push('\n');
+            }
+            param_block.push_str("- `");
+            param_block.push_str(name);
+            param_block.push_str("`: ");
+            param_block.push_str(ty);
+        }
+        sections.push(param_block);
+    }
+
+    let example = entry.example.trim();
+    if !example.is_empty() {
+        sections.push(format!("**Example**\n\n```typst\n{example}\n```"));
+    }
+
+    sections.join("\n\n")
+}
+
+fn extract_let_signature(lines: &[&str], def_idx: usize, symbol_name: &str) -> String {
+    let first_line = lines[def_idx].trim();
+    let Some(name_pos) = first_line.find(symbol_name) else {
+        return truncate_signature_line(first_line);
+    };
+    let after_name = &first_line[name_pos + symbol_name.len()..];
+    if after_name.starts_with('(') {
+        let mut combined = first_line.to_owned();
+        let paren_start = name_pos + symbol_name.len();
+        if let Some(close_idx) = find_matching_paren_in_str(&combined, paren_start) {
+            return combined[..=close_idx].trim().to_owned();
+        }
+        // Support multi-line function parameter lists (bounded to 12 lines).
+        for extra in lines.iter().skip(def_idx + 1).take(12) {
+            let trimmed = extra.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            combined.push(' ');
+            combined.push_str(trimmed);
+            if let Some(close_idx) = find_matching_paren_in_str(&combined, paren_start) {
+                return clean_multiline_signature(&combined[..=close_idx]);
+            }
+        }
+        return truncate_signature_line(&clean_multiline_signature(&combined));
+    }
+
+    truncate_signature_line(first_line)
+}
+
+fn clean_multiline_signature(raw: &str) -> String {
+    collapse_spaces(raw)
+        .replace("( ", "(")
+        .replace(", )", ")")
+        .replace(" )", ")")
+}
+
+fn truncate_signature_line(line: &str) -> String {
+    const MAX_SIG_CHARS: usize = 160;
+    if line.chars().count() <= MAX_SIG_CHARS {
+        return line.to_owned();
+    }
+    let truncated: String = line.chars().take(MAX_SIG_CHARS.saturating_sub(3)).collect();
+    format!("{}...", truncated.trim_end())
+}
+
+fn find_matching_paren_in_str(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_signature_parameters(signature: &str) -> Vec<(String, String)> {
+    let bytes = signature.as_bytes();
+    let mut open_idx = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'('
+            && i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'))
+        {
+            open_idx = Some(i);
+            break;
+        }
+    }
+    let Some(start) = open_idx else {
+        return Vec::new();
+    };
+    let Some(end) = find_matching_paren_in_str(signature, start) else {
+        return Vec::new();
+    };
+    let inner = signature[start + 1..end].trim();
+    if inner.is_empty() || inner.contains("=>") {
+        return Vec::new();
+    }
+
+    let mut params = Vec::new();
+    for raw_part in split_top_level_commas(inner) {
+        let part = raw_part.trim();
+        if part.is_empty() || part == "..." {
+            continue;
+        }
+        if let Some((raw_name, raw_ty)) = split_first_top_level_colon(part) {
+            let name = raw_name.trim();
+            let ty = raw_ty.trim();
+            if !name.is_empty() {
+                params.push((
+                    name.to_owned(),
+                    if ty.is_empty() {
+                        "any".to_owned()
+                    } else {
+                        ty.to_owned()
+                    },
+                ));
+            }
+        } else {
+            let ty = if part.starts_with("..") {
+                "variadic"
+            } else {
+                "positional"
+            };
+            params.push((part.to_owned(), ty.to_owned()));
+        }
+    }
+    params
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                out.push(&input[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= input.len() {
+        out.push(&input[start..]);
+    }
+    out
+}
+
+fn split_first_top_level_colon(input: &str) -> Option<(&str, &str)> {
+    let bytes = input.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b':' if paren == 0 && bracket == 0 && brace == 0 => {
+                return Some((&input[..i], &input[i + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Extracts the active Typst identifier, `#set <rule>`, `math.<fn>`, or `@ref` token at the
@@ -1933,5 +2287,96 @@ mod tests {
             assert!(!tmpl.import_snippet.is_empty());
             assert!(!tmpl.starter_document.is_empty());
         }
+    }
+
+    #[test]
+    fn extracts_tidy_doc_comments_for_functions_variables_and_code_blocks() {
+        let source = r##"
+/// Renders a highlighted callout box.
+/// - title (content): Banner heading text
+/// - accent (color): Border accent color
+#let callout(title: [Note], accent: blue, body) = block(
+  stroke: (left: 2pt + accent),
+  [*#title* #body],
+)
+
+/// Primary brand accent used across headings.
+#let brand-primary = rgb("#2563eb")
+
+#{
+  /// Computes a weighted score inside a code block.
+  /// - base (float): Raw score
+  /// - weight (float): Multiplier
+  let weighted-score(
+    base,
+    weight: 1.0,
+  ) = base * weight
+}
+
+#let undocumented(x) = x + 1
+#let callout-extra(x) = x
+"##;
+
+        let fn_doc =
+            extract_tidy_doc_comment(source, "#callout").expect("expected tidy doc for #callout");
+        assert!(
+            fn_doc.starts_with("```typst\n#let callout(title: [Note], accent: blue, body)\n```")
+        );
+        assert!(fn_doc.contains("Renders a highlighted callout box."));
+        assert!(fn_doc.contains("- title (content): Banner heading text"));
+
+        let var_doc = extract_tidy_doc_comment(source, "brand-primary")
+            .expect("expected tidy doc for variable");
+        assert!(var_doc.contains("#let brand-primary = rgb(\"#2563eb\")"));
+        assert!(var_doc.contains("Primary brand accent used across headings."));
+
+        let code_fn_doc = extract_tidy_doc_comment(source, "weighted-score")
+            .expect("expected tidy doc for code-block let function");
+        assert!(code_fn_doc.contains("let weighted-score(base, weight: 1.0)"));
+        assert!(code_fn_doc.contains("Computes a weighted score inside a code block."));
+
+        assert!(extract_tidy_doc_comment(source, "undocumented").is_none());
+        assert!(extract_tidy_doc_comment(source, "call").is_none());
+        assert!(extract_tidy_doc_comment(source, "").is_none());
+    }
+
+    #[test]
+    fn builds_rich_typst_hover_markdown_with_params_examples_and_evaluated_value() {
+        let figure = lookup_typst_doc("#figure").expect("#figure doc");
+        let md = build_rich_typst_hover_markdown(figure, None);
+        assert!(!md.contains("**Evaluated value**"));
+        assert!(md.contains(&format!("```typst\n{}\n```", figure.signature)));
+        assert!(md.contains(figure.summary));
+        assert!(md.contains(figure.details));
+        assert!(md.contains("**Parameters**"));
+        assert!(md.contains("- `body`: positional"));
+        assert!(md.contains("- `caption`: content"));
+        assert!(md.contains("**Example**"));
+        assert!(md.contains(&format!("```typst\n{}\n```", figure.example)));
+        assert!(!md.contains('\u{2014}'));
+
+        let with_eval = build_rich_typst_hover_markdown(figure, Some("figure(..)"));
+        assert!(with_eval.starts_with("**Evaluated value**\n\n```typst\nfigure(..)\n```\n\n---"));
+
+        // Evaluated value equal to signature or blank should be omitted.
+        let same_sig = build_rich_typst_hover_markdown(figure, Some(figure.signature));
+        assert!(!same_sig.contains("**Evaluated value**"));
+        let blank_eval = build_rich_typst_hover_markdown(figure, Some("   "));
+        assert!(!blank_eval.contains("**Evaluated value**"));
+
+        // Nested parens inside parameter types stay intact (`center: (x, y)`).
+        let radial = lookup_typst_doc("#gradient.radial").expect("#gradient.radial doc");
+        let radial_md = build_rich_typst_hover_markdown(radial, None);
+        assert!(radial_md.contains("- `..stops`: variadic"));
+        assert!(radial_md.contains("- `center`: (x, y)"));
+
+        // Zero-arg command omits the Parameters heading cleanly.
+        let parbreak = lookup_typst_doc("#parbreak").expect("#parbreak doc");
+        let parbreak_md = build_rich_typst_hover_markdown(parbreak, None);
+        assert!(!parbreak_md.contains("**Parameters**"));
+        assert!(parbreak_md.contains("**Example**"));
+
+        // `#page` resolves to `#set page` via fallback lookup.
+        assert_eq!(lookup_typst_doc("#page").unwrap().name, "#set page");
     }
 }

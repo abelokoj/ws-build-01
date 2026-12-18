@@ -1,15 +1,155 @@
-//! Unified monochrome Lucide-style SVG icon family (`DESIGN.md` §1) with EcclesiaPDF-grade
-//! optical viewBox normalization.
+//! Ecclesia Editor chrome, toolbar, panel, and Typst Studio vector SVG icons.
 //!
-//! Every SVG `viewBox` is optically normalized to a uniform `82%` visual ink span centered on
-//! its rendered pixels (mirroring `EcclesiaPDF`'s `normalize_toolbar_icons` pipeline) and cached
-//! once per icon so toolbar, rail, and chrome glyphs have identical perceived weight and zero
-//! per-frame base64 allocation.
+//! Embeds two complementary vector sets:
+//! 1. **Adobe Acrobat 2026 v2 / Ecclesia Model Icons (`assets/chrome_icons_acrobat_v2/`)**:
+//!    42 standalone `48x48` pure-vector pastel-duotone SVGs (`2.05px` rounded monoline strokes,
+//!    `20-24%` single-hue translucent pastel fills, crisp `#FFFFFF` accents) matching
+//!    `EcclesiaPDF`'s exact `pro_tool_icons.rs` pattern. Rendered automatically by [`icon_view`]
+//!    and [`icon_view_sized`] across toolbars, panels, Typst Studio, previews, and modals, and
+//!    dynamically harmonized with the active theme when [`icons_follow_theme`] is enabled.
+//! 2. **Optically Normalized Monochrome Lucide Vectors (`82%` optical span)**:
+//!    Used by [`icon_view_tinted`] for contrast-locked monochrome surfaces (for example `#FFFFFF`
+//!    glyphs on solid primary buttons, `#E81123` close-button hover states, and Trusted/Restricted
+//!    security indicators).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use nsh_core::prelude::*;
+
+/// Compile-time embedded `48x48` Adobe Acrobat 2026 v2 / Ecclesia Model SVGs for all 42 [`Icon`]
+/// variants (exact `EcclesiaPDF` `embed_pack!` pattern).
+macro_rules! embed_acrobat_chrome_pack {
+    () => {
+        [
+            include_str!("../assets/chrome_icons_acrobat_v2/01-folder.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/02-layers.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/03-file-text.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/04-search.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/05-git-branch.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/06-book-open.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/07-bookmark.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/08-alert-triangle.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/09-archive.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/10-terminal.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/11-settings.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/12-pause.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/13-panel-left.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/14-layout-grid.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/15-plus.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/16-close.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/17-zap.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/18-sun.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/19-moon.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/20-trash.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/21-pin.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/22-chevron-down.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/23-home.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/24-shield.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/25-lock.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/26-keyboard.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/27-sigma.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/28-sparkles.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/29-type.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/30-download.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/31-refresh-cw.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/32-zoom-in.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/33-zoom-out.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/34-maximize.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/35-code.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/36-wand.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/37-package.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/38-file-check.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/39-list-tree.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/40-presentation.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/41-palette.svg"),
+            include_str!("../assets/chrome_icons_acrobat_v2/42-clock.svg"),
+        ]
+    };
+}
+
+const PACK_ACROBAT_CHROME_SVGS: [&str; Icon::COUNT] = embed_acrobat_chrome_pack!();
+
+/// Selectable style for all 42 toolbar, panel, Explorer, Start Page, and Typst Studio icons
+/// rendered via [`icon_view`] and [`icon_view_sized`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum ChromeIconStyle {
+    /// Default: Adobe Acrobat 2026 v2 ("Ecclesia Model") `48x48` pastel-duotone pure-vector SVGs
+    /// matching `EcclesiaPDF`'s exact `pro_tool_icons.rs` design language.
+    #[default]
+    AcrobatModel = 0,
+    /// Previous built-in style: crisp optically-normalized single-color Lucide vector icons.
+    ClassicMonochrome = 1,
+}
+
+impl ChromeIconStyle {
+    /// All selectable toolbar & chrome icon styles in display order.
+    pub const ALL: [Self; 2] = [Self::AcrobatModel, Self::ClassicMonochrome];
+
+    /// Total number of toolbar & chrome icon styles.
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// Stable persisted settings ID (`"acrobat_model"` or `"classic_monochrome"`).
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::AcrobatModel => "acrobat_model",
+            Self::ClassicMonochrome => "classic_monochrome",
+        }
+    }
+
+    /// Parses a persisted settings string into a [`ChromeIconStyle`].
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "acrobat_model" | "acrobat-model" | "acrobat" | "acrobat_2026" | "acrobat_v2"
+            | "ecclesia_model" | "model" | "default" => Some(Self::AcrobatModel),
+            "classic_monochrome" | "classic-monochrome" | "classic" | "monochrome" | "lucide"
+            | "previous" | "minimal" => Some(Self::ClassicMonochrome),
+            _ => None,
+        }
+    }
+
+    /// Human-readable title displayed in **Settings -> Appearance**.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AcrobatModel => "Adobe Acrobat 2026 Model",
+            Self::ClassicMonochrome => "Classic Minimal Monochrome (Previous)",
+        }
+    }
+
+    /// Short description shown below the style title in **Settings -> Appearance**.
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::AcrobatModel => {
+                "42 pastel-duotone 48x48 vectors matching EcclesiaPDF across toolbars, Explorer, panels & Typst Studio"
+            }
+            Self::ClassicMonochrome => {
+                "Previous single-color optically-normalized Lucide vectors across toolbars, panels & Typst Studio"
+            }
+        }
+    }
+}
+
+/// Process-wide active toolbar/chrome icon style (`0 = AcrobatModel`, `1 = ClassicMonochrome`).
+static ACTIVE_CHROME_ICON_STYLE: AtomicU8 = AtomicU8::new(ChromeIconStyle::AcrobatModel as u8);
+
+/// Sets the active toolbar/chrome icon style (`AcrobatModel` default or `ClassicMonochrome` option).
+pub fn set_chrome_icon_style(style: ChromeIconStyle) {
+    ACTIVE_CHROME_ICON_STYLE.store(style as u8, Ordering::Relaxed);
+}
+
+/// Returns the currently active toolbar/chrome [`ChromeIconStyle`].
+#[must_use]
+pub fn active_chrome_icon_style() -> ChromeIconStyle {
+    match ACTIVE_CHROME_ICON_STYLE.load(Ordering::Relaxed) {
+        1 => ChromeIconStyle::ClassicMonochrome,
+        _ => ChromeIconStyle::AcrobatModel,
+    }
+}
 
 /// Process-wide flag controlled by **Settings -> Appearance -> Sync Icon Colors with Active Theme**.
 static ICONS_FOLLOW_THEME: AtomicBool = AtomicBool::new(false);
@@ -389,7 +529,7 @@ impl Icon {
         )
     }
 
-    /// Encodes the optically normalized icon as an inline `data:image/svg+xml;base64,...` URI.
+    /// Encodes the optically normalized monochrome icon as an inline `data:image/svg+xml;base64,...` URI.
     ///
     /// Caches `"currentColor"` URIs statically per icon for zero-allocation UI redraws.
     #[must_use]
@@ -403,6 +543,64 @@ impl Icon {
         }
         encode_svg_uri(&self.to_svg(stroke))
     }
+
+    /// Returns the embedded `48x48` Adobe Acrobat 2026 v2 / Ecclesia Model pure-vector SVG markup.
+    #[must_use]
+    pub const fn acrobat_svg(self) -> &'static str {
+        PACK_ACROBAT_CHROME_SVGS[self.index()]
+    }
+
+    /// Returns the `48x48` Adobe Acrobat 2026 v2 SVG adapted for Light or Dark mode contrast.
+    #[must_use]
+    pub fn acrobat_svg_for_mode(self, dark_mode: bool) -> String {
+        crate::rail_icons::adapt_acrobat_svg_for_mode(self.acrobat_svg(), dark_mode)
+    }
+
+    /// Returns the lazily cached `data:image/svg+xml;base64,...` URI for this icon's `48x48`
+    /// Adobe Acrobat 2026 v2 pastel-duotone SVG in Light mode.
+    #[must_use]
+    pub fn acrobat_data_uri(self) -> String {
+        self.acrobat_data_uri_for_mode(false)
+    }
+
+    /// Returns the lazily cached `data:image/svg+xml;base64,...` URI adapted for Light or Dark mode.
+    #[must_use]
+    pub fn acrobat_data_uri_for_mode(self, dark_mode: bool) -> String {
+        const TOTAL: usize = Icon::COUNT * 2;
+        static ACROBAT_CACHE: [OnceLock<String>; TOTAL] = [const { OnceLock::new() }; TOTAL];
+        let slot = self.index() * 2 + usize::from(dark_mode);
+        ACROBAT_CACHE[slot]
+            .get_or_init(|| encode_svg_uri(&self.acrobat_svg_for_mode(dark_mode)))
+            .clone()
+    }
+
+    /// Returns the lazily cached `data:image/svg+xml;base64,...` URI for this icon's `48x48`
+    /// Adobe Acrobat 2026 v2 SVG harmonized with built-in theme `family_idx`.
+    #[must_use]
+    pub fn acrobat_themed_data_uri(self, family_idx: usize) -> String {
+        self.acrobat_themed_data_uri_for_mode(family_idx, false)
+    }
+
+    /// Returns the lazily cached `data:image/svg+xml;base64,...` URI harmonized with `family_idx`
+    /// and Light or Dark mode.
+    #[must_use]
+    pub fn acrobat_themed_data_uri_for_mode(self, family_idx: usize, dark_mode: bool) -> String {
+        const FAMILY_COUNT: usize = crate::theme::FAMILIES.len();
+        const TOTAL: usize = Icon::COUNT * FAMILY_COUNT * 2;
+        static THEMED_CACHE: [OnceLock<String>; TOTAL] = [const { OnceLock::new() }; TOTAL];
+        let fam = family_idx % FAMILY_COUNT;
+        let slot = (self.index() * FAMILY_COUNT + fam) * 2 + usize::from(dark_mode);
+        THEMED_CACHE[slot]
+            .get_or_init(|| {
+                let recolored = crate::rail_icons::apply_acrobat_theme_palette_for_mode(
+                    self.acrobat_svg(),
+                    fam,
+                    dark_mode,
+                );
+                encode_svg_uri(&recolored)
+            })
+            .clone()
+    }
 }
 
 fn encode_svg_uri(markup: &str) -> String {
@@ -413,24 +611,94 @@ fn encode_svg_uri(markup: &str) -> String {
     )
 }
 
-/// Renders an [`Icon`] at `size_px` using `currentColor` / theme foreground tint.
-///
-/// Passes a `data:image/svg+xml;base64,...` URI so NSH's `ImageSource::inline()` decodes the
-/// vector paths into a native `Drawing` tinted by `.text_color(...)`.
+/// Renders an [`Icon`] at `size_px` using the active [`ChromeIconStyle`] (defaults to the `48x48`
+/// Adobe Acrobat 2026 v2 / Ecclesia Model pastel-duotone SVGs, or switches cleanly to the previous
+/// Classic Minimal Monochrome Lucide icons when selected in Settings). Automatically harmonizes
+/// with the active theme when **Sync Icon Colors with Active Theme** is enabled.
 pub fn icon_view(icon: Icon, size_px: f32) -> impl IntoElement {
-    svg(icon.data_uri("currentColor"))
-        .w(px(size_px))
-        .h(px(size_px))
-        .text_color(icon_theme_tint)
+    svg(move || {
+        let _ = nsh_base::theme();
+        let dark = crate::rail_icons::active_dark_mode();
+        match active_chrome_icon_style() {
+            ChromeIconStyle::AcrobatModel => {
+                if icons_follow_theme() {
+                    icon.acrobat_themed_data_uri_for_mode(
+                        crate::rail_icons::active_theme_family_index(),
+                        dark,
+                    )
+                } else {
+                    icon.acrobat_data_uri_for_mode(dark)
+                }
+            }
+            ChromeIconStyle::ClassicMonochrome => icon.data_uri("currentColor"),
+        }
+    })
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink(0.0)
+    .text_color(icon_theme_tint)
 }
 
-/// Renders an [`Icon`] whose width and height reactively follow `size_px` (e.g. user-adjustable
-/// Typst sidebar & preview toolbar icons).
+/// Renders an [`Icon`] whose width and height reactively follow `size_px` using the active
+/// [`ChromeIconStyle`] (e.g. user-adjustable Typst Studio & preview toolbar icons).
 pub fn icon_view_sized(icon: Icon, size_px: impl Fn() -> f32 + Copy + 'static) -> impl IntoElement {
-    svg(icon.data_uri("currentColor"))
-        .w(move || px(size_px()))
-        .h(move || px(size_px()))
-        .text_color(icon_theme_tint)
+    svg(move || {
+        let _ = nsh_base::theme();
+        let dark = crate::rail_icons::active_dark_mode();
+        match active_chrome_icon_style() {
+            ChromeIconStyle::AcrobatModel => {
+                if icons_follow_theme() {
+                    icon.acrobat_themed_data_uri_for_mode(
+                        crate::rail_icons::active_theme_family_index(),
+                        dark,
+                    )
+                } else {
+                    icon.acrobat_data_uri_for_mode(dark)
+                }
+            }
+            ChromeIconStyle::ClassicMonochrome => icon.data_uri("currentColor"),
+        }
+    })
+    .w(move || px(size_px()))
+    .h(move || px(size_px()))
+    .flex_shrink(0.0)
+    .text_color(icon_theme_tint)
+}
+
+/// Renders an [`Icon`] forced to a specific [`ChromeIconStyle`] (used inside the live preview
+/// swatches in **Settings -> Appearance** so users can compare styles side-by-side).
+pub fn icon_view_preview_style(
+    icon: Icon,
+    size_px: f32,
+    style: ChromeIconStyle,
+    sync_theme: impl Fn() -> bool + Copy + 'static,
+    family_idx: impl Fn() -> usize + Copy + 'static,
+) -> impl IntoElement {
+    svg(move || {
+        let _ = nsh_base::theme();
+        let dark = crate::rail_icons::active_dark_mode();
+        match style {
+            ChromeIconStyle::AcrobatModel => {
+                if sync_theme() {
+                    icon.acrobat_themed_data_uri_for_mode(family_idx(), dark)
+                } else {
+                    icon.acrobat_data_uri_for_mode(dark)
+                }
+            }
+            ChromeIconStyle::ClassicMonochrome => icon.data_uri("currentColor"),
+        }
+    })
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink(0.0)
+    .text_color(move || {
+        let current = nsh_base::theme();
+        if sync_theme() {
+            current.primary
+        } else {
+            current.foreground
+        }
+    })
 }
 
 /// Renders an [`Icon`] at `size_px` with a reactive foreground tint color (used e.g. for white
@@ -576,5 +844,124 @@ mod tests {
             visible_pixels > 40,
             "bold chevron should render substantial crisp stroke area, got {visible_pixels}"
         );
+    }
+
+    #[test]
+    fn all_42_acrobat_model_chrome_svgs_parse_render_colorful_pixels_and_recolor_by_theme() {
+        assert_eq!(ALL_ICONS.len(), Icon::COUNT);
+        for &icon in ALL_ICONS {
+            let markup = icon.acrobat_svg();
+            assert!(
+                markup.contains(r#"viewBox="0 0 48 48""#),
+                "Acrobat chrome icon {icon:?} must use exact 48x48 viewBox"
+            );
+            let uri = icon.acrobat_data_uri();
+            assert!(uri.starts_with("data:image/svg+xml;base64,"));
+
+            let drawing = nsh_core::svg::drawing(markup).unwrap_or_else(|e| {
+                panic!("Acrobat chrome icon {icon:?} failed svg::drawing: {e}")
+            });
+            assert!(
+                !drawing.ops.is_empty(),
+                "Acrobat chrome icon {icon:?} produced empty drawing ops"
+            );
+
+            let raster = nsh_core::svg::rasterize(markup.as_bytes(), 64)
+                .unwrap_or_else(|e| panic!("Acrobat chrome icon {icon:?} failed rasterize: {e}"));
+            let mut visible = 0usize;
+            let mut colorful = 0usize;
+            for px in raster.pixels.as_chunks::<4>().0 {
+                if px[3] > 24 {
+                    visible += 1;
+                    let max_c = px[0].max(px[1]).max(px[2]);
+                    let min_c = px[0].min(px[1]).min(px[2]);
+                    if max_c.saturating_sub(min_c) >= 18 {
+                        colorful += 1;
+                    }
+                }
+            }
+            assert!(
+                visible > 80,
+                "Acrobat chrome icon {icon:?} rendered too few pixels ({visible})"
+            );
+            assert!(
+                colorful > 60,
+                "Acrobat chrome icon {icon:?} must render vivid Acrobat pastel-duotone colors ({colorful})"
+            );
+
+            // Verify theme-synced recoloring produces distinct valid SVGs across theme families.
+            let cobalt = icon.acrobat_themed_data_uri(0);
+            let dracula = icon.acrobat_themed_data_uri(1);
+            let forest = icon.acrobat_themed_data_uri(7);
+            assert_ne!(
+                cobalt, dracula,
+                "icon {icon:?} must recolor Cobalt vs Dracula"
+            );
+            assert_ne!(
+                dracula, forest,
+                "icon {icon:?} must recolor Dracula vs Forest"
+            );
+
+            // Verify Light & Dark mode SVGs both rasterize cleanly with no leaked placeholders.
+            let light_svg = icon.acrobat_svg_for_mode(false);
+            let dark_svg = icon.acrobat_svg_for_mode(true);
+            assert!(!light_svg.contains("#FEFEFE") && !dark_svg.contains("#FEFEFE"));
+            assert!(!dark_svg.contains("__DARK_SLOT_"));
+            assert_ne!(light_svg, dark_svg);
+            let dark_raster = nsh_core::svg::rasterize(dark_svg.as_bytes(), 64)
+                .unwrap_or_else(|e| panic!("Acrobat dark chrome {icon:?} failed rasterize: {e}"));
+            let dark_visible = dark_raster
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 24)
+                .count();
+            assert!(dark_visible > 80);
+        }
+
+        // Settings gear center & Home door must be genuinely transparent cutouts in Dark mode.
+        let gear_dark = Icon::Settings.acrobat_svg_for_mode(true);
+        let gear_raster = nsh_core::svg::rasterize(gear_dark.as_bytes(), 96).expect("gear raster");
+        let center_idx = (48 * gear_raster.width as usize + 48) * 4;
+        assert_eq!(
+            gear_raster.pixels[center_idx + 3],
+            0,
+            "chrome Settings gear hole must be transparent in Dark mode"
+        );
+
+        let search_light = Icon::Search.acrobat_svg_for_mode(false);
+        assert!(
+            !search_light.contains("#FFFFFF") && search_light.contains("#C47F05"),
+            "chrome Search icon must have high-contrast Light-mode amber & visible arc"
+        );
+    }
+
+    #[test]
+    fn chrome_icon_style_defaults_to_acrobat_model_and_switches_cleanly() {
+        assert_eq!(ChromeIconStyle::default(), ChromeIconStyle::AcrobatModel);
+        assert_eq!(
+            ChromeIconStyle::from_id("acrobat_model"),
+            Some(ChromeIconStyle::AcrobatModel)
+        );
+        assert_eq!(
+            ChromeIconStyle::from_id("classic_monochrome"),
+            Some(ChromeIconStyle::ClassicMonochrome)
+        );
+        assert_eq!(
+            ChromeIconStyle::from_id("previous"),
+            Some(ChromeIconStyle::ClassicMonochrome)
+        );
+        assert_eq!(ChromeIconStyle::from_id("unknown"), None);
+
+        let prev = active_chrome_icon_style();
+        set_chrome_icon_style(ChromeIconStyle::ClassicMonochrome);
+        assert_eq!(
+            active_chrome_icon_style(),
+            ChromeIconStyle::ClassicMonochrome
+        );
+        set_chrome_icon_style(ChromeIconStyle::AcrobatModel);
+        assert_eq!(active_chrome_icon_style(), ChromeIconStyle::AcrobatModel);
+        set_chrome_icon_style(prev);
     }
 }
