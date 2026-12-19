@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use ecclesia_ui::app_icons::AppIconStyle;
 use ecclesia_ui::icons::ChromeIconStyle;
 use ecclesia_ui::rail_icons::RailIconPack;
+pub use ecclesia_ui::ui_scale::{
+    DEFAULT_UI_FONT_SIZE_PX, DEFAULT_UI_ZOOM_PCT, MAX_UI_FONT_SIZE_PX, MAX_UI_ZOOM_PCT,
+    MIN_UI_FONT_SIZE_PX, MIN_UI_ZOOM_PCT, UI_FONT_SIZE_STEP_PX, UI_ZOOM_STEP_PCT,
+    clamp_ui_font_size_px, clamp_ui_zoom_pct,
+};
 use nsh_base::editor::EditorScrollBeyond;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +27,15 @@ pub const TYPST_ICON_SIZE_MAX: u16 = 36;
 pub const TYPST_ICON_SIZE_DEFAULT: u16 = 20;
 /// Increment/decrement step (in px) for Typst icon size controls.
 pub const TYPST_ICON_SIZE_STEP: u16 = 2;
+
+/// Minimum user-selectable size (in px) for filetype icons shown on opened file tabs.
+pub const TAB_ICON_SIZE_MIN: u16 = 12;
+/// Maximum user-selectable size (in px) for filetype icons shown on opened file tabs.
+pub const TAB_ICON_SIZE_MAX: u16 = 32;
+/// Default size (in px) for filetype icons shown on opened file tabs (matches the Home icon).
+pub const TAB_ICON_SIZE_DEFAULT: u16 = TYPST_ICON_SIZE_DEFAULT;
+/// Increment/decrement step (in px) for open-tab filetype icon size controls.
+pub const TAB_ICON_SIZE_STEP: u16 = 2;
 
 /// Minimum user-selectable icon size (in px) for Home / Start Page items.
 pub const START_PAGE_ICON_SIZE_MIN: u16 = 14;
@@ -222,6 +236,9 @@ pub struct UserSettings {
     /// User-configurable size in pixels (`12..=36`, default `20`) for Typst Studio / Preview
     /// toolbar icons and activity rail controls.
     pub typst_icon_size_px: u16,
+    /// User-configurable size in pixels (`12..=32`, default `20` matching the Home icon) for
+    /// filetype icons displayed to the left of each opened file tab title.
+    pub tab_icon_size_px: u16,
     /// User-configurable box size in pixels (`42..=128`, default `64`) for left Typst Studio
     /// Math & Typst symbol tiles (`Ctrl+Wheel` / `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
     pub typst_symbol_box_size_px: u16,
@@ -337,6 +354,10 @@ pub struct UserSettings {
     /// Preferred primary font size in pixels (`11..=26`, default `16`) for Home / Start Page Quick
     /// Actions, Workspaces, Open Tabs, and Capability cards.
     pub start_page_font_size_px: u16,
+    /// Overall user interface scale percentage (`50..=300`, default `100`) matching `EcclesiaPDF`.
+    pub ui_zoom_pct: u16,
+    /// Base UI font size in logical pixels (`10..=24`, default `14`) for chrome labels and menus.
+    pub ui_font_size_px: u16,
     /// When `true`, activates OS-level screen-capture protection ("Privacy Shield", desktop
     /// equivalent of mobile `FLAG_SECURE`): blocks screenshots and screen recording across all
     /// open Ecclesia Editor windows (`SetWindowDisplayAffinity` on Windows, `NSWindowSharingNone`
@@ -354,6 +375,7 @@ impl Default for UserSettings {
             typst_preview_dark_mode: false,
             typst_preview_bg_theme: "original".to_owned(),
             typst_icon_size_px: TYPST_ICON_SIZE_DEFAULT,
+            tab_icon_size_px: TAB_ICON_SIZE_DEFAULT,
             typst_symbol_box_size_px: TYPST_SYMBOL_BOX_SIZE_DEFAULT,
             typst_symbol_show_names: true,
             typst_symbol_fill_pct: TYPST_SYMBOL_FILL_PCT_DEFAULT,
@@ -405,6 +427,8 @@ impl Default for UserSettings {
             sync_icons_with_theme: false,
             start_page_icon_size_px: START_PAGE_ICON_SIZE_DEFAULT,
             start_page_font_size_px: START_PAGE_FONT_SIZE_DEFAULT,
+            ui_zoom_pct: DEFAULT_UI_ZOOM_PCT,
+            ui_font_size_px: DEFAULT_UI_FONT_SIZE_PX,
             prevent_screen_capture: false,
         }
     }
@@ -598,6 +622,25 @@ impl UserSettings {
     pub fn clamped_scroll_beyond_last_line_count(&self) -> u32 {
         self.scroll_beyond_last_line_count
             .clamp(SCROLL_BEYOND_LINES_MIN, SCROLL_BEYOND_LINES_MAX)
+    }
+
+    /// Returns [`Self::ui_zoom_pct`] clamped to `50..=300` percent.
+    #[must_use]
+    pub const fn clamped_ui_zoom_pct(&self) -> u16 {
+        clamp_ui_zoom_pct(self.ui_zoom_pct)
+    }
+
+    /// Returns [`Self::ui_font_size_px`] clamped to `10..=24` logical pixels.
+    #[must_use]
+    pub const fn clamped_ui_font_size_px(&self) -> u16 {
+        clamp_ui_font_size_px(self.ui_font_size_px)
+    }
+
+    /// Returns [`Self::tab_icon_size_px`] clamped to `12..=32` logical pixels.
+    #[must_use]
+    pub fn clamped_tab_icon_size(&self) -> u16 {
+        self.tab_icon_size_px
+            .clamp(TAB_ICON_SIZE_MIN, TAB_ICON_SIZE_MAX)
     }
 
     /// Builds an [`ecclesia_typst::MathConcealConfig`] from the user's persisted Typst math
@@ -948,6 +991,7 @@ mod tests {
             typst_preview_dark_mode: true,
             typst_preview_bg_theme: "sepia".to_owned(),
             typst_icon_size_px: 24,
+            tab_icon_size_px: 22,
             typst_symbol_box_size_px: 82,
             typst_symbol_show_names: false,
             typst_symbol_fill_pct: 88,
@@ -1002,11 +1046,15 @@ mod tests {
             sync_icons_with_theme: true,
             start_page_icon_size_px: 30,
             start_page_font_size_px: 20,
+            ui_zoom_pct: 125,
+            ui_font_size_px: 16,
             prevent_screen_capture: true,
         };
         settings.save(&dir).expect("save settings");
         let loaded = UserSettings::load(&dir);
         assert_eq!(loaded, settings);
+        assert_eq!(loaded.clamped_ui_zoom_pct(), 125);
+        assert_eq!(loaded.clamped_ui_font_size_px(), 16);
         assert_eq!(loaded.parsed_app_icon_style(), AppIconStyle::Icon08);
         assert_eq!(
             loaded.parsed_rail_icon_pack(),

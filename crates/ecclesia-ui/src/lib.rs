@@ -6,8 +6,10 @@
 
 pub mod app_icons;
 pub mod controls;
+pub mod file_icons;
 pub mod icons;
 pub mod privacy;
 pub mod rail_icons;
 pub mod scrollbar;
 pub mod theme;
+pub mod ui_scale;

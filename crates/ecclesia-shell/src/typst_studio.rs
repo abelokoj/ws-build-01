@@ -792,11 +792,11 @@ fn quick_action_bar(
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .child(when(
                     move || cx.preview_dark.get(),
-                    move || icon_view(Icon::Sun, 13.0),
+                    move || icon_view(Icon::Sun, 16.0),
                 ))
                 .child(when(
                     move || !cx.preview_dark.get(),
-                    move || icon_view(Icon::Moon, 13.0),
+                    move || icon_view(Icon::Moon, 16.0),
                 ))
                 .child(
                     text(move || {
@@ -3329,11 +3329,11 @@ fn compact_icon_action(
         .on_press(on_press)
         .accessibility_label(a11y_label)
         .selected(selected)
-        .h(px(26.0))
-        .px(px(6.0))
+        .h(px(28.0))
+        .px(px(7.0))
         .flex_row()
         .items_center()
-        .gap_1()
+        .gap(px(5.0))
         .rounded(move || theme().radius * 0.6)
         .bg(move || theme().secondary)
         .border_1()
@@ -3342,7 +3342,7 @@ fn compact_icon_action(
         .selected_style(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.84))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(icon_view(icon, 13.0))
+        .child(icon_view(icon, 16.0))
         .child(
             text(label)
                 .text_xs()

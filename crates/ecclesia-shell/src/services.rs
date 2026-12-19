@@ -909,6 +909,25 @@ impl ShellServices {
         show
     }
 
+    /// Returns the active persisted `settings.json` path (creating it on disk if not yet written)
+    /// so the Settings sidebar's "Open settings.json" button always opens the live configuration.
+    pub fn ensure_settings_file_path(&self) -> PathBuf {
+        let target = if self.use_global_settings {
+            UserSettings::global_file_path()
+                .unwrap_or_else(|| UserSettings::file_path(&self.workspace_root))
+        } else {
+            UserSettings::file_path(&self.workspace_root)
+        };
+        if !target.exists() {
+            if self.use_global_settings {
+                let _ = self.user_settings.save_global();
+            } else {
+                let _ = self.user_settings.save(&self.workspace_root);
+            }
+        }
+        target
+    }
+
     /// Persists the user's selected flagship [`AppIconStyle`] to workspace settings (when active
     /// or hermetic) and to OS-global `settings.json` (when `use_global_settings` is enabled so
     /// `ecclesia-app` restores the chosen icon on startup).
@@ -970,6 +989,51 @@ impl ShellServices {
         if self.use_global_settings {
             let _ = self.user_settings.save_global();
         }
+    }
+
+    /// Persists the overall interface scale percentage (`50..=300`, default `100`) to workspace
+    /// and global `settings.json` so it restores immediately on launch.
+    pub fn save_ui_zoom_pct(&mut self, zoom_pct: u16) -> u16 {
+        let clamped = crate::settings::clamp_ui_zoom_pct(zoom_pct);
+        self.user_settings.ui_zoom_pct = clamped;
+        if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
+            let _ = self.user_settings.save(&self.workspace_root);
+        }
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
+        clamped
+    }
+
+    /// Persists the base UI font size in pixels (`10..=24`, default `14`) to workspace and global
+    /// `settings.json` so chrome text sizing restores immediately on launch.
+    pub fn save_ui_font_size_px(&mut self, font_size_px: u16) -> u16 {
+        let clamped = crate::settings::clamp_ui_font_size_px(font_size_px);
+        self.user_settings.ui_font_size_px = clamped;
+        if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
+            let _ = self.user_settings.save(&self.workspace_root);
+        }
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
+        clamped
+    }
+
+    /// Persists the opened file tab filetype icon size (`12..=32`, default `20` matching the Home
+    /// icon) to workspace and global `settings.json`.
+    pub fn save_tab_icon_size(&mut self, size_px: u16) -> u16 {
+        let clamped = size_px.clamp(
+            crate::settings::TAB_ICON_SIZE_MIN,
+            crate::settings::TAB_ICON_SIZE_MAX,
+        );
+        self.user_settings.tab_icon_size_px = clamped;
+        if !self.use_global_settings || UserSettings::file_path(&self.workspace_root).exists() {
+            let _ = self.user_settings.save(&self.workspace_root);
+        }
+        if self.use_global_settings {
+            let _ = self.user_settings.save_global();
+        }
+        clamped
     }
 
     /// Persists editor view & writing preferences (`word_wrap`, `spell_check_enabled`,

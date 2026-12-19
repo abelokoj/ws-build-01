@@ -150,3 +150,8 @@ opt-level = 3
 
 [profile.dev.package.pygments-rs]
 opt-level = 3
+
+# Patch nsh-platform-windows (v0.9.0) for live process-wide overall UI scale (50%-300%)
+# and UI font scaling (exact EcclesiaPDF pattern).
+[patch."https://github.com/longbridge/nsh"]
+nsh-platform-windows = { path = "third_party/nsh-platform-windows" }

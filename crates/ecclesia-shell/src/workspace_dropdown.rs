@@ -150,6 +150,7 @@ fn display_workspace_name(raw: &str) -> String {
 pub fn workspace_switcher_button(
     wb: Signal<WorkbenchState>,
     dialog_state: Signal<WorkspaceDialogState>,
+    icon_size_px: Signal<u16>,
     on_toggle: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let name = move || {
@@ -170,11 +171,11 @@ pub fn workspace_switcher_button(
             .expanded(move || Some(dialog_state.get() == WorkspaceDialogState::Switcher))
             .on_press(on_toggle)
             .cursor(Cursor::Pointer)
-            .h(px(28.0))
+            .h(move || px((f32::from(icon_size_px.get()) + 10.0).clamp(28.0, 36.0)))
             .max_w(px(240.0))
             .overflow_hidden()
             .px_2()
-            .gap(px(6.0))
+            .gap(px(7.0))
             .flex_row()
             .items_center()
             .rounded(px(6.0))
@@ -188,7 +189,8 @@ pub fn workspace_switcher_button(
                             (ws.id, ws.custom_icon.clone())
                         })
                 });
-                workspace_icon_view(ws_id, icon, 15.0, move || {
+                let icon_px = (f32::from(icon_size_px.get()) * 0.96).clamp(18.0, 26.0);
+                workspace_icon_view(ws_id, icon, icon_px, move || {
                     let current = theme();
                     if ecclesia_ui::icons::icons_follow_theme() {
                         current.primary
@@ -203,13 +205,13 @@ pub fn workspace_switcher_button(
                     .min_w(px(0.0))
                     .number_of_lines(1_u32)
                     .text_overflow(EllipsizeMode::Middle)
-                    .text_size(px(13.0))
+                    .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || theme().sidebar_foreground),
             )
             .child(view().flex_shrink(0.0).child(icon_view_tinted(
                 Icon::ChevronDown,
-                12.0,
+                14.5,
                 move || theme().muted_foreground,
             ))),
     )

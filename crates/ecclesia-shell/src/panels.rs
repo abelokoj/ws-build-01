@@ -21,7 +21,8 @@ use ecclesia_ui::controls::{
     ButtonVariant, action_button, bar_tooltip, close_hover_fg, close_hover_red, close_x_button,
     left_accent_bar, pill_badge, search_input, search_input_with_clear, sidebar_button,
 };
-use ecclesia_ui::icons::{Icon, icon_view, icon_view_tinted};
+use ecclesia_ui::file_icons::{FileTypeIcon, file_type_icon_view};
+use ecclesia_ui::icons::{Icon, icon_view_sized, icon_view_tinted};
 use nsh_base::{button, input, theme};
 use nsh_core::element::{AdaptiveColor, BorderCurve, View, cleanup};
 use nsh_core::prelude::*;
@@ -69,6 +70,7 @@ pub(crate) struct PanelContext {
     pub current_cursor_line: Signal<u32>,
     pub scratch_home_dir: Signal<String>,
     pub explorer_hide_binaries: Signal<bool>,
+    pub typst_icon_size_px: Signal<u16>,
     pub typst_studio: TypstStudioContext,
 }
 
@@ -126,26 +128,29 @@ pub(crate) fn side_panel_drawer(
         // Drawer Header Row
         .child(
             view()
-                .h(px(38.0))
+                .h(move || px((f32::from(cx.typst_icon_size_px.get()) + 20.0).clamp(42.0, 48.0)))
                 .px(px(12.0))
                 .flex_row()
                 .items_center()
-                .gap(px(7.0))
+                .gap(px(8.0))
                 .bg(move || theme().sidebar)
                 .border_b_1()
                 .border_color(move || theme().border)
                 .child(dynamic(move || {
                     let icon = cx.active_panel.get().map_or(Icon::PanelLeft, panel_icon);
+                    let size_sig = cx.typst_icon_size_px;
                     view()
                         .flex_shrink(0.0)
                         .items_center()
                         .justify_center()
-                        .child(icon_view(icon, 15.0))
+                        .child(icon_view_sized(icon, move || {
+                            f32::from(size_sig.get()).clamp(20.0, 26.0)
+                        }))
                         .into_element()
                 }))
                 .child(
                     text(move || cx.active_panel.get().map_or("PANEL", SidePanel::heading))
-                        .text_size(px(11.0))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
                         .letter_spacing(px(0.5))
                         .text_color(move || theme().foreground)
@@ -159,8 +164,8 @@ pub(crate) fn side_panel_drawer(
                         .accessibility_label("Toggle Docked or Floating Sidebar")
                         .tooltip(bar_tooltip("Toggle Docked vs Floating Sidebar"))
                         .cursor(Cursor::Pointer)
-                        .h(px(22.0))
-                        .px(px(7.0))
+                        .h(px(26.0))
+                        .px(px(10.0))
                         .flex_shrink(0.0)
                         .rounded(px(6.0))
                         .border_curve(BorderCurve::Continuous)
@@ -180,16 +185,16 @@ pub(crate) fn side_panel_drawer(
                                     "Docked"
                                 }
                             })
-                            .text_size(px(10.0))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().muted_foreground),
+                            .text_color(move || theme().foreground),
                         ),
                 )
                 .child(close_x_button(
                     "Hide Sidebar (F4)",
-                    22.0,
-                    11.0,
-                    5.0,
+                    26.0,
+                    15.0,
+                    6.0,
                     move || dispatch(CommandId::ToggleSidePanel),
                 )),
         )
@@ -513,33 +518,31 @@ fn card_divider() -> impl IntoElement {
 
 fn explorer_toolbar_icon_button(
     icon: Icon,
+    icon_size_px: Signal<u16>,
     tip: &'static str,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let hovered = signal(false);
+    let btn_box = move || {
+        let icon_px = (f32::from(icon_size_px.get()) * 0.92).clamp(18.0, 24.0);
+        px((icon_px + 8.0).clamp(26.0, 32.0))
+    };
     button()
         .on_press(on_press)
         .accessibility_label(tip)
         .tooltip(bar_tooltip(tip))
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .cursor(Cursor::Pointer)
-        .w(px(22.0))
-        .h(px(22.0))
+        .w(btn_box)
+        .h(btn_box)
         .flex_shrink(0.0)
-        .rounded(px(5.0))
+        .rounded(px(6.0))
         .border_curve(BorderCurve::Continuous)
         .items_center()
         .justify_center()
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.82))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(icon_view_tinted(icon, 12.5, move || {
-            if hovered.get() {
-                theme().foreground
-            } else {
-                theme().muted_foreground
-            }
+        .child(icon_view_sized(icon, move || {
+            (f32::from(icon_size_px.get()) * 0.92).clamp(18.0, 24.0)
         }))
 }
 
@@ -696,8 +699,8 @@ fn explorer_panel(
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
-                .px(px(8.0))
-                .py(px(5.0))
+                .px(px(9.0))
+                .py(px(6.0))
                 .rounded(px(7.0))
                 .border_curve(BorderCurve::Continuous)
                 .bg(move || theme().muted.opacity(0.5))
@@ -709,7 +712,7 @@ fn explorer_panel(
                         let name = cx_header.services.with(|s| s.workspace_folder_name());
                         format!("WORKSPACE: {}", name.to_uppercase())
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::BOLD)
                     .letter_spacing(px(0.35))
                     .text_color(move || theme().foreground)
@@ -719,6 +722,7 @@ fn explorer_panel(
                 )
                 .child(explorer_toolbar_icon_button(
                     Icon::Plus,
+                    cx_header.typst_icon_size_px,
                     "New File in Workspace",
                     move || {
                         new_folder_open.set(false);
@@ -731,6 +735,7 @@ fn explorer_panel(
                 ))
                 .child(explorer_toolbar_icon_button(
                     Icon::Folder,
+                    cx_header.typst_icon_size_px,
                     "New Folder in Workspace",
                     move || {
                         new_file_open.set(false);
@@ -743,6 +748,7 @@ fn explorer_panel(
                 ))
                 .child(explorer_toolbar_icon_button(
                     Icon::RefreshCw,
+                    cx_header.typst_icon_size_px,
                     "Refresh Explorer",
                     move || {
                         cx_header.workspace_root_rev.update(|r| *r += 1);
@@ -750,6 +756,7 @@ fn explorer_panel(
                 ))
                 .child(explorer_toolbar_icon_button(
                     Icon::ListTree,
+                    cx_header.typst_icon_size_px,
                     "Collapse All Folders",
                     move || {
                         cx_header.expanded_dirs.update(HashSet::clear);
@@ -768,24 +775,29 @@ fn explorer_panel(
                         .tooltip(bar_tooltip("Open Folder from Disk (Ctrl+K O)"))
                         .cursor(Cursor::Pointer)
                         .flex_1()
-                        .h(px(26.0))
-                        .px(px(8.0))
+                        .h(move || {
+                            px((f32::from(cx_header.typst_icon_size_px.get()) + 12.0)
+                                .clamp(32.0, 38.0))
+                        })
+                        .px(px(10.0))
                         .rounded(px(6.0))
                         .border_curve(BorderCurve::Continuous)
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(5.0))
+                        .gap(px(6.0))
                         .bg(move || theme().card)
                         .border_1()
                         .border_color(move || theme().border)
                         .hover(|s| s.bg(move || theme().accent))
                         .active(|s| s.opacity(0.84))
                         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                        .child(icon_view_tinted(Icon::Folder, 12.0, move || theme().primary))
+                        .child(icon_view_sized(Icon::Folder, move || {
+                            (f32::from(cx_header.typst_icon_size_px.get()) * 0.92).clamp(18.0, 24.0)
+                        }))
                         .child(
                             text("Open Folder")
-                                .text_size(px(11.0))
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().foreground),
                         ),
@@ -796,26 +808,29 @@ fn explorer_panel(
                         .accessibility_label("Open Scratch Home Folder")
                         .tooltip(bar_tooltip("Switch Explorer to your Scratch / Home Folder"))
                         .cursor(Cursor::Pointer)
-                        .h(px(26.0))
-                        .px(px(9.0))
+                        .h(move || {
+                            px((f32::from(cx_header.typst_icon_size_px.get()) + 12.0)
+                                .clamp(32.0, 38.0))
+                        })
+                        .px(px(10.0))
                         .rounded(px(6.0))
                         .border_curve(BorderCurve::Continuous)
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(5.0))
+                        .gap(px(6.0))
                         .bg(move || theme().card)
                         .border_1()
                         .border_color(move || theme().border)
                         .hover(|s| s.bg(move || theme().accent))
                         .active(|s| s.opacity(0.84))
                         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                        .child(icon_view_tinted(Icon::Home, 12.0, move || {
-                            theme().muted_foreground
+                        .child(icon_view_sized(Icon::Home, move || {
+                            (f32::from(cx_header.typst_icon_size_px.get()) * 0.92).clamp(18.0, 24.0)
                         }))
                         .child(
                             text("Scratch")
-                                .text_size(px(11.0))
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().foreground),
                         ),
@@ -999,36 +1014,44 @@ fn explorer_panel(
 
                 let leading_glyph = if is_dir {
                     view()
-                        .w(px(10.0))
+                        .w(px(14.0))
                         .flex_shrink(0.0)
                         .items_center()
                         .justify_center()
                         .child(
                             text(move || if row_sig.get().expanded { "▾" } else { "▸" })
-                                .text_size(px(10.0))
+                                .text_size(px(12.5))
                                 .text_color(move || theme().muted_foreground),
                         )
                         .into_element()
                 } else {
                     view()
-                        .w(px(10.0))
+                        .w(px(14.0))
                         .flex_shrink(0.0)
                         .items_center()
                         .justify_center()
                         .child(
                             view()
-                                .w(px(6.0))
-                                .h(px(6.0))
+                                .w(px(7.0))
+                                .h(px(7.0))
                                 .rounded_full()
                                 .bg(move || file_accent.dot_color()),
                         )
                         .into_element()
                 };
 
+                let tree_icon_sig = cx_open.typst_icon_size_px;
+                let file_icon_kind = FileTypeIcon::from_filename(&name_for_click);
                 let entry_icon = if is_dir {
-                    icon_view(Icon::Folder, 14.0).into_element()
+                    icon_view_sized(Icon::Folder, move || {
+                        (f32::from(tree_icon_sig.get()) * 0.96).clamp(19.0, 25.0)
+                    })
+                    .into_element()
                 } else {
-                    icon_view(Icon::FileText, 13.5).into_element()
+                    file_type_icon_view(file_icon_kind, move || {
+                        (f32::from(tree_icon_sig.get()) * 0.94).clamp(18.5, 24.0)
+                    })
+                    .into_element()
                 };
 
                 let main_row_btn = button()
@@ -1058,13 +1081,13 @@ fn explorer_panel(
                     .flex_row()
                     .items_center()
                     .justify_start()
-                    .gap(px(5.0))
+                    .gap(px(6.0))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(leading_glyph)
                     .child(entry_icon)
                     .child(
                         text(move || row_sig.get().name)
-                            .text_xs()
+                            .text_size(px(13.0))
                             .text_left()
                             .number_of_lines(1)
                             .style_when(
@@ -1148,7 +1171,7 @@ fn explorer_panel(
 
                 let mut row_bar = view()
                     .w_full()
-                    .h(px(26.0))
+                    .h(move || px((f32::from(tree_icon_sig.get()) + 10.0).clamp(28.0, 36.0)))
                     .flex_row()
                     .items_center()
                     .gap(px(2.0))
@@ -1171,8 +1194,8 @@ fn explorer_panel(
                             .absolute()
                             .left(px(0.0))
                             .top(px(5.0))
+                            .bottom(px(5.0))
                             .w(px(2.5))
-                            .h(px(16.0))
                             .rounded(px(1.25))
                             .bg(move || theme().primary)
                             .opacity(move || if is_active_doc.get() { 1.0_f32 } else { 0.0_f32 }),
@@ -1246,8 +1269,8 @@ fn explorer_panel(
                                         })
                                     })
                                 })
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(px(24.0))
+                                .h(px(24.0))
                                 .flex_shrink(0.0)
                                 .items_center()
                                 .justify_center()
@@ -1263,7 +1286,7 @@ fn explorer_panel(
                                 .focus_visible(|s| {
                                     s.outline(px(2.0)).outline_color(move || theme().ring)
                                 })
-                                .child(icon_view_tinted(Icon::Pin, 10.5, move || {
+                                .child(icon_view_tinted(Icon::Pin, 14.5, move || {
                                     if is_main_typst.get() {
                                         theme().primary
                                     } else {
@@ -1302,8 +1325,8 @@ fn explorer_panel(
                                                 rename_target.set(Some(ren_path.clone()));
                                             }
                                         })
-                                        .h(px(20.0))
-                                        .px(px(5.0))
+                                        .h(px(22.0))
+                                        .px(px(6.0))
                                         .items_center()
                                         .justify_center()
                                         .rounded(px(4.0))
@@ -1311,7 +1334,7 @@ fn explorer_panel(
                                         .hover(|s| s.bg(move || theme().secondary))
                                         .child(
                                             text("Ren")
-                                                .text_size(px(9.5))
+                                                .text_size(px(11.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(move || theme().muted_foreground),
                                         ),
@@ -1337,15 +1360,15 @@ fn explorer_panel(
                                                 delete_confirm_target.set(Some(del_path.clone()));
                                             }
                                         })
-                                        .w(px(20.0))
-                                        .h(px(20.0))
+                                        .w(px(24.0))
+                                        .h(px(24.0))
                                         .items_center()
                                         .justify_center()
                                         .rounded(px(4.0))
                                         .border_curve(BorderCurve::Continuous)
                                         .hover(|s| s.bg(close_hover_red))
                                         .active(|s| s.opacity(0.84))
-                                        .child(icon_view_tinted(Icon::Trash, 10.5, move || {
+                                        .child(icon_view_tinted(Icon::Trash, 14.5, move || {
                                             if del_hovered.get() {
                                                 close_hover_fg()
                                             } else {

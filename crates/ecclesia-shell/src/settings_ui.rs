@@ -1,79 +1,109 @@
-//! Persistent User Settings modal with categorized sidebar navigation, live search filtering,
-//! Light/Dark appearance selector, theme presets, Typst preview background swatches, editor font
-//! and writing controls, Typst Experience & Smooth Scrolling toggles, startup/privacy controls,
-//! and system `typst`/`tinymist` toolchain paths.
+//! Ecclesia Editor Settings Window modeled directly on `EcclesiaPDF`'s `settings_window.rs`
+//! (nsh.dev documentation style):
+//! - Full-height left navigation sidebar (`248px`) with `"Settings"` title, embedded live search
+//!   field across every setting row, grouped **`General`** / hairline / **`Advanced`** sections,
+//!   clean `34px` rounded active-fill nav rows, and a footer with automatic-save status,
+//!   `"Open settings.json"`, and `"Reset All Defaults"`.
+//! - Full-height scrollable right content pane (`px(28) py(24)`) with structural `ContentKey`
+//!   memoization (so typing in numeric unit boxes never drops focus), docs-style `24px` SemiBold
+//!   page heading + `13.5px` summary, and grouped `10px`-rounded popover cards of hairline-divided
+//!   rows (label + description on the left, compact control on the right).
+//! - Exact `EcclesiaPDF` `[ − | value unit | + ]` editable numeric unit input boxes (`px`, `pt`,
+//!   `lines`, `%`) for every sized setting, alongside segmented controls, dropdown popovers, and
+//!   compact live icon pack pickers.
+
+use std::sync::OnceLock;
 
 use ecclesia_modal::InputProfile;
+use ecclesia_search::{Base64Variant, base64_encode};
 use ecclesia_typst::PreviewBackgroundTheme;
 use ecclesia_ui::app_icons::AppIconStyle;
-use ecclesia_ui::controls::{
-    ButtonVariant, action_button, close_action_button, left_accent_bar, pill_badge, search_input,
-    search_input_with_clear, surface_card, toggle_switch,
+use ecclesia_ui::controls::{close_x_button, pill_badge, toggle_switch};
+use ecclesia_ui::icons::{
+    ChromeIconStyle, Icon, icon_view, icon_view_preview_style, icon_view_tinted,
 };
-use ecclesia_ui::icons::{ChromeIconStyle, Icon, icon_view_preview_style, icon_view_tinted};
 use ecclesia_ui::rail_icons::{RailIcon, RailIconPack, rail_icon_view_themed};
 use ecclesia_ui::theme::{DEFAULT_CODE_FONT_STACK, FAMILIES};
-use nsh_base::{button, input, theme};
-use nsh_core::element::{BorderCurve, ClaimRequest, TouchClaim, View};
+use nsh_base::{PopoverEvent, button, input, popover, theme, toggle};
+use nsh_core::element::{ClaimRequest, TouchClaim, View};
 use nsh_core::prelude::*;
 
 use crate::mini_animate::{CursorMotionStyle, MotionMode, modal_enter_motion};
 use crate::settings::{
-    CurrentLineStyle, SCROLL_BEYOND_LINES_DEFAULT, SCROLL_BEYOND_LINES_MAX,
-    SCROLL_BEYOND_LINES_MIN, START_PAGE_FONT_SIZE_DEFAULT, START_PAGE_FONT_SIZE_STEP,
-    START_PAGE_ICON_SIZE_DEFAULT, START_PAGE_ICON_SIZE_STEP, TYPST_SYMBOL_FILL_PCT_DEFAULT,
+    CurrentLineStyle, MAX_UI_FONT_SIZE_PX, MAX_UI_ZOOM_PCT, MIN_UI_FONT_SIZE_PX, MIN_UI_ZOOM_PCT,
+    SCROLL_BEYOND_LINES_MAX, SCROLL_BEYOND_LINES_MIN, START_PAGE_FONT_SIZE_MAX,
+    START_PAGE_FONT_SIZE_MIN, START_PAGE_FONT_SIZE_STEP, START_PAGE_ICON_SIZE_MAX,
+    START_PAGE_ICON_SIZE_MIN, START_PAGE_ICON_SIZE_STEP, TAB_ICON_SIZE_MAX, TAB_ICON_SIZE_MIN,
+    TAB_ICON_SIZE_STEP, TYPST_ICON_SIZE_MAX, TYPST_ICON_SIZE_MIN, TYPST_ICON_SIZE_STEP,
     TYPST_SYMBOL_FILL_PCT_MAX, TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_STEP,
-    step_scroll_beyond_lines,
+    UI_FONT_SIZE_STEP_PX, UI_ZOOM_STEP_PCT,
 };
 use crate::typst_preview::TypstLiveState;
 
-/// Default dimensions `(width, height)` for the resizable in-window Settings fallback modal.
-pub(crate) const SETTINGS_FALLBACK_DEFAULT_SIZE: (f32, f32) = (940.0, 660.0);
-const SETTINGS_FALLBACK_MIN_WIDTH: f32 = 620.0;
+/// Default dimensions `(width, height)` for the resizable in-window Settings fallback modal
+/// (matching `EcclesiaPDF`'s `DIALOG_WIDTH x DIALOG_HEIGHT`).
+pub(crate) const SETTINGS_FALLBACK_DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
+const SETTINGS_FALLBACK_MIN_WIDTH: f32 = 640.0;
 const SETTINGS_FALLBACK_MAX_WIDTH: f32 = 1480.0;
-const SETTINGS_FALLBACK_MIN_HEIGHT: f32 = 420.0;
+const SETTINGS_FALLBACK_MIN_HEIGHT: f32 = 440.0;
 const SETTINGS_FALLBACK_MAX_HEIGHT: f32 = 1040.0;
 
-/// Maximum readable content width inside the right Settings column (`ui-ux-pro-max` readable measure).
-const SETTINGS_CONTENT_MAX_WIDTH: f32 = 780.0;
-/// Left category navigation rail width inside Settings.
-const SETTINGS_NAV_WIDTH: f32 = 216.0;
+/// Left section navigation sidebar width in logical pixels (matching `EcclesiaPDF`).
+const SIDEBAR_WIDTH: f32 = 248.0;
+/// Height of each section navigation button in the sidebar (matching `EcclesiaPDF`).
+const SIDEBAR_ROW_HEIGHT: f32 = 34.0;
+/// Corner radius of grouped settings cards (matching `EcclesiaPDF`).
+const CARD_RADIUS: f32 = 10.0;
+/// Corner radius of standard controls and sidebar inputs (matching `EcclesiaPDF`).
+const CONTROL_RADIUS: f32 = 6.0;
 
-/// Navigation category inside the Settings modal sidebar.
+/// Top-level sections listed in the settings sidebar, grouped into `General` and `Advanced`
+/// (exact `EcclesiaPDF` `SettingsSection` architecture).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SettingsCategory {
-    /// Show all settings sections together in one scrollable view (default).
+    /// Theme family, Light/Dark appearance, Application & sidebar/toolbar icons, preview paper, and icon sizing.
     #[default]
-    All,
-    /// Light/Dark appearance, theme family presets, preview background swatches, and icon sizing.
     Appearance,
-    /// Font size, keymap profile, word wrap, line numbers, whitespace, spell check, git blame.
+    /// Home / Start Page icon and font scaling with live preview.
+    HomePage,
+    /// Typography, keymap profile, line highlight, overscroll, writing aids, and code intelligence.
     Editor,
-    /// Typst auto-compile, smooth scrolling, mini.animate, math conceal, smart lists, snippets.
+    /// Live Typst compilation, smooth scrolling, mini.animate, math conceal, and Typst Studio symbols.
     TypstPreview,
-    /// Session resume, air-gapped offline mode, and workspace trust.
+    /// Privacy Shield, air-gapped offline mode, workspace trust, session resume, and scratch storage.
     StartupPrivacy,
-    /// System `typst` and `tinymist` binary path overrides & auto-detection.
+    /// System `typst` and `tinymist` binary path overrides and PATH auto-detection.
     Toolchain,
 }
 
 impl SettingsCategory {
-    /// Ordered sidebar category tabs.
-    pub(crate) const ALL: [Self; 6] = [
-        Self::All,
+    /// Everyday user-facing sections shown in the top `General` group of the sidebar.
+    pub(crate) const GENERAL: [Self; 4] = [
         Self::Appearance,
+        Self::HomePage,
+        Self::Editor,
+        Self::TypstPreview,
+    ];
+
+    /// Power-user & system sections shown beneath the hairline divider in `Advanced`.
+    pub(crate) const ADVANCED: [Self; 2] = [Self::StartupPrivacy, Self::Toolchain];
+
+    /// Every section in live-search traversal order.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::HomePage,
         Self::Editor,
         Self::TypstPreview,
         Self::StartupPrivacy,
         Self::Toolchain,
     ];
 
-    /// Human-readable sidebar label.
+    /// Human-readable section title shown in the sidebar and page heading.
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::All => "All Settings",
             Self::Appearance => "Appearance",
+            Self::HomePage => "Home Page",
             Self::Editor => "Editor",
             Self::TypstPreview => "Typst & Preview",
             Self::StartupPrivacy => "Startup & Privacy",
@@ -81,161 +111,173 @@ impl SettingsCategory {
         }
     }
 
-    /// Monochrome icon paired with this category tab.
+    /// One-sentence summary displayed beneath the 24px SemiBold section heading.
+    #[must_use]
+    const fn summary(self) -> &'static str {
+        match self {
+            Self::Appearance => {
+                "Customize themes, light and dark mode, application and toolbar icons, icon scale, and preview paper."
+            }
+            Self::HomePage => {
+                "Adjust icon and font sizing on the Home / Start Page dashboard with exact pixel values."
+            }
+            Self::Editor => {
+                "Configure typography, keymap bindings, active-line highlights, overscroll, and code intelligence."
+            }
+            Self::TypstPreview => {
+                "Tune live compilation, smooth scrolling, cursor animations, math concealing, and Typst Studio symbols."
+            }
+            Self::StartupPrivacy => {
+                "Protect sensitive windows from screen capture, manage offline and trust rules, session resume, and scratch storage."
+            }
+            Self::Toolchain => {
+                "Use Ecclesia's built-in Typst 0.15.1 engine or override system typst and tinymist executables."
+            }
+        }
+    }
+
+    /// Stable sidebar row `test_id`.
+    #[must_use]
+    const fn sidebar_test_id(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings-nav-appearance",
+            Self::HomePage => "settings-nav-home",
+            Self::Editor => "settings-nav-editor",
+            Self::TypstPreview => "settings-nav-typst",
+            Self::StartupPrivacy => "settings-nav-privacy",
+            Self::Toolchain => "settings-nav-toolchain",
+        }
+    }
+
+    /// Monochrome sidebar icon paired with this section.
     #[must_use]
     pub(crate) const fn icon(self) -> Icon {
         match self {
-            Self::All => Icon::Settings,
-            Self::Appearance => Icon::Sun,
+            Self::Appearance => Icon::Palette,
+            Self::HomePage => Icon::Home,
             Self::Editor => Icon::FileText,
             Self::TypstPreview => Icon::BookOpen,
             Self::StartupPrivacy => Icon::Shield,
             Self::Toolchain => Icon::Terminal,
         }
     }
+}
 
-    /// Search keywords matching this category section when the user types in the search box.
-    #[must_use]
-    const fn search_keywords(self) -> &'static str {
-        match self {
-            Self::All => "",
-            Self::Appearance => {
-                "appearance light dark mode theme family dracula material tokyo night catppuccin \
-                 preview background paper sepia charcoal espresso oled contrast icon toolbar size \
-                 application app icon taskbar system left sidebar rail icon pack acrobat pastel \
-                 model duotone blueprint sculpted classic tactile aero silk monochrome toolbar \
-                 chrome icons sync icon colors coloring follow theme home start page font size \
-                 icon size larger scale"
-            }
-            Self::Editor => {
-                "editor font size pt wrap word line numbers current line active line highlight \
-                 amber accent framed gutter whitespace spell check dictionary brackets pairs \
-                 auto close git blame focus dim twilight keymap vim lazyvim vscode input profile \
-                 markdown preview sticky scroll rainbow bracket highlight selected minimap \
-                 overview ruler pigments color swatch local history timeline explorer hide \
-                 binaries exe dll scroll beyond past last line overscroll extra lines bottom"
-            }
-            Self::TypstPreview => {
-                "typst preview compile auto smooth scrolling scroll mini animate cursor trail \
-                 comet glow math conceal tier list renumber hover periscope svg dark images \
-                 shortcuts prose snippets symbol names fill percent box zoom"
-            }
-            Self::StartupPrivacy => {
-                "startup session resume remember last workspace document tabs privacy network \
-                 offline air-gapped trust restricted security scratch home directory folder notes \
-                 storage screenshot screenshots screen recording capture shield flag_secure block \
-                 hide share obs zoom teams meet discord"
-            }
-            Self::Toolchain => {
-                "toolchain binary path typst.exe tinymist.exe lsp background runner detect"
-            }
+/// Structural memoization key for the right-hand content pane (exact `EcclesiaPDF` pattern).
+///
+/// Rebuilding the right pane only when `section` or trimmed `query` changes ensures that
+/// typing inside numeric unit boxes, font inputs, or path inputs NEVER drops keyboard focus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContentKey {
+    section: SettingsCategory,
+    query: String,
+}
+
+/// Whether a row is the first inside a card or separated from the previous row by a hairline border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowDivider {
+    First,
+    Divided,
+}
+
+/// A single setting row definition before card assembly and live row-by-row search filtering.
+struct SettingRow {
+    label: &'static str,
+    hint: &'static str,
+    keywords: &'static str,
+    /// Optional dynamic subtitle (replaces static `hint` visually when present, e.g. live hex palette or session summary).
+    dynamic_hint: Option<AnyElement>,
+    /// When `true`, renders the control full-width beneath the label+hint instead of side-by-side.
+    stacked: bool,
+    control: AnyElement,
+}
+
+impl SettingRow {
+    fn new(
+        label: &'static str,
+        hint: &'static str,
+        keywords: &'static str,
+        control: impl IntoElement,
+    ) -> Self {
+        Self {
+            label,
+            hint,
+            keywords,
+            dynamic_hint: None,
+            stacked: false,
+            control: control.into_element(),
         }
     }
 
-    /// Returns `true` when `section` should be displayed under `active` category and `query`.
-    #[must_use]
-    pub(crate) fn matches_filter(active: Self, section: Self, query: &str) -> bool {
-        let q = query.trim().to_ascii_lowercase();
-        if !q.is_empty() {
-            let haystack = section.search_keywords();
-            return q.split_whitespace().all(|tok| {
-                haystack.contains(tok) || section.label().to_ascii_lowercase().contains(tok)
-            });
-        }
-        active == Self::All || active == section
+    fn with_dynamic_hint(mut self, hint_el: impl IntoElement) -> Self {
+        self.dynamic_hint = Some(hint_el.into_element());
+        self
+    }
+
+    fn stacked(mut self) -> Self {
+        self.stacked = true;
+        self
+    }
+
+    fn matches(&self, tokens: &[&str]) -> bool {
+        let label_l = self.label.to_ascii_lowercase();
+        let hint_l = self.hint.to_ascii_lowercase();
+        let kw_l = self.keywords.to_ascii_lowercase();
+        tokens
+            .iter()
+            .all(|tok| label_l.contains(tok) || hint_l.contains(tok) || kw_l.contains(tok))
     }
 }
 
 /// Reactive toggle handles for Typst editing, inline math concealing, live preview rendering,
-/// and smooth scrolling preferences exposed inside the Settings modal.
+/// and smooth scrolling preferences exposed inside the Settings window.
 #[derive(Clone, Copy)]
 pub(crate) struct TypstExperienceSettings {
-    /// Enable smooth wheel scrolling across editor and preview panes.
     pub smooth_scrolling: Signal<bool>,
-    /// Enable `mini.animate` GPU cursor trail, panel resize, and modal entrance animations.
     pub mini_animate_enabled: Signal<bool>,
-    /// Active `mini.animate` cursor rendering style (`Comet`, `Path Line`, `Glow Pulse`).
     pub mini_animate_cursor_style: Signal<CursorMotionStyle>,
-    /// Enable inline Typst math concealing (`typst-math` parity).
     pub math_conceal_enabled: Signal<bool>,
-    /// Active inline math concealing complexity tier (`"off" | "basic" | "medium" | "complex"`).
     pub math_conceal_mode: Signal<String>,
-    /// Enable smart list continuation and automatic ordered list renumbering.
     pub auto_renumber_lists: Signal<bool>,
-    /// Enable Tinymist Hover Periscope inline SVG previews.
     pub hover_periscope: Signal<bool>,
-    /// Preserve raster images when rendering the Typst preview in Dark Mode.
     pub preserve_images_in_dark: Signal<bool>,
-    /// Opt-in Writer-mode `Ctrl+B`/`Ctrl+I`/`Ctrl+U` prose formatting shortcuts in `.typ`/`.md`.
     pub prose_shortcuts: Signal<bool>,
-    /// Auto-expand Typst math snippets while typing inside `$...$` math blocks.
     pub auto_expand_math_snippets: Signal<bool>,
-    /// Show compact Typst command names beneath each math symbol tile in Typst Studio.
     pub typst_symbol_show_names: Signal<bool>,
-    /// Percentage (`50..=100`, default `92`) of each Typst Studio symbol box filled by its SVG glyph.
     pub typst_symbol_fill_pct: Signal<u16>,
-    /// Remember and automatically resume the last opened workspace folder and active document.
     pub remember_last_session: Signal<bool>,
-    /// Human-readable status summary of the currently remembered workspace/document.
     pub session_summary: Signal<String>,
 }
 
-/// Reactive editor, preview, and privacy preference handles rendered inside the Settings modal.
+/// Reactive editor, preview, and privacy preference handles rendered inside the Settings window.
 #[derive(Clone, Copy)]
 pub(crate) struct EditorPreferencesSettings {
-    /// Active editor code font family (default `"Maple Mono NF"`, uses true Italic/Bold faces).
     pub editor_font_family: Signal<String>,
-    /// Active editor font size in points (`9.0..=28.0`, default `13.0`).
     pub editor_font_size: Signal<f32>,
-    /// Soft-wrap long lines at the editor viewport width (`Alt+Z`).
     pub word_wrap: Signal<bool>,
-    /// Show gutter line numbers.
     pub show_line_numbers: Signal<bool>,
-    /// Allow scrolling past the last line of the document up to `scroll_beyond_last_line_count`.
     pub scroll_beyond_last_line: Signal<bool>,
-    /// Maximum number of extra lines scrolled past the last line (`0..=100`, default `15`).
     pub scroll_beyond_last_line_count: Signal<u32>,
-    /// Visual style for the active (current) editor line band & framed gutter line-number badge.
     pub current_line_style: Signal<CurrentLineStyle>,
-    /// Render visible whitespace glyphs (dots and arrows).
     pub show_whitespaces: Signal<bool>,
-    /// Offline live spell checking with editor squiggles (`F7`).
     pub spell_check_enabled: Signal<bool>,
-    /// Auto-close matching brackets, parentheses, and quotes (`mini.pairs`).
     pub auto_pairs_enabled: Signal<bool>,
-    /// Inline Git blame annotations on the active line.
     pub git_blame_enabled: Signal<bool>,
-    /// Dim inactive paragraphs for distraction-free writing (`twilight.nvim`).
     pub focus_dim_enabled: Signal<bool>,
-    /// Active keyboard input mode (`StandardVsCode`, `VimLazyVim`, `Hybrid`).
     pub input_profile: Signal<InputProfile>,
-    /// Automatically recompile Typst live preview while typing.
     pub typst_auto_compile: Signal<bool>,
-    /// Automatically open side-by-side Markdown preview when opening `.md` files.
     pub markdown_auto_preview: Signal<bool>,
-    /// Default Typst preview reading-theme background (`Original`, `Soft Paper`, `Sepia`, ...).
     pub preview_bg_theme: Signal<PreviewBackgroundTheme>,
-    /// Air-Gapped Offline Mode toggle (`ecclesia-net`).
     pub offline_mode: Signal<bool>,
-    /// OS-level Privacy Shield blocking screenshots and screen recording (`SetWindowDisplayAffinity`).
     pub prevent_screen_capture: Signal<bool>,
-    /// Workspace Trust status (`ecclesia-security`).
     pub workspace_trusted: Signal<bool>,
-    /// Pin enclosing code scopes and Markdown/Typst headings at the top of the editor.
     pub sticky_scroll_enabled: Signal<bool>,
-    /// Automatically highlight matching occurrences of the word/selection under cursor.
     pub auto_highlight_word_enabled: Signal<bool>,
-    /// Color-code nested bracket pairs by depth and glow the active enclosing pair.
     pub rainbow_brackets_enabled: Signal<bool>,
-    /// Display the GPU bird's-eye minimap & overview ruler beside the editor.
     pub minimap_enabled: Signal<bool>,
-    /// Paint universal inline color swatches (`#hex`, `rgb`, `hsl`, `oklch`, `luma`).
     pub pigments_enabled: Signal<bool>,
-    /// Automatically capture Local History snapshots on every file save.
     pub local_history_enabled: Signal<bool>,
-    /// User-configurable Scratch / Home directory where scratch files & Buffer Notes live.
     pub scratch_home_dir: Signal<String>,
-    /// Hide compiled executables & binary artifacts (`.exe`, `.dll`, `.dat`) in Explorer.
     pub explorer_hide_binaries: Signal<bool>,
 }
 
@@ -254,8 +296,11 @@ pub(crate) struct SettingsModalState {
     pub typst_path_input: Signal<String>,
     pub tinymist_path_input: Signal<String>,
     pub typst_icon_size_px: Signal<u16>,
+    pub tab_icon_size_px: Signal<u16>,
     pub start_page_icon_size_px: Signal<u16>,
     pub start_page_font_size_px: Signal<u16>,
+    pub ui_zoom_pct: Signal<u16>,
+    pub ui_font_size_px: Signal<u16>,
     pub live_state: Signal<TypstLiveState>,
     pub experience: TypstExperienceSettings,
     pub editor: EditorPreferencesSettings,
@@ -295,7 +340,22 @@ const fn chrome_icon_style_test_id(style: ChromeIconStyle) -> &'static str {
     }
 }
 
-/// Converts an `[r, g, b]` swatch tuple into NSH `Hsla` for reading-theme preview squares.
+/// Crisp `16x16` monochrome checkmark SVG matching `EcclesiaPDF`'s `check_mark`.
+fn check_mark_view(size_px: f32) -> impl IntoElement {
+    static URI: OnceLock<String> = OnceLock::new();
+    let uri = URI.get_or_init(|| {
+        const MARKUP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4l3.1 3.1 6.5-6.7"/></svg>"##;
+        let encoded = base64_encode(MARKUP.as_bytes(), Base64Variant::Standard);
+        format!("data:image/svg+xml;base64,{encoded}")
+    });
+    svg(uri.as_str())
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink(0.0)
+        .text_color(move || theme().primary)
+}
+
+/// Converts an `[r, g, b]` swatch tuple into NSH `Hsla`.
 fn rgb_swatch_to_hsla(rgb: [u8; 3]) -> Hsla {
     let r = f32::from(rgb[0]) / 255.0;
     let g = f32::from(rgb[1]) / 255.0;
@@ -324,7 +384,7 @@ fn rgb_swatch_to_hsla(rgb: [u8; 3]) -> Hsla {
 }
 
 /// Maps each built-in theme family ID to representative `(light_bg, light_accent, dark_bg, dark_accent)`
-/// preview swatches so users can visually identify palettes at a glance inside Settings.
+/// preview swatches.
 #[must_use]
 fn theme_family_swatch_colors(family_id: &str) -> ([u8; 3], [u8; 3], [u8; 3], [u8; 3]) {
     match family_id {
@@ -370,211 +430,1435 @@ fn theme_family_swatch_colors(family_id: &str) -> ([u8; 3], [u8; 3], [u8; 3], [u
     }
 }
 
-/// Renders a prominent modular section header (`15px Bold`, tinted icon badge, subtitle, and
-/// right-aligned live summary slot) matching modern desktop IDE Settings hierarchy.
-fn settings_section_header(
-    icon: Icon,
-    title: &'static str,
-    subtitle: &'static str,
-    trailing: impl IntoElement,
-) -> impl IntoElement {
+/// Renders a live dual-tone theme swatch (`bg` container + `accent` dot) for theme dropdown rows.
+fn theme_swatch_badge(family_id: &'static str, dark_mode: Signal<bool>) -> impl IntoElement {
+    let (l_bg, l_acc, d_bg, d_acc) = theme_family_swatch_colors(family_id);
     view()
-        .flex_row()
+        .w(px(20.0))
+        .h(px(16.0))
+        .flex_shrink(0.0)
+        .rounded(px(4.5))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || rgb_swatch_to_hsla(if dark_mode.get() { d_bg } else { l_bg }))
         .items_center()
-        .gap(px(10.0))
-        .pb(px(4.0))
+        .justify_center()
         .child(
             view()
-                .w(px(28.0))
-                .h(px(28.0))
-                .flex_shrink(0.0)
-                .rounded(px(7.0))
-                .border_curve(BorderCurve::Continuous)
-                .bg(move || theme().primary.opacity(0.14))
-                .items_center()
-                .justify_center()
-                .child(icon_view_tinted(icon, 14.0, move || theme().primary)),
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(move || rgb_swatch_to_hsla(if dark_mode.get() { d_acc } else { l_acc })),
         )
-        .child(
-            view()
-                .flex_col()
-                .min_w(px(0.0))
-                .flex_1()
-                .gap(px(1.0))
-                .child(
-                    text(title)
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(subtitle)
-                        .text_size(px(11.5))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .child(trailing)
 }
 
-/// Renders a subtle sub-header bar inside an elevated [`surface_card`].
-fn card_group_header(title: &'static str, trailing: impl IntoElement) -> impl IntoElement {
-    view()
-        .px(px(14.0))
-        .py(px(9.0))
-        .bg(move || theme().muted.opacity(0.35))
-        .border_b_1()
-        .border_color(move || theme().border.opacity(0.75))
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
-            text(title)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
-        .child(view().flex_1())
-        .child(trailing)
-}
-
-/// Renders a `1px` subtle internal hairline divider between sibling setting rows inside a card.
-fn card_row_divider() -> View {
-    view()
-        .w_full()
-        .h(px(1.0))
-        .bg(move || theme().border.opacity(0.6))
-}
-
-/// Cycles the persisted math conceal tier (`"off"` -> `"basic"` -> `"medium"` -> `"complex"`).
-fn next_math_conceal_mode(current: &str) -> &'static str {
-    match current.trim().to_ascii_lowercase().as_str() {
-        "off" => "basic",
-        "basic" => "medium",
-        "medium" => "complex",
-        _ => "off",
+/// Human-readable palette summary shown beneath the Color Theme row when a curated preset is active.
+fn active_palette_summary(family_id: &str, dark: bool) -> &'static str {
+    match (family_id, dark) {
+        ("dracula", true) => {
+            "Dracula Palette: Background #282A36 | Foreground #F8F8F2 | Accent #BD93F9"
+        }
+        ("dracula", false) => "Dracula Light Palette: Clean Light Surface | Accent #7C3AED",
+        ("material", true) => {
+            "Material Palette: Background #212121 | Foreground #EEFFFF | Accent #80CBC4"
+        }
+        ("material", false) => {
+            "Material Light Palette: Background #FAFAFA | Foreground #263238 | Accent #00897B"
+        }
+        ("tokyo-night", true) => {
+            "Tokyo Night Palette: Background #1A1B26 | Foreground #C0CAF5 | Accent #7AA2F7"
+        }
+        ("tokyo-night", false) => {
+            "Tokyo Night Day Palette: Background #E1E2E7 | Foreground #343B58 | Accent #3760BF"
+        }
+        ("catppuccin", true) => {
+            "Catppuccin Mocha Palette: Background #1E1E2E | Foreground #CDD6F4 | Accent #CBA6F7"
+        }
+        ("catppuccin", false) => {
+            "Catppuccin Latte Palette: Background #EFF1F5 | Foreground #4C4F69 | Accent #8839EF"
+        }
+        _ => "Choose from 9 curated OKLCH and classic IDE color palettes",
     }
 }
 
-/// Renders a single labeled boolean toggle row inside a Settings card with a spring-animated switch.
-fn toggle_setting_row(
-    title: &'static str,
-    subtitle: &'static str,
-    signal: Signal<bool>,
-    on_change: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    toggle_setting_row_impl(None, title, subtitle, signal, on_change)
+// ---------------------------------------------------------------------------
+// Core EcclesiaPDF-style Settings Primitives
+// ---------------------------------------------------------------------------
+
+/// Formats a numeric setting cleanly: integers without `.0`, decimals trimmed to at most 2 places
+/// (exact `EcclesiaPDF` `format_setting_number`).
+#[must_use]
+pub(crate) fn format_setting_number(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    let rounded = (v * 100.0).round() / 100.0;
+    let normalized = if rounded.abs() < 1e-9 { 0.0 } else { rounded };
+    if (normalized - normalized.round()).abs() < 1e-6 {
+        format!("{:.0}", normalized.round())
+    } else {
+        let s = format!("{normalized:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
 }
 
-/// Renders a labeled boolean toggle row carrying an explicit `test_id` on its switch control.
-fn toggle_setting_row_with_id(
-    test_id: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    signal: Signal<bool>,
-    on_change: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    toggle_setting_row_impl(Some(test_id), title, subtitle, signal, on_change)
+/// Parses a user-typed numeric setting, rejects non-finite inputs, clamps to `[min, max]`,
+/// and rounds to at most 2 decimal places (exact `EcclesiaPDF` `parse_and_clamp_setting_number`).
+#[must_use]
+pub(crate) fn parse_and_clamp_setting_number(raw: &str, min: f64, max: f64) -> Option<f64> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%' || c.is_whitespace());
+    let parsed = cleaned.parse::<f64>().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let clamped = parsed.clamp(min, max);
+    let rounded = ((clamped * 100.0).round() / 100.0).clamp(min, max);
+    let normalized = if rounded.abs() < 1e-9 { 0.0 } else { rounded };
+    Some(normalized)
 }
 
-fn toggle_setting_row_impl(
-    test_id: Option<&'static str>,
-    title: &'static str,
-    subtitle: &'static str,
-    signal: Signal<bool>,
-    on_change: impl Fn() + Copy + 'static,
+/// Exact `EcclesiaPDF` `[ − | editable value | unit | + ]` typed numeric unit input field.
+///
+/// Users can type any custom numeric value directly into the box (committing on Enter or focus
+/// loss with clamping and invalid-input recovery) OR click `−` / `+` to step cleanly.
+#[allow(clippy::too_many_arguments)]
+fn number_unit_field(
+    label: &'static str,
+    input_test_id: &'static str,
+    dec_test_id: &'static str,
+    inc_test_id: &'static str,
+    read_val: impl Fn() -> f64 + Copy + 'static,
+    (min, max): (f64, f64),
+    step: f64,
+    unit: &'static str,
+    write_val: impl Fn(f64) + Copy + 'static,
 ) -> impl IntoElement {
-    let switch = toggle_switch(test_id, title, signal, move || {
-        signal.update(|v| *v = !*v);
-        on_change();
+    let draft = signal(format_setting_number(untracked(read_val)));
+    let focused = signal(false);
+    let input_ref = element_ref();
+
+    effect(move || {
+        let v = read_val();
+        if !focused.get() {
+            let formatted = format_setting_number(v);
+            if untracked(|| draft.get()) != formatted {
+                draft.set(formatted);
+            }
+        }
     });
 
+    let commit = move || {
+        let raw = untracked(|| draft.get());
+        if let Some(v) = parse_and_clamp_setting_number(&raw, min, max) {
+            write_val(v);
+            draft.set(format_setting_number(v));
+        } else {
+            draft.set(format_setting_number(untracked(read_val)));
+        }
+    };
+
+    input_ref.on_focus_in(move || focused.set(true));
+    input_ref.on_focus_out(move || {
+        focused.set(false);
+        commit();
+    });
+
+    let step_by = move |delta: f64| {
+        let base = parse_and_clamp_setting_number(&untracked(|| draft.get()), min, max)
+            .unwrap_or_else(|| untracked(read_val));
+        let next = ((base + delta).clamp(min, max) * 100.0).round() / 100.0;
+        let next = next.clamp(min, max);
+        write_val(next);
+        draft.set(format_setting_number(next));
+    };
+
+    let dec_a11y = format!("Decrease {label}");
+    let inc_a11y = format!("Increase {label}");
+
     view()
-        .w_full()
         .flex_row()
         .items_center()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(10.0))
-        .hover(|s| s.bg(move || theme().accent.opacity(0.4)))
+        .h(px(32.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || {
+            if focused.get() {
+                theme().ring
+            } else {
+                theme().input
+            }
+        })
+        .bg(move || theme().background)
+        .overflow_hidden()
         .child(
-            view()
-                .flex_col()
-                .min_w(px(0.0))
-                .flex_1()
-                .gap(px(2.0))
+            button()
+                .test_id(dec_test_id)
+                .accessibility_label(dec_a11y)
+                .cursor(Cursor::Pointer)
+                .on_press(move || step_by(-step))
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .border_r_1()
+                .border_r_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.bg(move || theme().accent))
                 .child(
-                    text(title)
-                        .text_size(px(12.5))
+                    text("−")
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(subtitle)
-                        .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(switch)
+        .child(
+            input()
+                .test_id(input_test_id)
+                .value(move || draft.get())
+                .element_ref(&input_ref)
+                .on_change(move |s: &str| draft.set(s.to_owned()))
+                .on_submit(move |_: &str| commit())
+                .label(label)
+                .text_color(move || theme().foreground)
+                .caret_color(|| color(theme().primary))
+                .text_size(px(13.0))
+                .tabular_nums()
+                .w(px(54.0))
+                .px_2(),
+        )
+        .child(
+            text(unit)
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground)
+                .pr(px(6.0)),
+        )
+        .child(
+            button()
+                .test_id(inc_test_id)
+                .accessibility_label(inc_a11y)
+                .cursor(Cursor::Pointer)
+                .on_press(move || step_by(step))
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .border_l_1()
+                .border_l_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.bg(move || theme().accent))
+                .child(
+                    text("+")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
 }
 
-/// Renders a labeled boolean command row with an explicit status pill alongside a spring-animated switch.
-fn command_toggle_row(
+/// Exact `EcclesiaPDF` recessed segmented control track (`rounded(8px)`, `bg(muted)`).
+fn segmented() -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .p(px(2.0))
+        .gap(px(2.0))
+        .rounded(px(8.0))
+        .bg(move || theme().muted)
+}
+
+/// One segment inside [`segmented`] (exact `EcclesiaPDF` `segment_of`).
+fn segment_item(
+    label: &'static str,
+    test_id: Option<&'static str>,
+    chosen: impl Fn() -> bool + Copy + 'static,
+    choose: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut btn = toggle()
+        .pressed(chosen)
+        .accessibility_label(label)
+        .on_change(move |_: &bool| choose())
+        .cursor(Cursor::Pointer)
+        .h(px(28.0))
+        .px_3()
+        .rounded(px(CONTROL_RADIUS))
+        .items_center()
+        .justify_center()
+        .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(text(label).text_size(px(13.0)).text_color(move || {
+            if chosen() {
+                theme().popover_foreground
+            } else {
+                theme().muted_foreground
+            }
+        }));
+    if let Some(tid) = test_id {
+        btn = btn.test_id(tid);
+    }
+    btn
+}
+
+/// Compact bordered secondary action button matching `EcclesiaPDF`'s `picker_button`.
+fn settings_action_btn(
+    label: &'static str,
+    test_id: Option<&'static str>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut btn = button()
+        .accessibility_label(label)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .h(px(32.0))
+        .px_3()
+        .rounded(px(CONTROL_RADIUS))
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.82))
+        .focus_visible(|s| s.border_color(move || theme().ring))
+        .child(
+            text(label)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        );
+    if let Some(tid) = test_id {
+        btn = btn.test_id(tid);
+    }
+    btn
+}
+
+/// Compact primary-filled button for explicit Save / Apply actions on path inputs.
+fn settings_primary_btn(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .accessibility_label(label)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .h(px(32.0))
+        .px_3()
+        .rounded(px(CONTROL_RADIUS))
+        .items_center()
+        .justify_center()
+        .bg(move || theme().primary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(
+            text(label)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().primary_foreground),
+        )
+}
+
+/// Builds a grouped `EcclesiaPDF`-style card from `items`, filtering row-by-row when `query` is `Some`.
+fn card_from_rows(
     title: &'static str,
-    subtitle: &'static str,
-    signal: Signal<bool>,
+    card_test_id: Option<&'static str>,
+    query: Option<&str>,
+    items: Vec<SettingRow>,
+) -> Option<View> {
+    let tokens: Vec<&str> = query
+        .map(|q| q.split_whitespace().collect())
+        .unwrap_or_default();
+    let card_title_matches = if tokens.is_empty() {
+        true
+    } else {
+        let title_l = title.to_ascii_lowercase();
+        tokens.iter().all(|tok| title_l.contains(tok))
+    };
+    let filtered: Vec<SettingRow> = if tokens.is_empty() || card_title_matches {
+        items
+    } else {
+        items
+            .into_iter()
+            .filter(|item| item.matches(&tokens))
+            .collect()
+    };
+    if filtered.is_empty() {
+        return None;
+    }
+    let rows = filtered
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let divider = if idx == 0 {
+                RowDivider::First
+            } else {
+                RowDivider::Divided
+            };
+            render_setting_row(divider, item)
+        })
+        .collect();
+    Some(settings_card(title, card_test_id, rows))
+}
+
+/// A titled group of hairline-divided rows inside a rounded popover card (exact `EcclesiaPDF` `settings_card`).
+fn settings_card(title: &'static str, card_test_id: Option<&'static str>, rows: Vec<View>) -> View {
+    let mut body = view()
+        .rounded(px(CARD_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().popover)
+        .overflow_hidden();
+    for row in rows {
+        body = body.child(row);
+    }
+    let mut wrapper = view()
+        .gap(px(8.0))
+        .child(
+            text(title)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(body);
+    if let Some(tid) = card_test_id {
+        wrapper = wrapper.test_id(tid);
+    }
+    wrapper
+}
+
+/// Renders one setting row inside a card: label and description on the left, control on the right
+/// (or stacked cleanly when `item.stacked` is set for multi-row path/pack controls).
+fn render_setting_row(divider: RowDivider, item: SettingRow) -> View {
+    let label_col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(2.0))
+        .child(
+            text(item.label)
+                .text_size(px(14.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .child(match item.dynamic_hint {
+            Some(el) => el,
+            None => text(item.hint)
+                .text_size(px(13.0))
+                .text_color(move || theme().muted_foreground)
+                .into_element(),
+        });
+
+    let base = if item.stacked {
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(label_col)
+            .child(item.control)
+    } else {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(16.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(label_col)
+            .child(view().flex_shrink_0().child(item.control))
+    };
+
+    match divider {
+        RowDivider::First => base,
+        RowDivider::Divided => base.border_t_1().border_t_color(move || theme().border),
+    }
+}
+
+/// Creates a standard boolean toggle row backed by a reactive `Signal<bool>`.
+fn bool_row(
+    test_id: Option<&'static str>,
+    label: &'static str,
+    hint: &'static str,
+    keywords: &'static str,
+    sig: Signal<bool>,
+    on_change: impl Fn() + Copy + 'static,
+) -> SettingRow {
+    let sw = toggle_switch(test_id, label, sig, move || {
+        sig.update(|v| *v = !*v);
+        on_change();
+    });
+    SettingRow::new(label, hint, keywords, sw)
+}
+
+/// Creates a status-badged command toggle row (Privacy Shield, Offline Mode, Workspace Trust).
+#[allow(clippy::too_many_arguments)]
+fn command_bool_row(
+    test_id: Option<&'static str>,
+    label: &'static str,
+    hint: &'static str,
+    keywords: &'static str,
+    sig: Signal<bool>,
     on_label: &'static str,
     off_label: &'static str,
     on_toggle: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    view()
-        .w_full()
+) -> SettingRow {
+    let ctrl = view()
         .flex_row()
         .items_center()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(10.0))
-        .hover(|s| s.bg(move || theme().accent.opacity(0.4)))
+        .gap(px(10.0))
+        .child(pill_badge(move || {
+            if sig.get() {
+                on_label.to_owned()
+            } else {
+                off_label.to_owned()
+            }
+        }))
+        .child(toggle_switch(test_id, label, sig, on_toggle));
+    SettingRow::new(label, hint, keywords, ctrl)
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar & Page Heading (Exact EcclesiaPDF Structure)
+// ---------------------------------------------------------------------------
+
+/// Subtle muted group caption in the settings sidebar (`General`, `Advanced`).
+fn sidebar_group_label(label: &'static str) -> View {
+    view().px(px(8.0)).pt(px(8.0)).pb(px(4.0)).child(
+        text(label)
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(move || theme().muted_foreground),
+    )
+}
+
+/// Live search field embedded right inside the left sidebar header (exact `EcclesiaPDF` `search_field`).
+fn sidebar_search_field(search_query: Signal<String>) -> View {
+    let has_query = move || search_query.with(|q| !q.is_empty());
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(34.0))
+        .px(px(8.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .focus_within(|s| s.border_color(move || theme().ring))
+        .bg(move || theme().background)
+        .child(icon_view_tinted(Icon::Search, 15.0, move || {
+            theme().muted_foreground
+        }))
+        .child(
+            input()
+                .test_id("settings-search-input")
+                .flex_1()
+                .min_w(px(0.0))
+                .placeholder("Search settings...")
+                .label("Search settings...")
+                .placeholder_color(|| color(theme().muted_foreground))
+                .caret_color(|| color(theme().primary))
+                .text_size(px(13.5))
+                .text_color(move || theme().foreground)
+                .value(move || search_query.get())
+                .on_change(move |value: &str| search_query.set(value.to_owned())),
+        )
+        .child(when(has_query, move || {
+            close_x_button("Clear Search", 18.0, 10.0, 9.0, move || {
+                search_query.set(String::new());
+            })
+        }))
+}
+
+/// One section row in the left sidebar with clean rounded active fill (exact `EcclesiaPDF` `sidebar_row`).
+fn sidebar_row(
+    section: SettingsCategory,
+    active_section: Signal<SettingsCategory>,
+    search_query: Signal<String>,
+) -> View {
+    let active =
+        move || search_query.with(|q| q.trim().is_empty()) && active_section.get() == section;
+    view()
+        .test_id(section.sidebar_test_id())
+        .h(px(SIDEBAR_ROW_HEIGHT))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(8.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .role(AccessibilityRole::Button)
+        .label(format!("Settings Category: {}", section.label()))
+        .accessibility_state(move || AccessibilityState {
+            selected: active(),
+            ..AccessibilityState::default()
+        })
+        .style_when(active, |s| s.bg(move || theme().accent))
+        .hover(|s| s.bg(move || theme().sidebar_accent))
+        .on_press(move || {
+            active_section.set(section);
+            search_query.set(String::new());
+        })
+        .child(icon_view_tinted(section.icon(), 16.0, move || {
+            if active() {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        }))
+        .child(
+            text(section.label())
+                .flex_1()
+                .number_of_lines(1u32)
+                .text_size(px(13.5))
+                .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
+                .text_color(move || {
+                    if active() {
+                        theme().foreground
+                    } else {
+                        theme().muted_foreground
+                    }
+                }),
+        )
+}
+
+/// Left sidebar with Settings title, embedded live search box, grouped General/Advanced nav list,
+/// and footer with auto-save caption + "Open settings.json" + "Reset All Defaults".
+fn settings_sidebar(
+    active_section: Signal<SettingsCategory>,
+    search_query: Signal<String>,
+    on_open_settings_file: impl Fn() + Copy + 'static,
+    on_reset_all_defaults: impl Fn() + Copy + 'static,
+) -> View {
+    let mut nav_list = view()
+        .gap(px(2.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .child(sidebar_group_label("General"));
+    for section in SettingsCategory::GENERAL {
+        nav_list = nav_list.child(sidebar_row(section, active_section, search_query));
+    }
+    nav_list = nav_list
         .child(
             view()
-                .flex_col()
-                .min_w(px(0.0))
-                .flex_1()
-                .gap(px(2.0))
+                .my(px(8.0))
+                .mx(px(8.0))
+                .h(px(1.0))
+                .bg(move || theme().border),
+        )
+        .child(sidebar_group_label("Advanced"));
+    for section in SettingsCategory::ADVANCED {
+        nav_list = nav_list.child(sidebar_row(section, active_section, search_query));
+    }
+
+    let header = view()
+        .px(px(16.0))
+        .pt(px(18.0))
+        .pb(px(12.0))
+        .gap(px(10.0))
+        .child(
+            text("Settings")
+                .text_size(px(16.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().sidebar_foreground),
+        )
+        .child(sidebar_search_field(search_query));
+
+    let footer = view()
+        .p(px(12.0))
+        .gap(px(8.0))
+        .border_t_1()
+        .border_t_color(move || theme().border)
+        .child(
+            text("Changes save automatically")
+                .text_size(px(12.5))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            button()
+                .test_id("settings-open-json-btn")
+                .accessibility_label("Open settings.json")
+                .cursor(Cursor::Pointer)
+                .on_press(on_open_settings_file)
+                .w_full()
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(CONTROL_RADIUS))
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .hover(|s| s.bg(move || theme().sidebar_accent))
+                .focus_visible(|s| s.border_color(move || theme().ring))
                 .child(
-                    text(title)
+                    text("Open settings.json")
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().sidebar_foreground),
+                ),
+        )
+        .child(
+            button()
+                .test_id("settings-reset-defaults-btn")
+                .accessibility_label("Reset All Defaults")
+                .cursor(Cursor::Pointer)
+                .on_press(on_reset_all_defaults)
+                .w_full()
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(CONTROL_RADIUS))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(move || theme().sidebar_accent))
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                .child(
+                    text("Reset All Defaults")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                ),
+        );
+
+    view()
+        .test_id("settings-sidebar")
+        .w(px(SIDEBAR_WIDTH))
+        .flex_shrink_0()
+        .bg(move || theme().sidebar)
+        .border_r_1()
+        .border_r_color(move || theme().border)
+        .child(header)
+        .child(scroll().smooth_wheel(true).flex_1().child(nav_list))
+        .child(footer)
+}
+
+/// Docs-style page heading: 24px SemiBold section title + 13.5px muted summary + top-right close button.
+fn page_heading(
+    title: &'static str,
+    summary: &'static str,
+    on_close: impl Fn() + Copy + 'static,
+) -> View {
+    view()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap(px(16.0))
+        .pb(px(4.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(6.0))
+                .child(
+                    text(title)
+                        .text_size(px(24.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .letter_spacing(px(-0.4))
                         .text_color(move || theme().foreground),
                 )
                 .child(
-                    text(subtitle)
-                        .text_size(px(11.0))
+                    text(summary)
+                        .text_size(px(13.5))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
+        .child(close_x_button(
+            "Close",
+            28.0,
+            13.0,
+            CONTROL_RADIUS,
+            on_close,
+        ))
+}
+
+// ---------------------------------------------------------------------------
+// Section 1: Appearance (Theme Picker, Light/Dark, App Icon, Icon Packs, Icon Size, Preview Paper)
+// ---------------------------------------------------------------------------
+
+fn theme_family_picker(
+    family_idx: Signal<usize>,
+    dark_mode: Signal<bool>,
+    on_select_family: impl Fn(usize) + Copy + 'static,
+) -> impl IntoElement {
+    let open = signal(false);
+
+    let trigger = button()
+        .test_id("setting-theme-family-trigger")
+        .accessibility_label("Color Theme")
+        .cursor(Cursor::Pointer)
+        .h(px(34.0))
+        .min_w(px(220.0))
+        .max_w(px(260.0))
+        .px_3()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_color(move || theme().ring))
+        .child(dynamic(move || {
+            let fam = FAMILIES[family_idx.get() % FAMILIES.len()];
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(theme_swatch_badge(fam.id, dark_mode))
+                .child(
+                    text(fam.label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                )
+        }))
+        .child(icon_view_tinted(Icon::ChevronDown, 13.0, move || {
+            theme().muted_foreground
+        }));
+
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
+            let list = dynamic(move || {
+                let current_idx = family_idx.get() % FAMILIES.len();
+                FAMILIES
+                    .iter()
+                    .enumerate()
+                    .fold(view().gap(px(2.0)), |col, (idx, fam)| {
+                        let selected = current_idx == idx;
+                        col.child(
+                            button()
+                                .accessibility_label(fam.label)
+                                .cursor(Cursor::Pointer)
+                                .on_press(move || {
+                                    on_select_family(idx);
+                                    open.set(false);
+                                })
+                                .w_full()
+                                .h(px(32.0))
+                                .px_2p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(px(6.0))
+                                .bg(move || {
+                                    if selected {
+                                        theme().accent
+                                    } else {
+                                        Hsla::transparent_black().into()
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(theme_swatch_badge(fam.id, dark_mode))
+                                        .child(
+                                            text(fam.label)
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(if selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(move || theme().foreground),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .child(when(move || selected, || check_mark_view(13.0))),
+                                ),
+                        )
+                    })
+            });
+            view()
+                .w(px(248.0))
+                .p(px(6.0))
+                .rounded(px(CARD_RADIUS))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(scroll().smooth_wheel(true).max_h(px(280.0)).child(list))
+        })
+}
+
+fn preview_bg_dropdown(
+    preview_bg_theme: Signal<PreviewBackgroundTheme>,
+    on_select_preview_bg: impl Fn(PreviewBackgroundTheme) + Copy + 'static,
+) -> impl IntoElement {
+    let open = signal(false);
+
+    let trigger = button()
+        .test_id("setting-preview-bg-trigger")
+        .accessibility_label("Typst Preview Paper & Reading Theme")
+        .cursor(Cursor::Pointer)
+        .h(px(34.0))
+        .min_w(px(220.0))
+        .max_w(px(260.0))
+        .px_3()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_color(move || theme().ring))
+        .child(dynamic(move || {
+            let cur = preview_bg_theme.get();
+            let pal = cur.palette();
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink(0.0)
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(rgb_swatch_to_hsla(pal.paper))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text("A")
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb_swatch_to_hsla(pal.ink)),
+                        ),
+                )
+                .child(
+                    text(cur.label())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                )
+        }))
+        .child(icon_view_tinted(Icon::ChevronDown, 13.0, move || {
+            theme().muted_foreground
+        }));
+
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
+            let list = dynamic(move || {
+                let current = preview_bg_theme.get();
+                PreviewBackgroundTheme::ALL
+                    .into_iter()
+                    .fold(view().gap(px(2.0)), |col, choice| {
+                        let selected = current == choice;
+                        let pal = choice.palette();
+                        col.child(
+                            button()
+                                .accessibility_label(format!(
+                                    "Settings Preview Background: {}",
+                                    choice.label()
+                                ))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move || {
+                                    on_select_preview_bg(choice);
+                                    open.set(false);
+                                })
+                                .w_full()
+                                .h(px(32.0))
+                                .px_2p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(px(6.0))
+                                .bg(move || {
+                                    if selected {
+                                        theme().accent
+                                    } else {
+                                        Hsla::transparent_black().into()
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            view()
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .flex_shrink(0.0)
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .bg(rgb_swatch_to_hsla(pal.paper))
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    text("A")
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb_swatch_to_hsla(pal.ink)),
+                                                ),
+                                        )
+                                        .child(
+                                            text(choice.label())
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(if selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(move || theme().foreground),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .child(when(move || selected, || check_mark_view(13.0))),
+                                ),
+                        )
+                    })
+            });
+            view()
+                .w(px(248.0))
+                .p(px(6.0))
+                .rounded(px(CARD_RADIUS))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(scroll().smooth_wheel(true).max_h(px(280.0)).child(list))
+        })
+}
+
+/// Exact `EcclesiaPDF` `app_icon_picker` dropdown popover (`330px` wide, live `26x26` icons, checkmark).
+fn app_icon_picker(
+    app_icon_style: Signal<AppIconStyle>,
+    on_select_app_icon: impl Fn(AppIconStyle) + Copy + 'static,
+) -> impl IntoElement {
+    let open = signal(false);
+
+    let trigger = button()
+        .test_id("setting-app-icon-trigger")
+        .accessibility_label("Application Icon")
+        .cursor(Cursor::Pointer)
+        .w(px(330.0))
+        .h(px(38.0))
+        .px_2p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .flex_shrink(0.0)
-                .child(pill_badge(move || {
-                    if signal.get() {
-                        on_label.to_owned()
-                    } else {
-                        off_label.to_owned()
-                    }
-                }))
-                .child(toggle_switch(None, title, signal, on_toggle)),
+                .gap(px(10.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    image(move || app_icon_style.get().data_uri())
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex_shrink(0.0)
+                        .rounded(px(5.0))
+                        .object_fit(ResizeMode::Contain)
+                        .accessibility_elements_hidden(true),
+                )
+                .child(
+                    text(move || app_icon_style.get().label())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                ),
         )
+        .child(icon_view_tinted(Icon::ChevronDown, 13.0, move || {
+            theme().muted_foreground
+        }));
+
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
+            let list = AppIconStyle::ALL
+                .into_iter()
+                .fold(view().gap(px(2.0)), |col, style| {
+                    let selected = move || app_icon_style.get() == style;
+                    let is_default = style == AppIconStyle::Icon01;
+                    let item_label = if is_default {
+                        format!("{} (Default)", style.label())
+                    } else {
+                        style.label().to_owned()
+                    };
+                    col.child(
+                        button()
+                            .test_id(app_icon_option_test_id(style))
+                            .accessibility_label(format!("Application Icon {}", style.label()))
+                            .on_press(move || {
+                                on_select_app_icon(style);
+                                open.set(false);
+                            })
+                            .cursor(Cursor::Pointer)
+                            .w_full()
+                            .h(px(36.0))
+                            .px_2p5()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(move || {
+                                if selected() {
+                                    theme().accent
+                                } else {
+                                    Hsla::transparent_black().into()
+                                }
+                            })
+                            .hover(|s| s.bg(move || theme().accent))
+                            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        image(style.data_uri())
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .flex_shrink(0.0)
+                                            .rounded(px(5.0))
+                                            .object_fit(ResizeMode::Contain)
+                                            .accessibility_elements_hidden(true),
+                                    )
+                                    .child(
+                                        text(item_label)
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if selected() {
+                                                    theme().foreground
+                                                } else {
+                                                    theme().popover_foreground
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .flex_shrink(0.0)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(when(selected, || check_mark_view(13.0))),
+                            ),
+                    )
+                });
+
+            view()
+                .w(px(330.0))
+                .p(px(4.0))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(scroll().smooth_wheel(true).max_h(px(280.0)).child(list))
+        })
 }
 
-/// Renders the Appearance section: segmented Light/Dark selector, 9 theme families, 12 flagship
-/// Application Icons, 3 Left Sidebar Toolbar Icon Packs, default Typst preview reading-theme
-/// swatches, and toolbar/sidebar/math icon sizing.
+/// Exact `EcclesiaPDF` `comment_icon_pack_picker`-styled compact vertical icon pack selector
+/// (`340px` wide, `36px` tall rows with live 5-icon preview strip + pack label + checkmark).
+fn rail_icon_pack_picker(
+    rail_icon_pack: Signal<RailIconPack>,
+    sync_icons_with_theme: Signal<bool>,
+    family_idx: Signal<usize>,
+    on_select_rail_pack: impl Fn(RailIconPack) + Copy + 'static,
+) -> impl IntoElement {
+    const PREVIEW_ICONS: [RailIcon; 5] = [
+        RailIcon::Home,
+        RailIcon::Explorer,
+        RailIcon::Workspaces,
+        RailIcon::Search,
+        RailIcon::TypstStudio,
+    ];
+
+    RailIconPack::ALL
+        .into_iter()
+        .fold(view().w(px(330.0)).gap(px(6.0)), |col, pack| {
+            let selected = move || rail_icon_pack.get() == pack;
+            let preview_strip = PREVIEW_ICONS.into_iter().fold(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink(0.0),
+                |strip, ic| {
+                    strip.child(rail_icon_view_themed(
+                        ic,
+                        move || pack,
+                        move || sync_icons_with_theme.get(),
+                        move || family_idx.get(),
+                        move || 18.0,
+                        move || theme().foreground,
+                    ))
+                },
+            );
+            col.child(
+                button()
+                    .test_id(rail_icon_pack_test_id(pack))
+                    .accessibility_label(format!("Left Sidebar Toolbar Icons: {}", pack.label()))
+                    .cursor(Cursor::Pointer)
+                    .selected(selected)
+                    .on_press(move || on_select_rail_pack(pack))
+                    .w_full()
+                    .h(px(36.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(move || {
+                        if selected() {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if selected() {
+                            theme().accent
+                        } else {
+                            theme().background
+                        }
+                    })
+                    .hover(|s| s.bg(move || theme().accent))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(preview_strip)
+                            .child(
+                                text(pack.label())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if selected() {
+                                            theme().foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .child(when(selected, || check_mark_view(13.0))),
+                    ),
+            )
+        })
+}
+
+/// Compact vertical picker for Toolbar & Chrome Icon styles matching `rail_icon_pack_picker`.
+fn chrome_icon_style_picker(
+    chrome_icon_style: Signal<ChromeIconStyle>,
+    sync_icons_with_theme: Signal<bool>,
+    family_idx: Signal<usize>,
+    on_select_chrome_icon_style: impl Fn(ChromeIconStyle) + Copy + 'static,
+) -> impl IntoElement {
+    const PREVIEW_ICONS: [Icon; 5] = [
+        Icon::Folder,
+        Icon::Search,
+        Icon::BookOpen,
+        Icon::Sparkles,
+        Icon::Settings,
+    ];
+
+    ChromeIconStyle::ALL
+        .into_iter()
+        .fold(view().w(px(330.0)).gap(px(6.0)), |col, style| {
+            let selected = move || chrome_icon_style.get() == style;
+            let preview_strip = PREVIEW_ICONS.into_iter().fold(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink(0.0),
+                |strip, ic| {
+                    strip.child(icon_view_preview_style(
+                        ic,
+                        17.0,
+                        style,
+                        move || sync_icons_with_theme.get(),
+                        move || family_idx.get(),
+                    ))
+                },
+            );
+            col.child(
+                button()
+                    .test_id(chrome_icon_style_test_id(style))
+                    .accessibility_label(format!("Toolbar and Chrome Icons: {}", style.label()))
+                    .cursor(Cursor::Pointer)
+                    .selected(selected)
+                    .on_press(move || on_select_chrome_icon_style(style))
+                    .w_full()
+                    .h(px(36.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(move || {
+                        if selected() {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if selected() {
+                            theme().accent
+                        } else {
+                            theme().background
+                        }
+                    })
+                    .hover(|s| s.bg(move || theme().accent))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(preview_strip)
+                            .child(
+                                text(style.label())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if selected() {
+                                            theme().foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .child(when(selected, || check_mark_view(13.0))),
+                    ),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn appearance_section(
+fn appearance_cards(
     state: SettingsModalState,
+    query: Option<&str>,
     on_select_family: impl Fn(usize) + Copy + 'static,
     on_set_dark_mode: impl Fn(bool) + Copy + 'static,
     on_select_app_icon: impl Fn(AppIconStyle) + Copy + 'static,
@@ -582,1930 +1866,958 @@ fn appearance_section(
     on_select_chrome_icon_style: impl Fn(ChromeIconStyle) + Copy + 'static,
     on_toggle_sync_icons_with_theme: impl Fn(bool) + Copy + 'static,
     on_select_preview_bg: impl Fn(PreviewBackgroundTheme) + Copy + 'static,
-    on_decrease_icon_size: impl Fn() + Copy + 'static,
-    on_reset_icon_size: impl Fn() + Copy + 'static,
-    on_increase_icon_size: impl Fn() + Copy + 'static,
     on_set_icon_size: impl Fn(u16) + Copy + 'static,
-    on_set_start_page_icon_size: impl Fn(u16) + Copy + 'static,
-    on_set_start_page_font_size: impl Fn(u16) + Copy + 'static,
-) -> impl IntoElement {
+    on_set_tab_icon_size: impl Fn(u16) + Copy + 'static,
+    on_set_ui_zoom_pct: impl Fn(u16) + Copy + 'static,
+    on_set_ui_font_size_px: impl Fn(u16) + Copy + 'static,
+) -> Vec<View> {
     let family_idx = state.family_idx;
     let dark_mode = state.dark_mode;
-    let app_icon_style = state.app_icon_style;
-    let rail_icon_pack = state.rail_icon_pack;
-    let chrome_icon_style = state.chrome_icon_style;
-    let sync_icons_with_theme = state.sync_icons_with_theme;
     let typst_icon_size_px = state.typst_icon_size_px;
-    let start_page_icon_size_px = state.start_page_icon_size_px;
-    let start_page_font_size_px = state.start_page_font_size_px;
-    let preview_bg_theme = state.editor.preview_bg_theme;
-    let preview_rail_icons = [
-        RailIcon::Home,
-        RailIcon::Explorer,
-        RailIcon::Workspaces,
-        RailIcon::TypstStudio,
-        RailIcon::Outline,
-        RailIcon::Terminal,
-    ];
-    let preview_chrome_icons = [
-        Icon::Folder,
-        Icon::BookOpen,
-        Icon::Sigma,
-        Icon::Sparkles,
-        Icon::Palette,
-        Icon::Settings,
-    ];
+    let tab_icon_size_px = state.tab_icon_size_px;
+    let ui_zoom_pct = state.ui_zoom_pct;
+    let ui_font_size_px = state.ui_font_size_px;
 
-    view()
-        .flex_col()
-        .gap(px(14.0))
-        // Section Header + Recessed Segmented Light / Dark Switcher
-        .child(settings_section_header(
-            Icon::Palette,
-            "Appearance & Theme Preset",
-            "Choose Light or Dark mode, color theme family, desktop app icon, sidebar icon pack, and icon scale",
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(pill_badge(move || {
-                    let fam = FAMILIES[family_idx.get() % FAMILIES.len()];
-                    let mode = if dark_mode.get() { "Dark" } else { "Light" };
-                    format!("{} | {}", fam.label, mode)
-                }))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .p(px(3.0))
-                        .rounded(px(8.0))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(move || theme().muted)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .child(
-                            button()
-                                .accessibility_label("Light Mode")
-                                .cursor(Cursor::Pointer)
-                                .selected(move || !dark_mode.get())
-                                .on_press(move || on_set_dark_mode(false))
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .border_curve(BorderCurve::Continuous)
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .bg(move || {
-                                    if !dark_mode.get() {
-                                        theme().card
-                                    } else {
-                                        theme().muted
-                                    }
-                                })
-                                .hover(|s| s.opacity(0.9))
-                                .child(icon_view_tinted(Icon::Sun, 12.0, move || {
-                                    if !dark_mode.get() {
-                                        theme().primary
-                                    } else {
-                                        theme().muted_foreground
-                                    }
-                                }))
-                                .child(
-                                    text("Light Mode")
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || {
-                                            if !dark_mode.get() {
-                                                theme().foreground
-                                            } else {
-                                                theme().muted_foreground
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .accessibility_label("Dark Mode")
-                                .cursor(Cursor::Pointer)
-                                .selected(move || dark_mode.get())
-                                .on_press(move || on_set_dark_mode(true))
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .border_curve(BorderCurve::Continuous)
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .bg(move || {
-                                    if dark_mode.get() {
-                                        theme().card
-                                    } else {
-                                        theme().muted
-                                    }
-                                })
-                                .hover(|s| s.opacity(0.9))
-                                .child(icon_view_tinted(Icon::Moon, 12.0, move || {
-                                    if dark_mode.get() {
-                                        theme().primary
-                                    } else {
-                                        theme().muted_foreground
-                                    }
-                                }))
-                                .child(
-                                    text("Dark Mode")
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || {
-                                            if dark_mode.get() {
-                                                theme().foreground
-                                            } else {
-                                                theme().muted_foreground
-                                            }
-                                        }),
-                                ),
-                        ),
-                ),
+    let appearance_bar = segmented()
+        .child(segment_item(
+            "Light Mode",
+            Some("setting-appearance-light"),
+            move || !dark_mode.get(),
+            move || on_set_dark_mode(false),
         ))
-        // Card 1: Theme Family Palette Swatches
-        .child(
-            surface_card()
-                .child(card_group_header(
-                    "Color Theme Family",
-                    text("9 curated OKLCH & classic IDE palettes")
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                ))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_2()
-                        .p(px(14.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(FAMILIES.iter().enumerate().map(|(idx, fam)| {
-                                    let is_selected =
-                                        move || (family_idx.get() % FAMILIES.len()) == idx;
-                                    let (l_bg, l_acc, d_bg, d_acc) =
-                                        theme_family_swatch_colors(fam.id);
-                                    button()
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_selected)
-                                        .on_press(move || on_select_family(idx))
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(7.0))
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_selected() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_selected() {
-                                                theme().accent
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .child(
-                                            // Dual-dot live palette swatch (surface + accent)
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(2.0))
-                                                .p(px(2.0))
-                                                .rounded(px(5.0))
-                                                .border_1()
-                                                .border_color(move || theme().border)
-                                                .bg(move || {
-                                                    let rgb_bg =
-                                                        if dark_mode.get() { d_bg } else { l_bg };
-                                                    rgb_swatch_to_hsla(rgb_bg)
-                                                })
-                                                .child(
-                                                    view()
-                                                        .w(px(9.0))
-                                                        .h(px(9.0))
-                                                        .rounded_full()
-                                                        .bg(move || {
-                                                            let rgb_acc = if dark_mode.get() {
-                                                                d_acc
-                                                            } else {
-                                                                l_acc
-                                                            };
-                                                            rgb_swatch_to_hsla(rgb_acc)
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            text(fam.label)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_selected() {
-                                                        theme().foreground
-                                                    } else {
-                                                        theme().secondary_foreground
-                                                    }
-                                                }),
-                                        )
-                                })),
-                        )
-                        // Palette Hex Details for Curated Presets
-                        .child(when(
-                            move || FAMILIES[family_idx.get() % FAMILIES.len()].id == "dracula",
-                            move || {
-                                text(move || {
-                                    if dark_mode.get() {
-                                        "Dracula Palette: Background #282A36 | Foreground #F8F8F2 | Accent #BD93F9"
-                                    } else {
-                                        "Dracula Light Palette: Clean Light Surface | Accent #7C3AED"
-                                    }
-                                })
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground)
-                            },
-                        ))
-                        .child(when(
-                            move || FAMILIES[family_idx.get() % FAMILIES.len()].id == "material",
-                            move || {
-                                text(move || {
-                                    if dark_mode.get() {
-                                        "Material Palette: Background #212121 | Foreground #EEFFFF | Accent #80CBC4"
-                                    } else {
-                                        "Material Light Palette: Background #FAFAFA | Foreground #263238 | Accent #00897B"
-                                    }
-                                })
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground)
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                FAMILIES[family_idx.get() % FAMILIES.len()].id == "tokyo-night"
-                            },
-                            move || {
-                                text(move || {
-                                    if dark_mode.get() {
-                                        "Tokyo Night Palette: Background #1A1B26 | Foreground #C0CAF5 | Accent #7AA2F7"
-                                    } else {
-                                        "Tokyo Night Day Palette: Background #E1E2E7 | Foreground #343B58 | Accent #3760BF"
-                                    }
-                                })
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground)
-                            },
-                        ))
-                        .child(when(
-                            move || FAMILIES[family_idx.get() % FAMILIES.len()].id == "catppuccin",
-                            move || {
-                                text(move || {
-                                    if dark_mode.get() {
-                                        "Catppuccin Mocha Palette: Background #1E1E2E | Foreground #CDD6F4 | Accent #CBA6F7"
-                                    } else {
-                                        "Catppuccin Latte Palette: Background #EFF1F5 | Foreground #4C4F69 | Accent #8839EF"
-                                    }
-                                })
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground)
-                            },
-                        )),
-                ),
-        )
-        // Card 2: Application Icon (12 Flagship Editions | Instant Taskbar & System Update)
-        .child(
-            surface_card()
-                .child(
-                    view()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .bg(move || theme().muted.opacity(0.35))
-                        .border_b_1()
-                        .border_color(move || theme().border.opacity(0.75))
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            image(move || app_icon_style.get().data_uri())
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(px(6.0))
-                                .object_fit(ResizeMode::Contain),
-                        )
-                        .child(
-                            text("Application Icon (12 Flagship Editions | Instant Taskbar & System Update)")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(view().flex_1())
-                        .child(pill_badge(move || {
-                            app_icon_style.get().label().to_owned()
-                        })),
-                )
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(14.0))
-                        .child(
-                            text("Select any edition to hot-swap the live Windows Taskbar, title bars, Start Menu, and Desktop icon immediately:")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child({
-                            let mut grid = view().flex_row().flex_wrap().gap_2();
-                            for style in AppIconStyle::ALL {
-                                let is_active = move || app_icon_style.get() == style;
-                                let is_default = style == AppIconStyle::Icon01;
-                                grid = grid.child(
-                                    button()
-                                        .test_id(app_icon_option_test_id(style))
-                                        .accessibility_label(format!(
-                                            "Application Icon {}",
-                                            style.label()
-                                        ))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_active)
-                                        .on_press(move || on_select_app_icon(style))
-                                        .w(px(134.0))
-                                        .p_2()
-                                        .rounded(px(8.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_1()
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_active() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_active() {
-                                                theme().accent
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .child(
-                                            image(style.data_uri())
-                                                .w(px(40.0))
-                                                .h(px(40.0))
-                                                .object_fit(ResizeMode::Contain),
-                                        )
-                                        .child(
-                                            text(style.short_label())
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().foreground),
-                                        )
-                                        .child(
-                                            text(move || match (is_active(), is_default) {
-                                                (true, true) => "Active | Default",
-                                                (true, false) => "Active",
-                                                (false, true) => "Default",
-                                                (false, false) => "Edition",
-                                            })
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || {
-                                                if is_active() {
-                                                    theme().primary
-                                                } else {
-                                                    theme().muted_foreground
-                                                }
-                                            }),
-                                        ),
-                                );
-                            }
-                            grid
-                        }),
-                ),
-        )
-        // Card 3: Left Sidebar & Toolbar Icons (5 Vector Designs)
-        .child(
-            surface_card()
-                .child(card_group_header(
-                    "Left Sidebar & Toolbar Icons (5 Designs)",
-                    pill_badge(move || rail_icon_pack.get().label().to_owned()),
-                ))
-                .child(toggle_setting_row(
-                    "Sync Icon Colors with Active Theme",
-                    "Automatically recolor sidebar, toolbar, and workspace icons whenever you change the theme preset (Dracula, Material, Tokyo Night, Catppuccin, Forest Pine, etc.)",
-                    sync_icons_with_theme,
-                    move || on_toggle_sync_icons_with_theme(sync_icons_with_theme.get_untracked()),
-                ))
-                .child(card_row_divider())
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_2()
-                        .p(px(14.0))
-                        .child(
-                            text("Switch the entire left activity rail and top-left Home button instantaneously between five vector icon designs (Acrobat 2026 Model pastel duotone is the default across sidebar and toolbar):")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child({
-                            let mut pack_list = view().flex_col().gap_2();
-                            for pack in RailIconPack::ALL {
-                                let is_active = move || rail_icon_pack.get() == pack;
-                                let is_default = pack == RailIconPack::AcrobatModel;
-                                let mut preview_row = view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .bg(move || theme().sidebar)
-                                    .border_1()
-                                    .border_color(move || theme().border);
-                                for ic in preview_rail_icons {
-                                    preview_row = preview_row.child(rail_icon_view_themed(
-                                        ic,
-                                        move || pack,
-                                        move || sync_icons_with_theme.get(),
-                                        move || family_idx.get(),
-                                        move || 18.0,
-                                        move || theme().foreground,
-                                    ));
-                                }
+        .child(segment_item(
+            "Dark Mode",
+            Some("setting-appearance-dark"),
+            move || dark_mode.get(),
+            move || on_set_dark_mode(true),
+        ));
 
-                                pack_list = pack_list.child(
-                                    button()
-                                        .test_id(rail_icon_pack_test_id(pack))
-                                        .accessibility_label(format!(
-                                            "Left Sidebar Toolbar Icons: {}",
-                                            pack.label()
-                                        ))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_active)
-                                        .on_press(move || on_select_rail_pack(pack))
-                                        .w_full()
-                                        .px(px(12.0))
-                                        .py(px(10.0))
-                                        .rounded(px(8.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_3()
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_active() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_active() {
-                                                theme().accent
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .child(
-                                            view()
-                                                .flex_col()
-                                                .items_start()
-                                                .gap(px(2.0))
-                                                .flex_1()
-                                                .min_w(px(200.0))
-                                                .child(
-                                                    view()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            text(pack.label())
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(move || {
-                                                                    theme().foreground
-                                                                }),
-                                                        )
-                                                        .child(
-                                                            text(move || {
-                                                                match (is_active(), is_default) {
-                                                                    (true, true) => {
-                                                                        "Active | Default"
-                                                                    }
-                                                                    (true, false) => "Active",
-                                                                    (false, true) => "Default",
-                                                                    (false, false) => "",
-                                                                }
-                                                            })
-                                                            .text_size(px(10.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(move || {
-                                                                if is_active() {
-                                                                    theme().primary
-                                                                } else {
-                                                                    theme().muted_foreground
-                                                                }
-                                                            }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    text(pack.subtitle())
-                                                        .text_size(px(11.0))
-                                                        .text_left()
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
-                                                ),
-                                        )
-                                        .child(preview_row),
-                                );
-                            }
-                            pack_list
-                        }),
-                )
-                .child(card_row_divider())
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_2()
-                        .p(px(14.0))
-                        .child(
-                            view()
+    let theme_hint = text(move || {
+        let fam = FAMILIES[family_idx.get() % FAMILIES.len()];
+        active_palette_summary(fam.id, dark_mode.get())
+    })
+    .text_size(px(13.0))
+    .text_color(move || theme().muted_foreground);
+
+    let theme_rows = vec![
+        SettingRow::new(
+            "Color Theme",
+            "Choose from 9 curated OKLCH and classic IDE palettes (Dracula, Material, Tokyo Night, Catppuccin)",
+            "theme color palette dracula material tokyo night catppuccin crimson forest paper amethyst cobalt",
+            theme_family_picker(family_idx, dark_mode, on_select_family),
+        )
+        .with_dynamic_hint(theme_hint),
+        SettingRow::new(
+            "Appearance",
+            "Switch cleanly between Light Mode and Dark Mode across the editor chrome and icons",
+            "appearance light dark night mode scheme",
+            appearance_bar,
+        ),
+        SettingRow::new(
+            "Interface Scale",
+            "Scale the entire user interface, toolbars, sidebars, and menus (50% to 300%, default 100%)",
+            "interface ui scale zoom magnification dpi overall resize percent",
+            number_unit_field(
+                "Interface Scale",
+                "setting-ui-zoom-input",
+                "setting-ui-zoom-dec",
+                "setting-ui-zoom-inc",
+                move || f64::from(ui_zoom_pct.get()),
+                (f64::from(MIN_UI_ZOOM_PCT), f64::from(MAX_UI_ZOOM_PCT)),
+                f64::from(UI_ZOOM_STEP_PCT),
+                "%",
+                move |v| on_set_ui_zoom_pct(v.round() as u16),
+            ),
+        ),
+        SettingRow::new(
+            "UI Font Size",
+            "Base font size for interface labels, menus, and sidebars (10 to 24 px, default 14 px)",
+            "ui interface chrome font size text scale pixels",
+            number_unit_field(
+                "UI Font Size",
+                "setting-ui-font-size-input",
+                "setting-ui-font-size-dec",
+                "setting-ui-font-size-inc",
+                move || f64::from(ui_font_size_px.get()),
+                (
+                    f64::from(MIN_UI_FONT_SIZE_PX),
+                    f64::from(MAX_UI_FONT_SIZE_PX),
+                ),
+                f64::from(UI_FONT_SIZE_STEP_PX),
+                "px",
+                move |v| on_set_ui_font_size_px(v.round() as u16),
+            ),
+        ),
+        SettingRow::new(
+            "Typst Preview Paper & Reading Theme",
+            "Default paper background and ink tint for live Typst document previews",
+            "typst preview background paper sepia charcoal espresso oled reading theme",
+            preview_bg_dropdown(state.editor.preview_bg_theme, on_select_preview_bg),
+        ),
+    ];
+
+    let sync_sig = state.sync_icons_with_theme;
+    let icon_rows = vec![
+        SettingRow::new(
+            "Application Icon",
+            "Choose from 12 flagship editions to hot-swap taskbar, window, Start Menu, and Desktop icons immediately",
+            "application app icon taskbar start menu desktop edition swap",
+            app_icon_picker(state.app_icon_style, on_select_app_icon),
+        ),
+        bool_row(
+            Some("setting-sync-icon-colors"),
+            "Sync Icon Colors with Active Theme",
+            "Automatically harmonize sidebar, toolbar, and workspace icon colors with the active theme family",
+            "sync icon colors follow theme coloring palette",
+            sync_sig,
+            move || on_toggle_sync_icons_with_theme(sync_sig.get_untracked()),
+        ),
+        SettingRow::new(
+            "Left Sidebar Icon Pack",
+            "Switch the left activity rail and Home button between Acrobat 2026 Model (default) and 4 alternate packs",
+            "left sidebar rail icon pack acrobat pastel duotone blueprint sculpted classic tactile aero",
+            rail_icon_pack_picker(
+                state.rail_icon_pack,
+                sync_sig,
+                family_idx,
+                on_select_rail_pack,
+            ),
+        ),
+        SettingRow::new(
+            "Toolbar & Chrome Icons",
+            "Switch all 42 toolbar, Explorer, panel, and Typst Studio icons between Acrobat 2026 Model and Monochrome",
+            "toolbar chrome panel icons acrobat model monochrome lucide",
+            chrome_icon_style_picker(
+                state.chrome_icon_style,
+                sync_sig,
+                family_idx,
+                on_select_chrome_icon_style,
+            ),
+        ),
+        SettingRow::new(
+            "Toolbar, Sidebar & Math Icons Size",
+            "Enter an exact pixel size (12 to 36 px, default 20 px) for toolbar, left rail, and preview bar icons",
+            "toolbar sidebar math icon size px resize scale unit",
+            number_unit_field(
+                "Toolbar, Sidebar & Math Icons Size",
+                "setting-toolbar-icon-size-input",
+                "setting-toolbar-icon-size-dec",
+                "setting-toolbar-icon-size-inc",
+                move || f64::from(typst_icon_size_px.get()),
+                (
+                    f64::from(TYPST_ICON_SIZE_MIN),
+                    f64::from(TYPST_ICON_SIZE_MAX),
+                ),
+                f64::from(TYPST_ICON_SIZE_STEP),
+                "px",
+                move |v| on_set_icon_size(v.round() as u16),
+            ),
+        ),
+        SettingRow::new(
+            "Open Tab Filetype Icon Size",
+            "Enter an exact pixel size (12 to 32 px, default 20 px matching the Home icon) for filetype icons on opened file tabs",
+            "open tab filetype icon size px titlebar file badge scale unit",
+            number_unit_field(
+                "Open Tab Filetype Icon Size",
+                "setting-tab-icon-size-input",
+                "setting-tab-icon-size-dec",
+                "setting-tab-icon-size-inc",
+                move || f64::from(tab_icon_size_px.get()),
+                (f64::from(TAB_ICON_SIZE_MIN), f64::from(TAB_ICON_SIZE_MAX)),
+                f64::from(TAB_ICON_SIZE_STEP),
+                "px",
+                move |v| on_set_tab_icon_size(v.round() as u16),
+            ),
+        ),
+    ];
+
+    let mut cards = Vec::new();
+    if let Some(c) = card_from_rows("Theme & Appearance", None, query, theme_rows) {
+        cards.push(c);
+    }
+    if let Some(c) = card_from_rows("Icons & Sizing", None, query, icon_rows) {
+        cards.push(c);
+    }
+    cards
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: Home Page (Exact Pixel Unit Inputs + Live Scale Preview)
+// ---------------------------------------------------------------------------
+
+fn home_page_cards(
+    state: SettingsModalState,
+    query: Option<&str>,
+    on_set_start_page_icon_size: impl Fn(u16) + Copy + 'static,
+    on_set_start_page_font_size: impl Fn(u16) + Copy + 'static,
+) -> Vec<View> {
+    let icon_sig = state.start_page_icon_size_px;
+    let font_sig = state.start_page_font_size_px;
+
+    let live_preview = view()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(dynamic(move || {
+            let sz = f32::from(icon_sig.get());
+            icon_view(Icon::FileText, sz).into_element()
+        }))
+        .child(
+            text("Open File from Disk...")
+                .text_size(move || px(f32::from(font_sig.get())))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .child(pill_badge(move || {
+            format!("Icons {}px | Text {}px", icon_sig.get(), font_sig.get())
+        }));
+
+    let rows = vec![
+        SettingRow::new(
+            "Home Page Icon Size",
+            "Icon size across Quick Actions, Workspaces, Open Tabs, and Capabilities (14 to 40 px, default 24 px)",
+            "home start page icon size px scale quick actions workspaces",
+            number_unit_field(
+                "Home Page Icon Size",
+                "setting-start-page-icon-size-input",
+                "setting-start-page-icon-size-dec",
+                "setting-start-page-icon-size-inc",
+                move || f64::from(icon_sig.get()),
+                (
+                    f64::from(START_PAGE_ICON_SIZE_MIN),
+                    f64::from(START_PAGE_ICON_SIZE_MAX),
+                ),
+                f64::from(START_PAGE_ICON_SIZE_STEP),
+                "px",
+                move |v| on_set_start_page_icon_size(v.round() as u16),
+            ),
+        ),
+        SettingRow::new(
+            "Home Page Font Size",
+            "Text size across Quick Actions, Workspaces, Open Tabs, and Capability cards (11 to 26 px, default 16 px)",
+            "home start page font text size px scale typography",
+            number_unit_field(
+                "Home Page Font Size",
+                "setting-start-page-font-size-input",
+                "setting-start-page-font-size-dec",
+                "setting-start-page-font-size-inc",
+                move || f64::from(font_sig.get()),
+                (
+                    f64::from(START_PAGE_FONT_SIZE_MIN),
+                    f64::from(START_PAGE_FONT_SIZE_MAX),
+                ),
+                f64::from(START_PAGE_FONT_SIZE_STEP),
+                "px",
+                move |v| on_set_start_page_font_size(v.round() as u16),
+            ),
+        ),
+        SettingRow::new(
+            "Live Scale Preview",
+            "Reflects your Home Page icon and font sizes immediately before returning to the Start Page",
+            "home start page preview scale live",
+            live_preview,
+        )
+        .stacked(),
+    ];
+
+    card_from_rows(
+        "Home / Start Page Sizing",
+        Some("settings-start-page-sizing-card"),
+        query,
+        rows,
+    )
+    .into_iter()
+    .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: Editor (Typography, Keymap, Reading & Layout, Code Intelligence)
+// ---------------------------------------------------------------------------
+
+fn editor_font_family_picker(
+    font_family_sig: Signal<String>,
+    on_set_font_family: impl Fn(String) + Copy + 'static,
+) -> impl IntoElement {
+    const CURATED_FONTS: [&str; 6] = [
+        "Maple Mono NF",
+        "JetBrains Mono",
+        "Cascadia Code",
+        "Fira Code",
+        "Consolas",
+        "Iosevka",
+    ];
+
+    let open = signal(false);
+    let custom_draft = signal(String::new());
+
+    let trigger = button()
+        .test_id("setting-editor-font-family-trigger")
+        .accessibility_label("Editor Font Family")
+        .cursor(Cursor::Pointer)
+        .h(px(34.0))
+        .min_w(px(220.0))
+        .max_w(px(260.0))
+        .px_3()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_color(move || theme().ring))
+        .child(
+            text(move || {
+                font_family_sig.with(|f| {
+                    let t = f.trim();
+                    if t.is_empty() {
+                        "Maple Mono NF".to_owned()
+                    } else {
+                        t.to_owned()
+                    }
+                })
+            })
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().popover_foreground),
+        )
+        .child(icon_view_tinted(Icon::ChevronDown, 13.0, move || {
+            theme().muted_foreground
+        }));
+
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(next, _) = *ev {
+                if next {
+                    custom_draft.set(font_family_sig.get_untracked());
+                }
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
+            let list = dynamic(move || {
+                let active = font_family_sig.get();
+                CURATED_FONTS
+                    .into_iter()
+                    .fold(view().gap(px(2.0)), |col, fam| {
+                        let selected = active.trim().eq_ignore_ascii_case(fam);
+                        col.child(
+                            button()
+                                .accessibility_label(format!("Set Editor Font Family to {fam}"))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move || {
+                                    on_set_font_family(fam.to_owned());
+                                    open.set(false);
+                                })
+                                .w_full()
+                                .h(px(32.0))
+                                .px_2p5()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
+                                .rounded(px(6.0))
+                                .bg(move || {
+                                    if selected {
+                                        theme().accent
+                                    } else {
+                                        Hsla::transparent_black().into()
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
                                 .child(
-                                    text("Toolbar, Panel & Chrome Icons (2 Styles)")
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                    text(fam)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
                                         .text_color(move || theme().foreground),
                                 )
-                                .child(pill_badge(move || {
-                                    chrome_icon_style.get().label().to_owned()
-                                })),
+                                .child(
+                                    view()
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .child(when(move || selected, || check_mark_view(13.0))),
+                                ),
                         )
-                        .child(
-                            text("Switch all 42 toolbar, Explorer, panel header, Start Page, and Typst Studio icons between the default Adobe Acrobat 2026 Model vectors and the previous monochrome icons:")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child({
-                            let mut style_list = view().flex_col().gap_2();
-                            for style in ChromeIconStyle::ALL {
-                                let is_active = move || chrome_icon_style.get() == style;
-                                let is_default = style == ChromeIconStyle::AcrobatModel;
-                                let mut preview_row = view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .bg(move || theme().sidebar)
-                                    .border_1()
-                                    .border_color(move || theme().border);
-                                for ic in preview_chrome_icons {
-                                    preview_row = preview_row.child(icon_view_preview_style(
-                                        ic,
-                                        17.0,
-                                        style,
-                                        move || sync_icons_with_theme.get(),
-                                        move || family_idx.get(),
-                                    ));
-                                }
+                    })
+            });
 
-                                style_list = style_list.child(
-                                    button()
-                                        .test_id(chrome_icon_style_test_id(style))
-                                        .accessibility_label(format!(
-                                            "Toolbar and Chrome Icons: {}",
-                                            style.label()
-                                        ))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_active)
-                                        .on_press(move || on_select_chrome_icon_style(style))
-                                        .w_full()
-                                        .px(px(12.0))
-                                        .py(px(10.0))
-                                        .rounded(px(8.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_3()
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_active() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_active() {
-                                                theme().accent
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .child(
-                                            view()
-                                                .flex_col()
-                                                .items_start()
-                                                .gap(px(2.0))
-                                                .flex_1()
-                                                .min_w(px(200.0))
-                                                .child(
-                                                    view()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            text(style.label())
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(move || {
-                                                                    theme().foreground
-                                                                }),
-                                                        )
-                                                        .child(
-                                                            text(move || {
-                                                                match (is_active(), is_default) {
-                                                                    (true, true) => {
-                                                                        "Active | Default"
-                                                                    }
-                                                                    (true, false) => "Active",
-                                                                    (false, true) => "Default",
-                                                                    (false, false) => "",
-                                                                }
-                                                            })
-                                                            .text_size(px(10.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(move || {
-                                                                if is_active() {
-                                                                    theme().primary
-                                                                } else {
-                                                                    theme().muted_foreground
-                                                                }
-                                                            }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    text(style.subtitle())
-                                                        .text_size(px(11.0))
-                                                        .text_left()
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
-                                                ),
-                                        )
-                                        .child(preview_row),
-                                );
-                            }
-                            style_list
-                        }),
-                ),
-        )
-        // Card 4: Default Typst Preview Background Reading Theme Swatches
-        .child(
-            surface_card()
-                .child(card_group_header(
-                    "Typst Preview Paper & Reading Theme",
-                    pill_badge(move || preview_bg_theme.get().label().to_owned()),
-                ))
+            view()
+                .w(px(260.0))
+                .p(px(6.0))
+                .gap(px(6.0))
+                .rounded(px(CARD_RADIUS))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(list)
                 .child(
                     view()
-                        .flex_col()
-                        .gap_2()
-                        .p(px(14.0))
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_t_color(move || theme().border)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
                         .child(
-                            text("Choose the default paper background tint for live Typst document previews:")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child({
-                            let mut swatches =
-                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                            for choice in PreviewBackgroundTheme::ALL {
-                                let pal = choice.palette();
-                                let paper = rgb_swatch_to_hsla(pal.paper);
-                                let ink = rgb_swatch_to_hsla(pal.ink);
-                                let is_active = move || preview_bg_theme.get() == choice;
-                                swatches = swatches.child(
-                                    button()
-                                        .accessibility_label(format!(
-                                            "Settings Preview Background: {}",
-                                            choice.label()
-                                        ))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_active)
-                                        .on_press(move || on_select_preview_bg(choice))
-                                        .px(px(9.0))
-                                        .py(px(5.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_active() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_active() {
-                                                theme().accent
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .child(
-                                            view()
-                                                .w(px(15.0))
-                                                .h(px(15.0))
-                                                .rounded(px(3.5))
-                                                .border_1()
-                                                .border_color(move || theme().border)
-                                                .bg(paper)
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    text("A")
-                                                        .text_size(px(10.0))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(ink),
-                                                ),
-                                        )
-                                        .child(
-                                            text(choice.label())
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || theme().foreground),
-                                        ),
-                                );
-                            }
-                            swatches
-                        }),
-                ),
-        )
-        // Card 5: Toolbar, Sidebar & Math Icons Size
-        .child(
-            surface_card()
-                .child(card_group_header(
-                    "Toolbar, Sidebar & Math Icons Size",
-                    pill_badge(move || format!("{}px", typst_icon_size_px.get())),
-                ))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(14.0))
-                        .child(
-                            text("Resize icons across the app toolbar, left rail, Typst preview bar, and math symbol palette (12px-36px):")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child({
-                            let mut presets =
-                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                            for (px_val, label) in [
-                                (16_u16, "16px Small"),
-                                (20_u16, "20px Default"),
-                                (24_u16, "24px Large"),
-                                (28_u16, "28px XL"),
-                                (32_u16, "32px Huge"),
-                            ] {
-                                let is_sel = move || typst_icon_size_px.get() == px_val;
-                                presets = presets.child(
-                                    button()
-                                        .accessibility_label(format!(
-                                            "Set Toolbar Icon Size to {label}"
-                                        ))
-                                        .selected(is_sel)
-                                        .on_press(move || on_set_icon_size(px_val))
-                                        .cursor(Cursor::Pointer)
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.opacity(0.9))
-                                        .child(
-                                            text(label)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_sel() {
-                                                        theme().primary_foreground
-                                                    } else {
-                                                        theme().foreground
-                                                    }
-                                                }),
-                                        ),
-                                );
-                            }
-                            presets
-                        })
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(action_button(
-                                    "Decrease (−)",
-                                    ButtonVariant::Secondary,
-                                    on_decrease_icon_size,
-                                ))
-                                .child(action_button(
-                                    "Increase (+)",
-                                    ButtonVariant::Secondary,
-                                    on_increase_icon_size,
-                                ))
-                                .child(action_button(
-                                    "Reset (20px)",
-                                    ButtonVariant::Ghost,
-                                    on_reset_icon_size,
-                                )),
-                        ),
-                ),
-        )
-        // Card 6: Home / Start Page Icon & Font Size
-        .child(
-            surface_card()
-                .test_id("settings-start-page-sizing-card")
-                .child(card_group_header(
-                    "Home / Start Page Icon & Font Size",
-                    pill_badge(move || {
-                        format!(
-                            "Icons {}px | Text {}px",
-                            start_page_icon_size_px.get(),
-                            start_page_font_size_px.get()
-                        )
-                    }),
-                ))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(14.0))
-                        .child(
-                            text("Home Page Icon Size (14px-40px, default 24px): adjusts Quick Actions, Workspaces, Open Tabs, and Capability icons.")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child({
-                            let mut presets =
-                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                            for (px_val, label) in [
-                                (18_u16, "18px Compact"),
-                                (24_u16, "24px Default"),
-                                (28_u16, "28px Large"),
-                                (32_u16, "32px XL"),
-                                (36_u16, "36px Huge"),
-                            ] {
-                                let is_sel = move || start_page_icon_size_px.get() == px_val;
-                                let tid = format!("start-page-icon-size-preset-{px_val}");
-                                presets = presets.child(
-                                    button()
-                                        .test_id(tid.as_str())
-                                        .accessibility_label(format!(
-                                            "Set Home Page Icon Size to {label}"
-                                        ))
-                                        .selected(is_sel)
-                                        .on_press(move || on_set_start_page_icon_size(px_val))
-                                        .cursor(Cursor::Pointer)
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.opacity(0.9))
-                                        .child(
-                                            text(label)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_sel() {
-                                                        theme().primary_foreground
-                                                    } else {
-                                                        theme().foreground
-                                                    }
-                                                }),
-                                        ),
-                                );
-                            }
-                            presets
-                        })
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    action_button(
-                                        "Icon -",
-                                        ButtonVariant::Secondary,
-                                        move || {
-                                            let cur = start_page_icon_size_px.get_untracked();
-                                            on_set_start_page_icon_size(
-                                                cur.saturating_sub(START_PAGE_ICON_SIZE_STEP),
-                                            );
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    action_button(
-                                        "Icon +",
-                                        ButtonVariant::Secondary,
-                                        move || {
-                                            let cur = start_page_icon_size_px.get_untracked();
-                                            on_set_start_page_icon_size(
-                                                cur.saturating_add(START_PAGE_ICON_SIZE_STEP),
-                                            );
-                                        },
-                                    ),
-                                )
-                                .child(action_button(
-                                    "Reset Icon (24px)",
-                                    ButtonVariant::Ghost,
-                                    move || {
-                                        on_set_start_page_icon_size(START_PAGE_ICON_SIZE_DEFAULT);
-                                    },
-                                )),
+                            input()
+                                .test_id("setting-editor-font-custom-input")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(30.0))
+                                .px_2()
+                                .rounded(px(CONTROL_RADIUS))
+                                .border_1()
+                                .border_color(move || theme().input)
+                                .bg(move || theme().background)
+                                .placeholder("Custom font + Enter...")
+                                .label("Custom Editor Font Family")
+                                .text_size(px(12.5))
+                                .text_color(move || theme().foreground)
+                                .value(move || custom_draft.get())
+                                .on_change(move |s: &str| custom_draft.set(s.to_owned()))
+                                .on_submit(move |s: &str| {
+                                    on_set_font_family(s.to_owned());
+                                    open.set(false);
+                                }),
                         ),
                 )
-                .child(card_row_divider())
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(14.0))
-                        .child(
-                            text("Home Page Font Size (11px-26px, default 16px): adjusts Quick Actions, Workspaces, Open Tabs, and Capability text.")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child({
-                            let mut presets =
-                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                            for (px_val, label) in [
-                                (13_u16, "13px Compact"),
-                                (16_u16, "16px Default"),
-                                (18_u16, "18px Large"),
-                                (20_u16, "20px XL"),
-                                (22_u16, "22px Huge"),
-                            ] {
-                                let is_sel = move || start_page_font_size_px.get() == px_val;
-                                let tid = format!("start-page-font-size-preset-{px_val}");
-                                presets = presets.child(
-                                    button()
-                                        .test_id(tid.as_str())
-                                        .accessibility_label(format!(
-                                            "Set Home Page Font Size to {label}"
-                                        ))
-                                        .selected(is_sel)
-                                        .on_press(move || on_set_start_page_font_size(px_val))
-                                        .cursor(Cursor::Pointer)
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.opacity(0.9))
-                                        .child(
-                                            text(label)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_sel() {
-                                                        theme().primary_foreground
-                                                    } else {
-                                                        theme().foreground
-                                                    }
-                                                }),
-                                        ),
-                                );
-                            }
-                            presets
-                        })
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    action_button(
-                                        "Font -",
-                                        ButtonVariant::Secondary,
-                                        move || {
-                                            let cur = start_page_font_size_px.get_untracked();
-                                            on_set_start_page_font_size(
-                                                cur.saturating_sub(START_PAGE_FONT_SIZE_STEP),
-                                            );
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    action_button(
-                                        "Font +",
-                                        ButtonVariant::Secondary,
-                                        move || {
-                                            let cur = start_page_font_size_px.get_untracked();
-                                            on_set_start_page_font_size(
-                                                cur.saturating_add(START_PAGE_FONT_SIZE_STEP),
-                                            );
-                                        },
-                                    ),
-                                )
-                                .child(action_button(
-                                    "Reset Font (16px)",
-                                    ButtonVariant::Ghost,
-                                    move || {
-                                        on_set_start_page_font_size(START_PAGE_FONT_SIZE_DEFAULT);
-                                    },
-                                )),
-                        ),
-                ),
-        )
+        })
 }
 
-/// Renders the Editor & Writing Preferences section: font size, keymap profile, word wrap,
-/// line numbers, whitespace, offline spell check, auto-pairs, inline Git blame, focus dim,
-/// and Markdown auto-preview.
-fn editor_section(
+fn editor_cards(
     ed: EditorPreferencesSettings,
+    query: Option<&str>,
     on_set_font_family: impl Fn(String) + Copy + 'static,
     on_set_font_size: impl Fn(f32) + Copy + 'static,
     on_set_input_profile: impl Fn(InputProfile) + Copy + 'static,
     on_editor_change: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    let font_family_sig = ed.editor_font_family;
+) -> Vec<View> {
     let font_sig = ed.editor_font_size;
     let profile_sig = ed.input_profile;
+    let cur_style = ed.current_line_style;
+    let beyond_count = ed.scroll_beyond_last_line_count;
 
-    view()
-        .flex_col()
-        .gap(px(14.0))
-        // Header + Active Font Family & Size Badge
-        .child(settings_section_header(
-            Icon::FileText,
-            "Editor & Writing",
-            "Configure typography, keymap bindings, readability aids, and code intelligence",
-            pill_badge(move || {
-                font_family_sig.with(|fam| {
-                    let name = if fam.trim().is_empty() {
-                        "Maple Mono NF"
-                    } else {
-                        fam.trim()
-                    };
-                    format!("{name} | {:.1}pt", font_sig.get())
-                })
-            }),
+    let profile_seg = segmented()
+        .child(segment_item(
+            "VS Code",
+            Some("setting-profile-vscode"),
+            move || profile_sig.get() == InputProfile::StandardVsCode,
+            move || on_set_input_profile(InputProfile::StandardVsCode),
         ))
-        // Card 1: Typography & Keymap
-        .child(
-            surface_card()
-                .child(card_group_header(
-                    "Typography & Keymap",
-                    text("Uses native Regular, Bold, and Italic faces")
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                ))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_2()
-                        .p(px(14.0))
-                        .child(
-                            text("Editor Font Family")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child({
-                            let mut row =
-                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                            for fam in [
-                                "Maple Mono NF",
-                                "JetBrains Mono",
-                                "Cascadia Code",
-                                "Fira Code",
-                                "Consolas",
-                            ] {
-                                let is_sel = move || {
-                                    font_family_sig
-                                        .with(|cur| cur.trim().eq_ignore_ascii_case(fam))
-                                };
-                                row = row.child(
-                                    button()
-                                        .accessibility_label(format!(
-                                            "Set Editor Font Family to {fam}"
-                                        ))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_sel)
-                                        .on_press(move || on_set_font_family(fam.to_owned()))
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.opacity(0.9))
-                                        .child(
-                                            text(fam)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_sel() {
-                                                        theme().primary_foreground
-                                                    } else {
-                                                        theme().foreground
-                                                    }
-                                                }),
-                                        ),
-                                );
-                            }
-                            row
-                        })
-                        .child(search_input(
-                            "Or type any installed font family (e.g. Victor Mono, Iosevka, Monaspace Neon) and press Enter...",
-                            font_family_sig,
-                            move |submitted: &str| on_set_font_family(submitted.to_owned()),
-                        )),
-                )
-                .child(card_row_divider())
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_2()
-                        .p(px(14.0))
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    text("Editor Font Size")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || theme().foreground),
-                                )
-                                .child(
-                                    text("9pt to 28pt, or use Ctrl + Mouse Wheel over the editor pane")
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                        .child({
-                            let mut row =
-                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                            for (pt, label) in [
-                                (11.0_f32, "11pt Compact"),
-                                (13.0_f32, "13pt Default"),
-                                (15.0_f32, "15pt Comfortable"),
-                                (18.0_f32, "18pt Large"),
-                            ] {
-                                let is_sel = move || (font_sig.get() - pt).abs() < 0.25;
-                                row = row.child(
-                                    button()
-                                        .accessibility_label(format!(
-                                            "Set Editor Font Size to {label}"
-                                        ))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_sel)
-                                        .on_press(move || on_set_font_size(pt))
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.opacity(0.9))
-                                        .child(
-                                            text(label)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_sel() {
-                                                        theme().primary_foreground
-                                                    } else {
-                                                        theme().foreground
-                                                    }
-                                                }),
-                                        ),
-                                );
-                            }
-                            row.child(action_button("A−", ButtonVariant::Secondary, move || {
-                                on_set_font_size((font_sig.get_untracked() - 1.0).clamp(9.0, 28.0));
-                            }))
-                            .child(action_button("A+", ButtonVariant::Secondary, move || {
-                                on_set_font_size((font_sig.get_untracked() + 1.0).clamp(9.0, 28.0));
-                            }))
-                        }),
-                )
-                .child(card_row_divider())
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(12.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .child(
-                            view()
-                                .flex_col()
-                                .min_w(px(180.0))
-                                .flex_1()
-                                .gap(px(2.0))
-                                .child(
-                                    text("Keyboard Editing Profile")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || theme().foreground),
-                                )
-                                .child(
-                                    text("Switch between standard VS Code shortcuts, Vim/LazyVim modal editing, or Hybrid mode")
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                        .child({
-                            let mut seg = view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(2.0))
-                                .p(px(3.0))
-                                .rounded(px(8.0))
-                                .border_curve(BorderCurve::Continuous)
-                                .bg(move || theme().muted)
-                                .border_1()
-                                .border_color(move || theme().border);
-                            for (profile, label) in [
-                                (InputProfile::StandardVsCode, "VS Code"),
-                                (InputProfile::VimLazyVim, "Vim / LazyVim"),
-                                (InputProfile::Hybrid, "Hybrid"),
-                            ] {
-                                let is_sel = move || profile_sig.get() == profile;
-                                seg = seg.child(
-                                    button()
-                                        .accessibility_label(format!("Input Profile: {label}"))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_sel)
-                                        .on_press(move || on_set_input_profile(profile))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .bg(move || {
-                                            if is_sel() {
-                                                theme().card
-                                            } else {
-                                                theme().muted
-                                            }
-                                        })
-                                        .hover(|s| s.opacity(0.9))
-                                        .child(
-                                            text(label)
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || {
-                                                    if is_sel() {
-                                                        theme().foreground
-                                                    } else {
-                                                        theme().muted_foreground
-                                                    }
-                                                }),
-                                        ),
-                                );
-                            }
-                            seg
-                        }),
+        .child(segment_item(
+            "Vim / LazyVim",
+            Some("setting-profile-vim"),
+            move || profile_sig.get() == InputProfile::VimLazyVim,
+            move || on_set_input_profile(InputProfile::VimLazyVim),
+        ))
+        .child(segment_item(
+            "Hybrid",
+            Some("setting-profile-hybrid"),
+            move || profile_sig.get() == InputProfile::Hybrid,
+            move || on_set_input_profile(InputProfile::Hybrid),
+        ));
+
+    let current_line_seg = CurrentLineStyle::ALL
+        .into_iter()
+        .fold(segmented(), |bar, style| {
+            let (fill, border) = match style {
+                CurrentLineStyle::AccentBand => (
+                    rgb_swatch_to_hsla([214, 228, 255]),
+                    rgb_swatch_to_hsla([37, 99, 235]),
                 ),
-        )
-        // Card 2: Reading, Writing & Layout
-        .child(
-            surface_card()
-                .child(card_group_header("Reading, Writing & Layout", view()))
-                .child(toggle_setting_row(
-                    "Word Wrap (Alt+Z)",
-                    "Soft-wrap long paragraphs and code lines at the editor viewport width",
-                    ed.word_wrap,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Show Line Numbers",
-                    "Display line numbers in the left editor gutter",
-                    ed.show_line_numbers,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(9.0))
-                        .px(px(14.0))
-                        .py(px(11.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .min_w(px(0.0))
-                                        .flex_1()
-                                        .gap(px(2.0))
-                                        .child(
-                                            text("Current Line Highlight")
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || theme().foreground),
-                                        )
-                                        .child(
-                                            text("Choose a distinctive active-line band and framed gutter line-number badge (Option 1 default)")
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        ),
-                                )
-                                .child(pill_badge(move || {
-                                    ed.current_line_style.get().label().to_owned()
-                                })),
-                        )
-                        .child({
-                            let cur_style = ed.current_line_style;
-                            let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                            for style in CurrentLineStyle::ALL {
-                                let is_sel = move || cur_style.get() == style;
-                                let (swatch_fill, swatch_border) = match style {
-                                    CurrentLineStyle::AccentBand => (
-                                        rgb_swatch_to_hsla([214, 228, 255]),
-                                        rgb_swatch_to_hsla([37, 99, 235]),
-                                    ),
-                                    CurrentLineStyle::WarmAmber => (
-                                        rgb_swatch_to_hsla([255, 245, 204]),
-                                        rgb_swatch_to_hsla([217, 119, 6]),
-                                    ),
-                                    CurrentLineStyle::NeutralFramed => (
-                                        rgb_swatch_to_hsla([209, 207, 217]),
-                                        rgb_swatch_to_hsla([156, 155, 163]),
-                                    ),
-                                    CurrentLineStyle::Off => (
-                                        rgb_swatch_to_hsla([241, 245, 249]),
-                                        rgb_swatch_to_hsla([148, 163, 184]),
-                                    ),
-                                };
-                                row = row.child(
-                                    button()
-                                        .test_id(style.test_id())
-                                        .accessibility_label(format!(
-                                            "Current Line Highlight: {}",
-                                            style.label()
-                                        ))
-                                        .selected(is_sel)
-                                        .cursor(Cursor::Pointer)
-                                        .on_press(move || {
-                                            cur_style.set(style);
-                                            on_editor_change();
-                                        })
-                                        .h(px(28.0))
-                                        .px(px(10.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_sel() {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_sel() {
-                                                theme().accent
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .active(|s| s.opacity(0.84))
-                                        .child(
-                                            view()
-                                                .w(px(13.0))
-                                                .h(px(11.0))
-                                                .rounded(px(3.5))
-                                                .border_curve(BorderCurve::Continuous)
-                                                .bg(swatch_fill)
-                                                .border(px(1.5))
-                                                .border_color(swatch_border),
-                                        )
-                                        .child(
-                                            text(style.label())
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_sel() {
-                                                        theme().foreground
-                                                    } else {
-                                                        theme().secondary_foreground
-                                                    }
-                                                }),
-                                        ),
-                                );
-                            }
-                            row
-                        }),
-                )
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Scroll Past Last Line",
-                    "Allow scrolling past the end of the document by up to a chosen number of extra lines (default 15)",
-                    ed.scroll_beyond_last_line,
-                    on_editor_change,
-                ))
-                .child(when(
-                    move || ed.scroll_beyond_last_line.get(),
-                    move || {
-                        let beyond_count = ed.scroll_beyond_last_line_count;
-                        let count_draft = signal(beyond_count.get_untracked().to_string());
-                        let apply_count = move |next: u32| {
-                            let clamped =
-                                next.clamp(SCROLL_BEYOND_LINES_MIN, SCROLL_BEYOND_LINES_MAX);
-                            beyond_count.set(clamped);
-                            count_draft.set(clamped.to_string());
-                            on_editor_change();
-                        };
+                CurrentLineStyle::WarmAmber => (
+                    rgb_swatch_to_hsla([255, 245, 204]),
+                    rgb_swatch_to_hsla([217, 119, 6]),
+                ),
+                CurrentLineStyle::NeutralFramed => (
+                    rgb_swatch_to_hsla([209, 207, 217]),
+                    rgb_swatch_to_hsla([156, 155, 163]),
+                ),
+                CurrentLineStyle::Off => (
+                    rgb_swatch_to_hsla([241, 245, 249]),
+                    rgb_swatch_to_hsla([148, 163, 184]),
+                ),
+            };
+            let chosen = move || cur_style.get() == style;
+            bar.child(
+                toggle()
+                    .test_id(style.test_id())
+                    .pressed(chosen)
+                    .accessibility_label(format!("Current Line Highlight: {}", style.label()))
+                    .on_change(move |_: &bool| {
+                        cur_style.set(style);
+                        on_editor_change();
+                    })
+                    .cursor(Cursor::Pointer)
+                    .h(px(28.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
+                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .child(
                         view()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .px(px(14.0))
-                            .pb(px(11.0))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        view()
-                                            .flex_col()
-                                            .min_w(px(180.0))
-                                            .flex_1()
-                                            .gap(px(2.0))
-                                            .child(
-                                                text("Maximum Lines Past Last Line")
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || theme().foreground),
-                                            )
-                                            .child(
-                                                text("Adjust how many extra blank lines you can scroll past the bottom (0 to 100)")
-                                                    .text_size(px(11.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                            ),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(
-                                                button()
-                                                    .test_id("setting-scroll-beyond-dec5")
-                                                    .accessibility_label("Decrease extra lines by 5")
-                                                    .cursor(Cursor::Pointer)
-                                                    .on_press(move || {
-                                                        apply_count(step_scroll_beyond_lines(
-                                                            beyond_count.get_untracked(),
-                                                            -5,
-                                                        ));
-                                                    })
-                                                    .h(px(26.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(move || theme().secondary)
-                                                    .border_1()
-                                                    .border_color(move || theme().border)
-                                                    .hover(|s| s.bg(move || theme().accent))
-                                                    .child(
-                                                        text("-5")
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(move || theme().foreground),
-                                                    ),
-                                            )
-                                            .child(
-                                                button()
-                                                    .test_id("setting-scroll-beyond-dec1")
-                                                    .accessibility_label("Decrease extra lines by 1")
-                                                    .cursor(Cursor::Pointer)
-                                                    .on_press(move || {
-                                                        apply_count(step_scroll_beyond_lines(
-                                                            beyond_count.get_untracked(),
-                                                            -1,
-                                                        ));
-                                                    })
-                                                    .h(px(26.0))
-                                                    .px(px(8.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(move || theme().secondary)
-                                                    .border_1()
-                                                    .border_color(move || theme().border)
-                                                    .hover(|s| s.bg(move || theme().accent))
-                                                    .child(
-                                                        text("-")
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(move || theme().foreground),
-                                                    ),
-                                            )
-                                            .child(
-                                                input()
-                                                    .test_id("setting-scroll-beyond-input")
-                                                    .placeholder("15")
-                                                    .value(move || {
-                                                        let current = beyond_count.get();
-                                                        let draft = count_draft.get();
-                                                        if draft.trim().parse::<u32>().ok()
-                                                            == Some(current)
-                                                        {
-                                                            draft
-                                                        } else {
-                                                            current.to_string()
-                                                        }
-                                                    })
-                                                    .on_change(move |raw: &str| {
-                                                        let digits_only: String = raw
-                                                            .chars()
-                                                            .filter(char::is_ascii_digit)
-                                                            .take(3)
-                                                            .collect();
-                                                        count_draft.set(digits_only.clone());
-                                                        if let Ok(parsed) =
-                                                            digits_only.parse::<u32>()
-                                                        {
-                                                            let clamped = parsed.clamp(
-                                                                SCROLL_BEYOND_LINES_MIN,
-                                                                SCROLL_BEYOND_LINES_MAX,
-                                                            );
-                                                            beyond_count.set(clamped);
-                                                            on_editor_change();
-                                                        }
-                                                    })
-                                                    .on_submit(move |raw: &str| {
-                                                        if let Ok(parsed) =
-                                                            raw.trim().parse::<u32>()
-                                                        {
-                                                            apply_count(parsed);
-                                                        } else {
-                                                            count_draft.set(
-                                                                beyond_count
-                                                                    .get_untracked()
-                                                                    .to_string(),
-                                                            );
-                                                        }
-                                                    })
-                                                    .w(px(54.0))
-                                                    .h(px(26.0))
-                                                    .px(px(6.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(move || theme().background)
-                                                    .border_1()
-                                                    .border_color(move || theme().border)
-                                                    .text_xs()
-                                                    .font_family(DEFAULT_CODE_FONT_STACK)
-                                                    .text_center()
-                                                    .text_color(move || theme().foreground)
-                                                    .caret_color(|| color(theme().primary)),
-                                            )
-                                            .child(
-                                                button()
-                                                    .test_id("setting-scroll-beyond-inc1")
-                                                    .accessibility_label("Increase extra lines by 1")
-                                                    .cursor(Cursor::Pointer)
-                                                    .on_press(move || {
-                                                        apply_count(step_scroll_beyond_lines(
-                                                            beyond_count.get_untracked(),
-                                                            1,
-                                                        ));
-                                                    })
-                                                    .h(px(26.0))
-                                                    .px(px(8.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(move || theme().secondary)
-                                                    .border_1()
-                                                    .border_color(move || theme().border)
-                                                    .hover(|s| s.bg(move || theme().accent))
-                                                    .child(
-                                                        text("+")
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(move || theme().foreground),
-                                                    ),
-                                            )
-                                            .child(
-                                                button()
-                                                    .test_id("setting-scroll-beyond-inc5")
-                                                    .accessibility_label("Increase extra lines by 5")
-                                                    .cursor(Cursor::Pointer)
-                                                    .on_press(move || {
-                                                        apply_count(step_scroll_beyond_lines(
-                                                            beyond_count.get_untracked(),
-                                                            5,
-                                                        ));
-                                                    })
-                                                    .h(px(26.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(move || theme().secondary)
-                                                    .border_1()
-                                                    .border_color(move || theme().border)
-                                                    .hover(|s| s.bg(move || theme().accent))
-                                                    .child(
-                                                        text("+5")
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(move || theme().foreground),
-                                                    ),
-                                            )
-                                            .child(
-                                                view()
-                                                    .test_id("setting-scroll-beyond-value")
-                                                    .child(pill_badge(move || {
-                                                        let n = beyond_count.get();
-                                                        if n == 1 {
-                                                            "1 line".to_owned()
-                                                        } else {
-                                                            format!("{n} lines")
-                                                        }
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .child({
-                                let mut presets =
-                                    view().flex_row().flex_wrap().items_center().gap(px(5.0));
-                                for (preset, label, tid) in [
-                                    (5_u32, "5", "setting-scroll-beyond-preset-5"),
-                                    (10_u32, "10", "setting-scroll-beyond-preset-10"),
-                                    (
-                                        SCROLL_BEYOND_LINES_DEFAULT,
-                                        "15 (Default)",
-                                        "setting-scroll-beyond-preset-15",
-                                    ),
-                                    (25_u32, "25", "setting-scroll-beyond-preset-25"),
-                                    (40_u32, "40", "setting-scroll-beyond-preset-40"),
-                                ] {
-                                    let is_sel = move || beyond_count.get() == preset;
-                                    presets = presets.child(
-                                        button()
-                                            .test_id(tid)
-                                            .accessibility_label(format!(
-                                                "Set extra scroll lines to {preset}"
-                                            ))
-                                            .selected(is_sel)
-                                            .cursor(Cursor::Pointer)
-                                            .on_press(move || apply_count(preset))
-                                            .h(px(24.0))
-                                            .px(px(8.0))
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(move || {
-                                                if is_sel() {
-                                                    theme().primary
-                                                } else {
-                                                    theme().border
-                                                }
-                                            })
-                                            .bg(move || {
-                                                if is_sel() {
-                                                    theme().accent
-                                                } else {
-                                                    theme().background
-                                                }
-                                            })
-                                            .hover(|s| s.bg(move || theme().accent))
-                                            .child(
-                                                text(label)
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || {
-                                                        if is_sel() {
-                                                            theme().foreground
-                                                        } else {
-                                                            theme().secondary_foreground
-                                                        }
-                                                    }),
-                                            ),
-                                    );
-                                }
-                                presets
-                            })
-                    },
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Render Whitespace Characters",
-                    "Show subtle dot and arrow glyphs for spaces and tabs",
-                    ed.show_whitespaces,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Offline Spell Check (F7)",
-                    "Highlight spelling suggestions in prose and comments completely offline",
-                    ed.spell_check_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Auto-Close Brackets & Quotes",
-                    "Automatically insert closing (), [], {}, \"\", and $ pairs while typing",
-                    ed.auto_pairs_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Focus Dimming (Twilight Mode)",
-                    "Gently dim surrounding paragraphs to keep visual focus on the active block",
-                    ed.focus_dim_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Markdown Auto-Preview",
-                    "Automatically open side-by-side live Markdown preview when opening .md files",
-                    ed.markdown_auto_preview,
-                    on_editor_change,
-                )),
+                            .w(px(11.0))
+                            .h(px(11.0))
+                            .rounded(px(3.0))
+                            .bg(fill)
+                            .border(px(1.5))
+                            .border_color(border),
+                    )
+                    .child(text(style.label()).text_size(px(12.5)).text_color(move || {
+                        if chosen() {
+                            theme().popover_foreground
+                        } else {
+                            theme().muted_foreground
+                        }
+                    })),
+            )
+        });
+
+    let typography_rows = vec![
+        SettingRow::new(
+            "Editor Font Family",
+            "Uses native Regular, Bold, and Italic faces (Maple Mono NF bundled by default)",
+            "editor font family monospace typeface maple jetbrains cascadia fira consolas",
+            editor_font_family_picker(ed.editor_font_family, on_set_font_family),
+        ),
+        SettingRow::new(
+            "Editor Font Size",
+            "Enter an exact size in points (9 to 28 pt, default 13 pt), or use Ctrl + Mouse Wheel",
+            "editor font size pt points zoom typography",
+            number_unit_field(
+                "Editor Font Size",
+                "setting-editor-font-size-input",
+                "setting-editor-font-size-dec",
+                "setting-editor-font-size-inc",
+                move || f64::from(font_sig.get()),
+                (9.0, 28.0),
+                1.0,
+                "pt",
+                move |v| on_set_font_size(v as f32),
+            ),
+        ),
+        SettingRow::new(
+            "Keyboard Editing Profile",
+            "Switch between standard VS Code shortcuts, Vim/LazyVim modal editing, or Hybrid mode",
+            "keyboard keymap profile vscode vim lazyvim hybrid bindings",
+            profile_seg,
+        ),
+    ];
+
+    let reading_layout_rows = vec![
+        bool_row(
+            None,
+            "Word Wrap (Alt+Z)",
+            "Soft-wrap long paragraphs and code lines at the editor viewport width",
+            "word wrap soft lines alt+z",
+            ed.word_wrap,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Show Line Numbers",
+            "Display line numbers in the left editor gutter",
+            "line numbers gutter margin",
+            ed.show_line_numbers,
+            on_editor_change,
+        ),
+        SettingRow::new(
+            "Current Line Highlight",
+            "Active-line band and framed gutter line-number badge (Accent Band default)",
+            "current line highlight active band amber neutral framed gutter",
+            current_line_seg,
         )
-        // Card 3: Code Intelligence, Visual Aids & Explorer
-        .child(
-            surface_card()
-                .child(card_group_header(
-                    "Code Intelligence, Visual Aids & Explorer",
-                    view(),
-                ))
-                .child(toggle_setting_row(
-                    "Sticky Scroll (Alt+Shift+G)",
-                    "Pin enclosing code scopes and Markdown/Typst headings at the top of the editor while scrolling",
-                    ed.sticky_scroll_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Auto-Highlight Matching Word",
-                    "Highlight every other occurrence of the word or selection under the cursor with a live count pill",
-                    ed.auto_highlight_word_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Rainbow Bracket Pair Colorization",
-                    "Color-code nested (), [], {} pairs by depth and glow the active enclosing bracket pair",
-                    ed.rainbow_brackets_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "GPU Minimap & Overview Ruler (Alt+Shift+N)",
-                    "Show a clickable bird's-eye code overview with Git, diagnostic, TODO, and search markers",
-                    ed.minimap_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Universal Inline Color Swatches (Pigments)",
-                    "Paint #hex, rgb(), hsl(), oklch(), and luma() color literals directly in their true color",
-                    ed.pigments_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Inline Git Blame",
-                    "Show commit author and summary hints for the current line in Git repositories",
-                    ed.git_blame_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Automatic Local History Snapshots",
-                    "Capture rolling local snapshots on every save for the unified Local + Git File Timeline",
-                    ed.local_history_enabled,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Hide Binary & Executable Files in Explorer",
-                    "Filter .exe, .dll, .dat, .pdb, and OS junk from the Explorer sidebar tree",
-                    ed.explorer_hide_binaries,
-                    on_editor_change,
-                )),
-        )
+        .stacked(),
+        bool_row(
+            None,
+            "Scroll Past Last Line",
+            "Allow scrolling past the end of the document by up to a chosen number of extra lines",
+            "scroll past last line beyond bottom overscroll",
+            ed.scroll_beyond_last_line,
+            on_editor_change,
+        ),
+        SettingRow::new(
+            "Maximum Lines Past Last Line",
+            "Extra blank lines you can scroll past the bottom (0 to 100 lines, default 15 lines)",
+            "maximum lines past last line scroll beyond overscroll count",
+            number_unit_field(
+                "Maximum Lines Past Last Line",
+                "setting-scroll-beyond-input",
+                "setting-scroll-beyond-dec1",
+                "setting-scroll-beyond-inc1",
+                move || f64::from(beyond_count.get()),
+                (
+                    f64::from(SCROLL_BEYOND_LINES_MIN),
+                    f64::from(SCROLL_BEYOND_LINES_MAX),
+                ),
+                1.0,
+                "lines",
+                move |v| {
+                    let clamped =
+                        (v.round() as u32).clamp(SCROLL_BEYOND_LINES_MIN, SCROLL_BEYOND_LINES_MAX);
+                    beyond_count.set(clamped);
+                    on_editor_change();
+                },
+            ),
+        ),
+        bool_row(
+            None,
+            "Render Whitespace Characters",
+            "Show subtle dot and arrow glyphs for spaces and tabs",
+            "whitespace spaces tabs glyphs render",
+            ed.show_whitespaces,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Offline Spell Check (F7)",
+            "Highlight spelling suggestions in prose and comments completely offline",
+            "spell check spelling dictionary squiggles f7",
+            ed.spell_check_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Auto-Close Brackets & Quotes",
+            "Automatically insert closing (), [], {}, \"\", and $ pairs while typing",
+            "auto close brackets pairs quotes mini.pairs",
+            ed.auto_pairs_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Inline Git Blame",
+            "Show subtle author and commit age annotations beside the active line",
+            "git blame inline author commit",
+            ed.git_blame_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Focus Dim / Twilight (Alt+Shift+Z)",
+            "Dim inactive paragraphs for distraction-free writing",
+            "focus dim twilight distraction free writing",
+            ed.focus_dim_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Markdown Auto-Preview",
+            "Automatically open live side-by-side preview when opening .md documents",
+            "markdown preview auto side by side",
+            ed.markdown_auto_preview,
+            on_editor_change,
+        ),
+    ];
+
+    let intelligence_rows = vec![
+        bool_row(
+            None,
+            "Sticky Scroll (Alt+Shift+G)",
+            "Pin enclosing functions, classes, and Markdown/Typst headings at the top of the editor",
+            "sticky scroll pin headings scopes",
+            ed.sticky_scroll_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Highlight Selected Word Occurrences",
+            "Subtly highlight every matching occurrence of the word or selection under the cursor",
+            "highlight selected word occurrences matching",
+            ed.auto_highlight_word_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Rainbow Bracket Pair Colorization",
+            "Color-code nested (), [], and {} pairs by depth and glow the enclosing pair",
+            "rainbow bracket pair colorization depth",
+            ed.rainbow_brackets_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Code Map / Minimap & Overview Ruler (Alt+Shift+N)",
+            "Display the GPU bird's-eye minimap and diagnostic overview strip beside the editor",
+            "code map minimap overview ruler",
+            ed.minimap_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Inline Color Swatches (Pigments)",
+            "Paint live inline swatches next to #hex, rgb(), hsl(), oklch(), and luma() tokens",
+            "inline color swatches pigments hex rgb hsl oklch",
+            ed.pigments_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Local History & Auto-Timeline on Save (Alt+Shift+Y)",
+            "Capture automatic timestamped snapshots on every Ctrl+S for instant diff and restore",
+            "local history timeline snapshots save diff restore",
+            ed.local_history_enabled,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Hide Binary & Build Artifacts in Explorer",
+            "Filter out compiled executables and libraries (.exe, .dll, .pdb, .dat) in the file tree",
+            "hide binary binaries exe dll explorer artifacts",
+            ed.explorer_hide_binaries,
+            on_editor_change,
+        ),
+    ];
+
+    let mut cards = Vec::new();
+    if let Some(c) = card_from_rows("Typography & Keymap", None, query, typography_rows) {
+        cards.push(c);
+    }
+    if let Some(c) = card_from_rows(
+        "Reading, Writing & Layout",
+        None,
+        query,
+        reading_layout_rows,
+    ) {
+        cards.push(c);
+    }
+    if let Some(c) = card_from_rows(
+        "Code Intelligence & Visuals",
+        None,
+        query,
+        intelligence_rows,
+    ) {
+        cards.push(c);
+    }
+    cards
 }
 
-/// Renders the Startup, Scratch / Home Storage, Session Resume & Privacy section.
-#[allow(clippy::too_many_arguments)]
-fn startup_privacy_section(
+// ---------------------------------------------------------------------------
+// Section 4: Typst & Preview
+// ---------------------------------------------------------------------------
+
+fn typst_experience_cards(
     exp: TypstExperienceSettings,
     ed: EditorPreferencesSettings,
+    query: Option<&str>,
+    on_change: impl Fn() + Copy + 'static,
+    on_editor_change: impl Fn() + Copy + 'static,
+) -> Vec<View> {
+    let cursor_style_seg = CursorMotionStyle::ALL
+        .into_iter()
+        .fold(segmented(), |bar, style| {
+            bar.child(segment_item(
+                style.label(),
+                None,
+                move || exp.mini_animate_cursor_style.get() == style,
+                move || {
+                    exp.mini_animate_cursor_style.set(style);
+                    on_change();
+                },
+            ))
+        });
+
+    let conceal_tier_seg = [
+        ("off", "Off"),
+        ("basic", "Basic"),
+        ("medium", "Medium"),
+        ("complex", "Complex"),
+    ]
+    .into_iter()
+    .fold(segmented(), |bar, (mode, label)| {
+        bar.child(segment_item(
+            label,
+            None,
+            move || {
+                exp.math_conceal_mode
+                    .with(|m| m.trim().eq_ignore_ascii_case(mode))
+            },
+            move || {
+                exp.math_conceal_mode.set(mode.to_owned());
+                exp.math_conceal_enabled.set(mode != "off");
+                on_change();
+            },
+        ))
+    });
+
+    let motion_rows = vec![
+        bool_row(
+            None,
+            "Auto-Compile Typst on Type",
+            "Continuously update the live Typst preview in-process as you edit",
+            "auto compile typst preview live type",
+            ed.typst_auto_compile,
+            on_editor_change,
+        ),
+        bool_row(
+            None,
+            "Smooth Scrolling",
+            "Interpolate wheel and sync scrolling across editor and preview panes",
+            "smooth scrolling wheel animation",
+            exp.smooth_scrolling,
+            on_change,
+        ),
+        bool_row(
+            None,
+            "Mini Animate (Smooth Cursor, Panels & Modals)",
+            "GPU-composited cursor trail while typing or jumping plus smooth panel resize and modal open",
+            "mini animate smooth cursor panels modals motion",
+            exp.mini_animate_enabled,
+            on_change,
+        ),
+        SettingRow::new(
+            "Cursor Trail Style (mini.animate)",
+            "Choose between Comet, Path Line, and Glow Pulse caret trail renderers",
+            "cursor trail style mini animate comet path line glow pulse",
+            cursor_style_seg,
+        ),
+    ];
+
+    let authoring_rows = vec![
+        bool_row(
+            None,
+            "Inline Math Concealing",
+            "Render Typst $...$ symbols, scripts, and accents inline (reveals on caret line)",
+            "inline math conceal symbols scripts",
+            exp.math_conceal_enabled,
+            on_change,
+        ),
+        SettingRow::new(
+            "Math Conceal Complexity Tier",
+            "Control how aggressively Typst math expressions conceal inline",
+            "math conceal tier off basic medium complex",
+            conceal_tier_seg,
+        ),
+        bool_row(
+            None,
+            "Smart Lists & Auto-Renumbering",
+            "Continue bullets and enums on Enter and keep numeric Typst lists sequentially numbered",
+            "smart lists auto renumber bullets enums",
+            exp.auto_renumber_lists,
+            on_change,
+        ),
+        bool_row(
+            None,
+            "Hover Periscope SVG",
+            "Show rendered Tinymist Hover Periscope SVG snapshots inside hover popups",
+            "hover periscope svg tooltip tinymist",
+            exp.hover_periscope,
+            on_change,
+        ),
+        bool_row(
+            None,
+            "Image-Preserving Dark Mode",
+            "Keep raster photos and figures uninverted while darkening Typst preview pages",
+            "image preserving dark mode preview photos",
+            exp.preserve_images_in_dark,
+            on_change,
+        ),
+        bool_row(
+            None,
+            "Opt-in Typst Prose Shortcuts (Ctrl+B / Ctrl+I / Ctrl+U)",
+            "Writer-mode formatting shortcuts in .typ and .md files (Alt+Shift+B/I/U always active)",
+            "prose shortcuts bold italic underline ctrl+b ctrl+i",
+            exp.prose_shortcuts,
+            on_change,
+        ),
+        bool_row(
+            None,
+            "Auto-Expand Math Snippets",
+            "Automatically expand Typst math abbreviations while typing inside $...$",
+            "auto expand math snippets abbreviations",
+            exp.auto_expand_math_snippets,
+            on_change,
+        ),
+    ];
+
+    let fill_pct = exp.typst_symbol_fill_pct;
+    let studio_rows = vec![
+        bool_row(
+            Some("setting-typst-symbol-names"),
+            "Show Symbol Names in Typst Studio",
+            "Display compact Typst command names beneath each math symbol tile (turn off for glyph-only boxes)",
+            "show symbol names typst studio option a option b labels",
+            exp.typst_symbol_show_names,
+            on_change,
+        ),
+        SettingRow::new(
+            "Symbol Box Fill (%)",
+            "Percentage of each Typst Studio symbol box filled by its rendered Typst SVG glyph (50% to 100%, default 92%)",
+            "symbol box fill percent size zoom typst studio",
+            number_unit_field(
+                "Symbol Box Fill (%)",
+                "setting-typst-symbol-fill-input",
+                "setting-typst-symbol-fill-dec",
+                "setting-typst-symbol-fill-inc",
+                move || f64::from(fill_pct.get()),
+                (
+                    f64::from(TYPST_SYMBOL_FILL_PCT_MIN),
+                    f64::from(TYPST_SYMBOL_FILL_PCT_MAX),
+                ),
+                f64::from(TYPST_SYMBOL_FILL_PCT_STEP),
+                "%",
+                move |v| {
+                    let clamped = (v.round() as u16)
+                        .clamp(TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_MAX);
+                    fill_pct.set(clamped);
+                    on_change();
+                },
+            ),
+        ),
+    ];
+
+    let mut cards = Vec::new();
+    if let Some(c) = card_from_rows("Live Compilation & Motion", None, query, motion_rows) {
+        cards.push(c);
+    }
+    if let Some(c) = card_from_rows("Math, Authoring & Preview", None, query, authoring_rows) {
+        cards.push(c);
+    }
+    if let Some(c) = card_from_rows("Typst Studio Symbol Picker", None, query, studio_rows) {
+        cards.push(c);
+    }
+    cards
+}
+
+// ---------------------------------------------------------------------------
+// Section 5: Startup & Privacy
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn startup_privacy_cards(
+    exp: TypstExperienceSettings,
+    ed: EditorPreferencesSettings,
+    query: Option<&str>,
     on_experience_change: impl Fn() + Copy + 'static,
     on_set_scratch_home: impl Fn(String) + Copy + 'static,
     on_browse_scratch_home: impl Fn() + Copy + 'static,
@@ -2514,744 +2826,301 @@ fn startup_privacy_section(
     on_toggle_privacy_shield: impl Fn() + Copy + 'static,
     on_toggle_offline: impl Fn() + Copy + 'static,
     on_toggle_trust: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_col()
-        .gap(px(12.0))
-        .child(settings_section_header(
-            Icon::Shield,
-            "Startup, Session Resume & Privacy",
-            "Guard screen confidentiality, control offline network boundaries, and manage session restore & scratch files",
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .flex_shrink(0.0)
-                .child(when(
-                    move || ed.prevent_screen_capture.get(),
-                    move || pill_badge("Privacy Shield: ON"),
-                ))
-                .child(pill_badge(move || {
-                    if exp.remember_last_session.get() {
-                        "Resume On".to_owned()
-                    } else {
-                        "Fresh Start".to_owned()
-                    }
-                })),
-        ))
-        // Card 1: Privacy Shield & Security
-        .child(
-            surface_card()
-                .child(card_group_header("Privacy Shield & Security", view()))
-                // Privacy Shield hero row (mobile FLAG_SECURE equivalent)
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .px(px(14.0))
-                        .py(px(12.0))
-                        .bg(move || {
-                            if ed.prevent_screen_capture.get() {
-                                theme().primary.opacity(0.08)
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        })
-                        .hover(|s| s.bg(move || theme().accent.opacity(0.4)))
-                        .child(
-                            view()
-                                .w(px(32.0))
-                                .h(px(32.0))
-                                .flex_shrink(0.0)
-                                .rounded(px(8.0))
-                                .border_curve(BorderCurve::Continuous)
-                                .bg(move || {
-                                    if ed.prevent_screen_capture.get() {
-                                        theme().primary.opacity(0.18)
-                                    } else {
-                                        theme().muted
-                                    }
-                                })
-                                .items_center()
-                                .justify_center()
-                                .child(icon_view_tinted(Icon::Shield, 16.0, move || {
-                                    if ed.prevent_screen_capture.get() {
-                                        theme().primary
-                                    } else {
-                                        theme().muted_foreground
-                                    }
-                                })),
-                        )
-                        .child(
-                            view()
-                                .flex_col()
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .gap(px(3.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            text("Prevent Screenshots & Screen Recording (Privacy Shield)")
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().foreground),
-                                        )
-                                        .child(pill_badge("Ctrl+Shift+Alt+P")),
-                                )
-                                .child(
-                                    text(ecclesia_ui::privacy::platform_privacy_shield_support_note())
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .flex_shrink(0.0)
-                                .child(pill_badge(move || {
-                                    if ed.prevent_screen_capture.get() {
-                                        "Protected".to_owned()
-                                    } else {
-                                        "Off".to_owned()
-                                    }
-                                }))
-                                .child(toggle_switch(
-                                    Some("privacy-shield-toggle"),
-                                    "Prevent Screenshots & Screen Recording (Privacy Shield)",
-                                    ed.prevent_screen_capture,
-                                    on_toggle_privacy_shield,
-                                )),
-                        ),
-                )
-                .child(card_row_divider())
-                .child(command_toggle_row(
-                    "Air-Gapped Offline Mode",
-                    "Block all outbound network calls across LSP, packages, and remote tools",
-                    ed.offline_mode,
-                    "Offline",
-                    "Local-First",
-                    on_toggle_offline,
-                ))
-                .child(card_row_divider())
-                .child(command_toggle_row(
-                    "Workspace Trust",
-                    "Allow workspace-scoped tools, formatters, and project snippets in the current folder",
-                    ed.workspace_trusted,
-                    "Trusted",
-                    "Restricted",
-                    on_toggle_trust,
-                )),
-        )
-        // Card 2: Session Resume & Scratch Storage
-        .child(
-            surface_card()
-                .child(card_group_header("Session Resume & Scratch Storage", view()))
-                .child(toggle_setting_row(
-                    "Remember Last Workspace & Document",
-                    "Restore your last workspace, open tabs, preview layout, sidebar, and cursor state from before closing",
-                    exp.remember_last_session,
-                    on_experience_change,
-                ))
-                .child(
-                    view()
-                        .px(px(14.0))
-                        .pb(px(11.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(move || theme().muted.opacity(0.45))
-                                .child(
-                                    text(move || exp.session_summary.get())
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        ),
-                )
-                .child(card_row_divider())
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .p(px(14.0))
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    text("Scratch / Home Directory")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || theme().foreground),
-                                )
-                                .child(
-                                    text("Default folder where scratch files, persistent Buffer Notes, and startup fallback live (never the app install directory)")
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(view().flex_1().child(search_input(
-                                    "Enter folder path (e.g. ~/Documents/Ecclesia) and press Enter...",
-                                    ed.scratch_home_dir,
-                                    move |submitted: &str| on_set_scratch_home(submitted.to_owned()),
-                                )))
-                                .child(action_button(
-                                    "Browse...",
-                                    ButtonVariant::Secondary,
-                                    on_browse_scratch_home,
-                                ))
-                                .child(action_button("Save", ButtonVariant::Primary, move || {
-                                    on_set_scratch_home(ed.scratch_home_dir.get_untracked());
-                                })),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(action_button(
-                                    "Open in Explorer",
-                                    ButtonVariant::Secondary,
-                                    on_open_scratch_home,
-                                ))
-                                .child(action_button(
-                                    "Reset to Default",
-                                    ButtonVariant::Ghost,
-                                    on_reset_scratch_home,
-                                )),
-                        ),
-                ),
-        )
-}
-
-/// Renders the Typst Experience & Smooth Scrolling live toggles section.
-fn typst_experience_section(
-    exp: TypstExperienceSettings,
-    ed: EditorPreferencesSettings,
-    on_change: impl Fn() + Copy + 'static,
-    on_editor_change: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    let conceal_tier_btn = button()
-        .cursor(Cursor::Pointer)
-        .on_press(move || {
-            let next = exp
-                .math_conceal_mode
-                .with_untracked(|m| next_math_conceal_mode(m));
-            exp.math_conceal_mode.set(next.to_owned());
-            exp.math_conceal_enabled.set(next != "off");
-            on_change();
-        })
-        .h(px(26.0))
-        .px(px(10.0))
-        .items_center()
-        .justify_center()
-        .rounded(px(7.0))
-        .border_curve(BorderCurve::Continuous)
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().secondary)
-        .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.opacity(0.85))
-        .child(
-            text(move || {
-                exp.math_conceal_mode
-                    .with(|m| format!("Conceal Tier: {}", m.to_ascii_uppercase()))
-            })
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().secondary_foreground),
-        );
-
-    view()
-        .flex_col()
-        .gap(px(12.0))
-        .child(settings_section_header(
-            Icon::BookOpen,
-            "Typst Experience & Smooth Scrolling",
-            "Tune live compilation, motion choreography, inline math concealing, and Typst Studio symbol tiles",
-            conceal_tier_btn,
-        ))
-        // Card 1: Live Compilation & Motion
-        .child(
-            surface_card()
-                .child(card_group_header("Live Compilation & Motion", view()))
-                .child(toggle_setting_row(
-                    "Auto-Compile Typst on Type",
-                    "Continuously update the live Typst preview in-process as you edit",
-                    ed.typst_auto_compile,
-                    on_editor_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Smooth Scrolling",
-                    "Interpolate wheel and sync scrolling across editor and preview panes",
-                    exp.smooth_scrolling,
-                    on_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Mini Animate (Smooth Cursor, Panels & Modals)",
-                    "GPU-composited cursor trail while typing/jumping plus smooth panel resize & modal open",
-                    exp.mini_animate_enabled,
-                    on_change,
-                ))
-                .child(card_row_divider())
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .hover(|s| s.bg(move || theme().accent.opacity(0.4)))
-                        .child(
-                            view()
-                                .flex_col()
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .gap(px(2.0))
-                                .child(
-                                    text("Cursor Trail Style (mini.animate)")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || theme().foreground),
-                                )
-                                .child(
-                                    text("Cycle between Comet, Path Line, and Glow Pulse caret trail renderers")
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .accessibility_label("Cycle Mini Animate Cursor Trail Style")
-                                .cursor(Cursor::Pointer)
-                                .on_press(move || {
-                                    exp.mini_animate_cursor_style.update(|s| *s = s.next());
-                                    on_change();
-                                })
-                                .h(px(28.0))
-                                .px(px(11.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(7.0))
-                                .border_curve(BorderCurve::Continuous)
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .bg(move || theme().secondary)
-                                .hover(|s| s.bg(move || theme().accent))
-                                .active(|s| s.opacity(0.85))
-                                .child(
-                                    text(move || {
-                                        format!(
-                                            "Cursor: {}",
-                                            exp.mini_animate_cursor_style.get().label()
-                                        )
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().secondary_foreground),
-                                ),
-                        ),
-                ),
-        )
-        // Card 2: Math, Authoring & Preview
-        .child(
-            surface_card()
-                .child(card_group_header("Math, Authoring & Preview", view()))
-                .child(toggle_setting_row(
-                    "Inline Math Concealing",
-                    "Render Typst $...$ symbols, scripts, and accents inline (reveals on caret line)",
-                    exp.math_conceal_enabled,
-                    on_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Smart Lists & Auto-Renumbering",
-                    "Continue bullets/enums on Enter and keep numeric Typst lists sequentially numbered",
-                    exp.auto_renumber_lists,
-                    on_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Hover Periscope SVG",
-                    "Show rendered Tinymist Hover Periscope SVG snapshots in hover tooltips",
-                    exp.hover_periscope,
-                    on_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Image-Preserving Dark Mode",
-                    "Keep raster photos and figures uninverted while darkening Typst preview pages",
-                    exp.preserve_images_in_dark,
-                    on_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Opt-in Typst Prose Shortcuts (Ctrl+B / Ctrl+I / Ctrl+U)",
-                    "Writer-mode formatting shortcuts in .typ/.md (Alt+Shift+B/I/U always active)",
-                    exp.prose_shortcuts,
-                    on_change,
-                ))
-                .child(card_row_divider())
-                .child(toggle_setting_row(
-                    "Auto-Expand Math Snippets",
-                    "Automatically expand Typst math abbreviations while typing inside $...$",
-                    exp.auto_expand_math_snippets,
-                    on_change,
-                )),
-        )
-        // Card 3: Typst Studio Symbol Picker
-        .child(
-            surface_card()
-                .child(card_group_header("Typst Studio Symbol Picker", view()))
-                .child(toggle_setting_row_with_id(
-                    "setting-typst-symbol-names",
-                    "Show Symbol Names in Typst Studio",
-                    "Show compact Typst command names beneath each math symbol tile (turn off for glyph-only boxes)",
-                    exp.typst_symbol_show_names,
-                    on_change,
-                ))
-                .child(card_row_divider())
-                .child(symbol_box_fill_row(exp.typst_symbol_fill_pct, on_change)),
-        )
-}
-
-/// Renders the configurable `Symbol Box Fill (%)` stepper + quick presets row (`50%..=100%`, default `92%`).
-fn symbol_box_fill_row(
-    fill_pct: Signal<u16>,
-    on_change: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    const PRESETS: [(u16, &str, &str); 4] = [
-        (65, "65%", "setting-typst-symbol-fill-65"),
-        (80, "80%", "setting-typst-symbol-fill-80"),
-        (92, "92%", "setting-typst-symbol-fill-92"),
-        (100, "100%", "setting-typst-symbol-fill-100"),
+) -> Vec<View> {
+    let privacy_rows = vec![
+        command_bool_row(
+            Some("privacy-shield-toggle"),
+            "Prevent Screenshots & Screen Recording (Privacy Shield)",
+            ecclesia_ui::privacy::platform_privacy_shield_support_note(),
+            "privacy shield screenshot screen recording capture flag_secure obs zoom teams ctrl+shift+alt+p",
+            ed.prevent_screen_capture,
+            "Protected",
+            "Off",
+            on_toggle_privacy_shield,
+        ),
+        command_bool_row(
+            Some("setting-offline-mode-toggle"),
+            "Air-Gapped Offline Mode",
+            "Block all outbound network calls across LSP, packages, and remote tools",
+            "air gapped offline mode network privacy",
+            ed.offline_mode,
+            "Offline",
+            "Local-First",
+            on_toggle_offline,
+        ),
+        command_bool_row(
+            Some("setting-workspace-trust-toggle"),
+            "Workspace Trust",
+            "Allow workspace-scoped tools, formatters, and project snippets in the current folder",
+            "workspace trust security restricted",
+            ed.workspace_trusted,
+            "Trusted",
+            "Restricted",
+            on_toggle_trust,
+        ),
     ];
 
-    let mut presets_row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
-    for (pct, label, tid) in PRESETS {
-        presets_row = presets_row.child(
-            button()
-                .test_id(tid)
-                .accessibility_label(format!("Set Symbol Box Fill to {label}"))
-                .selected(move || fill_pct.get() == pct)
-                .cursor(Cursor::Pointer)
-                .on_press(move || {
-                    fill_pct.set(pct);
-                    on_change();
-                })
-                .h(px(26.0))
-                .px(px(10.0))
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .border_curve(BorderCurve::Continuous)
-                .border_1()
-                .border_color(move || {
-                    if fill_pct.get() == pct {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if fill_pct.get() == pct {
-                        theme().primary
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .hover(|s| s.opacity(0.9))
-                .active(|s| s.opacity(0.82))
-                .child(
-                    text(label)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if fill_pct.get() == pct {
-                                theme().primary_foreground
-                            } else {
-                                theme().secondary_foreground
-                            }
-                        }),
-                ),
-        );
-    }
-
-    view()
+    let session_hint = view()
         .flex_col()
-        .gap(px(9.0))
-        .px(px(14.0))
-        .py(px(11.0))
+        .gap(px(4.0))
+        .child(
+            text("Restore your last workspace, open tabs, preview layout, sidebar, and cursor state on launch")
+                .text_size(px(13.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(move || exp.session_summary.get())
+                .text_size(px(12.0))
+                .font_family(DEFAULT_CODE_FONT_STACK)
+                .text_color(move || theme().muted_foreground),
+        );
+
+    let scratch_control = view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(12.0))
+                .gap(px(8.0))
                 .child(
-                    view()
-                        .flex_col()
-                        .min_w(px(0.0))
+                    input()
+                        .test_id("setting-scratch-home-input")
                         .flex_1()
-                        .gap(px(2.0))
-                        .child(
-                            text("Symbol Box Fill (%)")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            text("Fraction of each Typst Studio symbol box filled by the rendered Typst SVG glyph (50% to 100%, default 92%)")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(3.0))
-                        .p(px(3.0))
-                        .rounded(px(8.0))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(move || theme().muted)
+                        .min_w(px(0.0))
+                        .h(px(32.0))
+                        .px_2p5()
+                        .rounded(px(CONTROL_RADIUS))
                         .border_1()
-                        .border_color(move || theme().border)
-                        .child(
-                            button()
-                                .test_id("setting-typst-symbol-fill-dec")
-                                .accessibility_label("Decrease Symbol Box Fill")
-                                .cursor(Cursor::Pointer)
-                                .on_press(move || {
-                                    let next = fill_pct
-                                        .get_untracked()
-                                        .saturating_sub(TYPST_SYMBOL_FILL_PCT_STEP)
-                                        .clamp(TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_MAX);
-                                    fill_pct.set(next);
-                                    on_change();
-                                })
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.0))
-                                .bg(move || theme().card)
-                                .hover(|s| s.bg(move || theme().accent))
-                                .child(
-                                    text("−")
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().foreground),
-                                ),
+                        .border_color(move || theme().input)
+                        .focus(|s| s.border_color(move || theme().ring))
+                        .bg(move || theme().background)
+                        .placeholder(
+                            "Enter folder path (e.g. ~/Documents/Ecclesia) and press Enter...",
                         )
-                        .child(
-                            button()
-                                .test_id("setting-typst-symbol-fill-reset")
-                                .accessibility_label("Reset Symbol Box Fill to 92%")
-                                .cursor(Cursor::Pointer)
-                                .on_press(move || {
-                                    fill_pct.set(TYPST_SYMBOL_FILL_PCT_DEFAULT);
-                                    on_change();
-                                })
-                                .h(px(24.0))
-                                .px(px(9.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.0))
-                                .hover(|s| s.bg(move || theme().accent))
-                                .child(
-                                    text(move || format!("{}%", fill_pct.get()))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().foreground),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .test_id("setting-typst-symbol-fill-inc")
-                                .accessibility_label("Increase Symbol Box Fill")
-                                .cursor(Cursor::Pointer)
-                                .on_press(move || {
-                                    let next = fill_pct
-                                        .get_untracked()
-                                        .saturating_add(TYPST_SYMBOL_FILL_PCT_STEP)
-                                        .clamp(TYPST_SYMBOL_FILL_PCT_MIN, TYPST_SYMBOL_FILL_PCT_MAX);
-                                    fill_pct.set(next);
-                                    on_change();
-                                })
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.0))
-                                .bg(move || theme().card)
-                                .hover(|s| s.bg(move || theme().accent))
-                                .child(
-                                    text("+")
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().foreground),
-                                ),
-                        ),
-                ),
+                        .label("Scratch / Home Directory")
+                        .text_size(px(13.0))
+                        .text_color(move || theme().foreground)
+                        .caret_color(|| color(theme().primary))
+                        .value(move || ed.scratch_home_dir.get())
+                        .on_change(move |next: &str| ed.scratch_home_dir.set(next.to_owned()))
+                        .on_submit(move |submitted: &str| {
+                            on_set_scratch_home(submitted.to_owned())
+                        }),
+                )
+                .child(settings_action_btn(
+                    "Browse...",
+                    None,
+                    on_browse_scratch_home,
+                ))
+                .child(settings_primary_btn("Save", move || {
+                    on_set_scratch_home(ed.scratch_home_dir.get_untracked());
+                })),
         )
-        .child(presets_row)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(settings_action_btn(
+                    "Open in Explorer",
+                    None,
+                    on_open_scratch_home,
+                ))
+                .child(settings_action_btn(
+                    "Reset to Default",
+                    None,
+                    on_reset_scratch_home,
+                )),
+        );
+
+    let storage_rows = vec![
+        bool_row(
+            None,
+            "Remember Last Workspace & Document",
+            "Restore your last workspace, open tabs, preview layout, sidebar, and cursor state on launch",
+            "remember last workspace document session resume startup",
+            exp.remember_last_session,
+            on_experience_change,
+        )
+        .with_dynamic_hint(session_hint),
+        SettingRow::new(
+            "Scratch / Home Directory",
+            "Default folder where scratch files, persistent Buffer Notes, and startup fallback live (never the app install directory)",
+            "scratch home directory folder notes storage path",
+            scratch_control,
+        )
+        .stacked(),
+    ];
+
+    let mut cards = Vec::new();
+    if let Some(c) = card_from_rows("Privacy & Security", None, query, privacy_rows) {
+        cards.push(c);
+    }
+    if let Some(c) = card_from_rows(
+        "Session Resume & Scratch Storage",
+        None,
+        query,
+        storage_rows,
+    ) {
+        cards.push(c);
+    }
+    cards
 }
 
-/// Renders the System Typst & Tinymist Toolchain Path Overrides section.
-fn toolchain_section(
+// ---------------------------------------------------------------------------
+// Section 6: Toolchain
+// ---------------------------------------------------------------------------
+
+fn toolchain_cards(
     typst_path_input: Signal<String>,
     tinymist_path_input: Signal<String>,
     live_state: Signal<TypstLiveState>,
+    query: Option<&str>,
     on_save_and_apply: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    view()
+    on_auto_detect: impl Fn() + Copy + 'static,
+) -> Vec<View> {
+    let typst_resolved = text(move || {
+        live_state.with(|s| {
+            s.detected_typst.as_ref().map_or_else(
+                || "Resolved: built-in in-process Typst 0.15.1".to_owned(),
+                |t| {
+                    format!(
+                        "Resolved ({:?}, {}): {}",
+                        t.source,
+                        t.version.as_deref().unwrap_or("detected"),
+                        t.path.display()
+                    )
+                },
+            )
+        })
+    })
+    .text_size(px(12.0))
+    .font_family(DEFAULT_CODE_FONT_STACK)
+    .text_color(move || theme().muted_foreground);
+
+    let typst_control = view()
+        .w_full()
         .flex_col()
-        .gap(px(12.0))
-        .child(settings_section_header(
-            Icon::Terminal,
-            "Typst & Tinymist Toolchain",
-            "Use Ecclesia's built-in Typst 0.15.1 engine or override system executables for background LSP & exports",
-            view(),
-        ))
-        // Card 1: Typst Path
+        .gap(px(6.0))
         .child(
-            surface_card()
-                .child(card_group_header(
-                    "System Typst Binary Path",
-                    pill_badge(move || {
-                        live_state.with(|s| {
-                            s.detected_typst.as_ref().map_or_else(
-                                || "Built-in Typst 0.15.1".to_owned(),
-                                |t| {
-                                    t.version
-                                        .clone()
-                                        .unwrap_or_else(|| "Detected".to_owned())
-                                },
-                            )
-                        })
-                    }),
-                ))
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
                 .child(
-                    view()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .p(px(14.0))
-                        .child(
-                            text("Leave blank to use Ecclesia's built-in Typst 0.15.1 engine & auto-detect system PATH, or paste the full path to `typst.exe` / `typst`:")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(search_input(
+                    input()
+                        .test_id("setting-typst-path-input")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(32.0))
+                        .px_2p5()
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(move || theme().input)
+                        .focus(|s| s.border_color(move || theme().ring))
+                        .bg(move || theme().background)
+                        .placeholder(
                             r"Auto-detect PATH, or paste e.g. C:\Program Files\typst\typst.exe",
-                            typst_path_input,
-                            move |_| on_save_and_apply(),
-                        ))
-                        .child(
-                            view()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(move || theme().muted.opacity(0.45))
-                                .child(
-                                    text(move || {
-                                        live_state.with(|s| {
-                                            s.detected_typst.as_ref().map_or_else(
-                                                || "Resolved: built-in in-process Typst 0.15.1".to_owned(),
-                                                |t| {
-                                                    format!(
-                                                        "Resolved ({:?}): {}",
-                                                        t.source,
-                                                        t.path.display()
-                                                    )
-                                                },
-                                            )
-                                        })
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(move || theme().muted_foreground),
-                                ),
-                        ),
-                ),
-        )
-        // Card 2: Tinymist Path
-        .child(
-            surface_card()
-                .child(card_group_header(
-                    "System Tinymist Binary Path (Background Runner)",
-                    pill_badge(move || {
-                        live_state.with(|s| match (&s.detected_tinymist, s.tinymist_pid) {
-                            (Some(_), Some(pid)) => format!("Running (PID {pid})"),
-                            (Some(t), None) => t
-                                .version
-                                .clone()
-                                .unwrap_or_else(|| "Detected".to_owned()),
-                            (None, _) => "Not Detected".to_owned(),
-                        })
-                    }),
-                ))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .p(px(14.0))
-                        .child(
-                            text("Leave blank to auto-detect `tinymist` on system PATH, or paste the full path so Ecclesia runs it in the background:")
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
                         )
-                        .child(search_input(
-                            r"Auto-detect PATH, or paste e.g. C:\Program Files\tinymist\tinymist.exe",
-                            tinymist_path_input,
-                            move |_| on_save_and_apply(),
-                        ))
-                        .child(
-                            view()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(move || theme().muted.opacity(0.45))
-                                .child(
-                                    text(move || {
-                                        live_state.with(|s| {
-                                            s.detected_tinymist.as_ref().map_or_else(
-                                                || "Resolved: none".to_owned(),
-                                                |t| {
-                                                    format!(
-                                                        "Resolved ({:?}): {}",
-                                                        t.source,
-                                                        t.path.display()
-                                                    )
-                                                },
-                                            )
-                                        })
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(move || theme().muted_foreground),
-                                ),
-                        ),
-                ),
+                        .label("System Typst Binary Path")
+                        .text_size(px(13.0))
+                        .text_color(move || theme().foreground)
+                        .caret_color(|| color(theme().primary))
+                        .value(move || typst_path_input.get())
+                        .on_change(move |next: &str| typst_path_input.set(next.to_owned()))
+                        .on_submit(move |_: &str| on_save_and_apply()),
+                )
+                .child(settings_primary_btn("Apply", on_save_and_apply)),
         )
+        .child(typst_resolved);
+
+    let tinymist_resolved = text(move || {
+        live_state.with(|s| match (&s.detected_tinymist, s.tinymist_pid) {
+            (Some(t), Some(pid)) => {
+                format!("Running (PID {pid}): {}", t.path.display())
+            }
+            (Some(t), None) => format!(
+                "Resolved ({:?}, {}): {}",
+                t.source,
+                t.version.as_deref().unwrap_or("detected"),
+                t.path.display()
+            ),
+            (None, _) => "Resolved: none (using built-in Typst completions & docs)".to_owned(),
+        })
+    })
+    .text_size(px(12.0))
+    .font_family(DEFAULT_CODE_FONT_STACK)
+    .text_color(move || theme().muted_foreground);
+
+    let tinymist_control = view()
+        .w_full()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    input()
+                        .test_id("setting-tinymist-path-input")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(32.0))
+                        .px_2p5()
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(move || theme().input)
+                        .focus(|s| s.border_color(move || theme().ring))
+                        .bg(move || theme().background)
+                        .placeholder(
+                            r"Auto-detect PATH, or paste e.g. C:\Program Files\tinymist\tinymist.exe",
+                        )
+                        .label("System Tinymist Binary Path")
+                        .text_size(px(13.0))
+                        .text_color(move || theme().foreground)
+                        .caret_color(|| color(theme().primary))
+                        .value(move || tinymist_path_input.get())
+                        .on_change(move |next: &str| tinymist_path_input.set(next.to_owned()))
+                        .on_submit(move |_: &str| on_save_and_apply()),
+                )
+                .child(settings_primary_btn("Apply", on_save_and_apply)),
+        )
+        .child(tinymist_resolved);
+
+    let rows = vec![
+        SettingRow::new(
+            "System Typst Binary Path",
+            "Leave blank to use Ecclesia's built-in Typst 0.15.1 engine or paste a custom typst executable path",
+            "system typst binary path executable cli",
+            typst_control,
+        )
+        .stacked(),
+        SettingRow::new(
+            "System Tinymist Binary Path (Background Runner)",
+            "Leave blank to auto-detect tinymist on PATH or paste a custom binary path for background LSP",
+            "system tinymist binary path lsp background runner",
+            tinymist_control,
+        )
+        .stacked(),
+        SettingRow::new(
+            "Auto-Detect Toolchain from PATH",
+            "Rescan system PATH for installed typst and tinymist binaries immediately",
+            "auto detect toolchain path rescan",
+            settings_action_btn("Auto-Detect from PATH", None, on_auto_detect),
+        ),
+    ];
+
+    card_from_rows("Typst & Tinymist Executables", None, query, rows)
+        .into_iter()
+        .collect()
 }
+
+// ---------------------------------------------------------------------------
+// Public Entry Points: Settings Body & Resizable Fallback Modal
+// ---------------------------------------------------------------------------
 
 /// Clamps fallback modal `(width, height)` dimensions to the supported resizable bounds.
 #[must_use]
@@ -3262,8 +3131,8 @@ pub(crate) fn clamp_settings_modal_size(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
-/// Renders the responsive Settings body (`flex_1`, `w_full`, `h_full`) shared by both the
-/// standalone movable OS Settings window and the resizable centered fallback modal.
+/// Renders the responsive two-pane `EcclesiaPDF`-style Settings body (`flex_1`, `w_full`, `h_full`)
+/// shared by both the standalone movable OS Settings window and the resizable centered fallback modal.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settings_window_body_view(
     state: SettingsModalState,
@@ -3274,10 +3143,10 @@ pub(crate) fn settings_window_body_view(
     on_select_chrome_icon_style: impl Fn(ChromeIconStyle) + Copy + 'static,
     on_toggle_sync_icons_with_theme: impl Fn(bool) + Copy + 'static,
     on_select_preview_bg: impl Fn(PreviewBackgroundTheme) + Copy + 'static,
-    on_decrease_icon_size: impl Fn() + Copy + 'static,
-    on_reset_icon_size: impl Fn() + Copy + 'static,
-    on_increase_icon_size: impl Fn() + Copy + 'static,
     on_set_icon_size: impl Fn(u16) + Copy + 'static,
+    on_set_tab_icon_size: impl Fn(u16) + Copy + 'static,
+    on_set_ui_zoom_pct: impl Fn(u16) + Copy + 'static,
+    on_set_ui_font_size_px: impl Fn(u16) + Copy + 'static,
     on_set_start_page_icon_size: impl Fn(u16) + Copy + 'static,
     on_set_start_page_font_size: impl Fn(u16) + Copy + 'static,
     on_set_font_family: impl Fn(String) + Copy + 'static,
@@ -3294,16 +3163,165 @@ pub(crate) fn settings_window_body_view(
     on_toggle_trust: impl Fn() + Copy + 'static,
     on_save_and_apply: impl Fn() + Copy + 'static,
     on_auto_detect: impl Fn() + Copy + 'static,
+    on_open_settings_file: impl Fn() + Copy + 'static,
     on_reset_all_defaults: impl Fn() + Copy + 'static,
     on_close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let active_cat = state.active_category;
+    let active_section = state.active_category;
     let search_query = state.search_query;
 
-    let show_section = move |section: SettingsCategory| -> bool {
-        let cat = active_cat.get();
-        search_query.with(|q| SettingsCategory::matches_filter(cat, section, q))
+    let content_key = signal(ContentKey {
+        section: active_section.get_untracked(),
+        query: search_query.with_untracked(|q| q.trim().to_owned()),
+    });
+
+    effect(move || {
+        let next = ContentKey {
+            section: active_section.get(),
+            query: search_query.with(|q| q.trim().to_owned()),
+        };
+        if content_key.with_untracked(|cur| *cur != next) {
+            content_key.set(next);
+        }
+    });
+
+    let build_section_cards = move |section: SettingsCategory, query: Option<&str>| -> Vec<View> {
+        match section {
+            SettingsCategory::Appearance => appearance_cards(
+                state,
+                query,
+                on_select_family,
+                on_set_dark_mode,
+                on_select_app_icon,
+                on_select_rail_pack,
+                on_select_chrome_icon_style,
+                on_toggle_sync_icons_with_theme,
+                on_select_preview_bg,
+                on_set_icon_size,
+                on_set_tab_icon_size,
+                on_set_ui_zoom_pct,
+                on_set_ui_font_size_px,
+            ),
+            SettingsCategory::HomePage => home_page_cards(
+                state,
+                query,
+                on_set_start_page_icon_size,
+                on_set_start_page_font_size,
+            ),
+            SettingsCategory::Editor => editor_cards(
+                state.editor,
+                query,
+                on_set_font_family,
+                on_set_font_size,
+                on_set_input_profile,
+                on_editor_change,
+            ),
+            SettingsCategory::TypstPreview => typst_experience_cards(
+                state.experience,
+                state.editor,
+                query,
+                on_experience_change,
+                on_editor_change,
+            ),
+            SettingsCategory::StartupPrivacy => startup_privacy_cards(
+                state.experience,
+                state.editor,
+                query,
+                on_experience_change,
+                on_set_scratch_home,
+                on_browse_scratch_home,
+                on_reset_scratch_home,
+                on_open_scratch_home,
+                on_toggle_privacy_shield,
+                on_toggle_offline,
+                on_toggle_trust,
+            ),
+            SettingsCategory::Toolchain => toolchain_cards(
+                state.typst_path_input,
+                state.tinymist_path_input,
+                state.live_state,
+                query,
+                on_save_and_apply,
+                on_auto_detect,
+            ),
+        }
     };
+
+    let right_pane = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .bg(move || theme().background)
+        .child(
+            scroll().smooth_wheel(true).flex_1().child(
+                view()
+                    .w_full()
+                    .px(px(28.0))
+                    .py(px(24.0))
+                    .child(dynamic(move || {
+                        let key = content_key.get();
+                        untracked(move || {
+                            let mut page = view().w_full().gap(px(22.0));
+                            if key.query.is_empty() {
+                                page = page.child(page_heading(
+                                    key.section.label(),
+                                    key.section.summary(),
+                                    on_close,
+                                ));
+                                for card_view in build_section_cards(key.section, None) {
+                                    page = page.child(card_view);
+                                }
+                                return page.into_element();
+                            }
+
+                            let needle = key.query.to_ascii_lowercase();
+                            page = page.child(page_heading(
+                                "Search Results",
+                                "Showing matching settings across every section.",
+                                on_close,
+                            ));
+                            let mut matched = 0usize;
+                            for section in SettingsCategory::ALL {
+                                let title_matches =
+                                    section.label().to_ascii_lowercase().contains(&needle);
+                                let filter = if title_matches {
+                                    None
+                                } else {
+                                    Some(needle.as_str())
+                                };
+                                for card_view in build_section_cards(section, filter) {
+                                    matched += 1;
+                                    page = page.child(card_view);
+                                }
+                            }
+                            if matched == 0 {
+                                let display_q = key.query.clone();
+                                page = page.child(
+                                    view()
+                                        .rounded(px(CARD_RADIUS))
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .bg(move || theme().popover)
+                                        .px(px(20.0))
+                                        .py(px(24.0))
+                                        .gap(px(10.0))
+                                        .child(
+                                            text(format!("No settings match \"{display_q}\"."))
+                                                .text_size(px(13.5))
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child(view().flex_row().child(settings_action_btn(
+                                            "Clear Search",
+                                            None,
+                                            move || search_query.set(String::new()),
+                                        ))),
+                                );
+                            }
+                            page.into_element()
+                        })
+                    })),
+            ),
+        );
 
     view()
         .test_id("settings-modal")
@@ -3312,358 +3330,16 @@ pub(crate) fn settings_window_body_view(
         .h_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .bg(move || theme().background)
-        .flex_col()
+        .flex_row()
         .overflow_hidden()
-        // 1. Flagship VS Code-inspired Settings Header Bar
-        .child(
-            view()
-                .h(px(56.0))
-                .flex_shrink(0.0)
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .px(px(16.0))
-                .bg(move || theme().sidebar)
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(
-                    view()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .flex_shrink(0.0)
-                        .rounded(px(8.0))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(move || theme().primary.opacity(0.14))
-                        .items_center()
-                        .justify_center()
-                        .child(icon_view_tinted(Icon::Settings, 15.0, move || {
-                            theme().primary
-                        })),
-                )
-                .child(
-                    view()
-                        .flex_col()
-                        .min_w(px(0.0))
-                        .flex_shrink(1.0)
-                        .gap(px(1.0))
-                        .child(
-                            text("Settings")
-                                .text_size(px(14.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            text(move || {
-                                let q = search_query.get();
-                                let trimmed = q.trim();
-                                if !trimmed.is_empty() {
-                                    format!("Settings > Search: \"{trimmed}\"")
-                                } else {
-                                    format!("Settings > {}", active_cat.get().label())
-                                }
-                            })
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
-                )
-                .child(view().flex_1())
-                .child(
-                    view()
-                        .w(px(300.0))
-                        .flex_shrink(0.0)
-                        .child(search_input_with_clear(
-                            "Search settings...",
-                            search_query,
-                            |_| {},
-                        )),
-                )
-                .child(view().flex_shrink(0.0).child(close_action_button(
-                    "Close",
-                    "Close Settings (Esc)",
-                    on_close,
-                ))),
-        )
-        // 2. Main Split Body: Left Category Navigation Sidebar + Right Scrollable Settings Canvas
-        .child(
-            view()
-                .flex_row()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .overflow_hidden()
-                // Left Category Navigation Sidebar (VS Code Settings TOC + NSH gallery left accent bar)
-                .child(
-                    view()
-                        .w(px(SETTINGS_NAV_WIDTH))
-                        .flex_shrink(0.0)
-                        .flex_col()
-                        .bg(move || theme().sidebar)
-                        .border_r_1()
-                        .border_color(move || theme().border)
-                        .child(
-                            view()
-                                .flex_col()
-                                .flex_1()
-                                .gap(px(3.0))
-                                .p(px(10.0))
-                                .child(
-                                    text("CATEGORIES")
-                                        .px(px(10.0))
-                                        .pt(px(2.0))
-                                        .pb(px(6.0))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .children(SettingsCategory::ALL.into_iter().map(|cat| {
-                                    let is_active = move || {
-                                        search_query.with(|q| q.trim().is_empty())
-                                            && active_cat.get() == cat
-                                    };
-                                    button()
-                                        .accessibility_label(format!(
-                                            "Settings Category: {}",
-                                            cat.label()
-                                        ))
-                                        .cursor(Cursor::Pointer)
-                                        .selected(is_active)
-                                        .on_press(move || {
-                                            active_cat.set(cat);
-                                            if !search_query.with_untracked(String::is_empty) {
-                                                search_query.set(String::new());
-                                            }
-                                        })
-                                        .w_full()
-                                        .h(px(36.0))
-                                        .px(px(8.0))
-                                        .rounded(px(7.0))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(9.0))
-                                        .bg(move || {
-                                            if is_active() {
-                                                theme().accent
-                                            } else {
-                                                AdaptiveColor::TRANSPARENT
-                                            }
-                                        })
-                                        .hover(|s| s.bg(move || theme().accent.opacity(0.65)))
-                                        .focus_visible(|s| {
-                                            s.outline(px(2.0)).outline_color(move || theme().ring)
-                                        })
-                                        .child(left_accent_bar(is_active, 18.0))
-                                        .child(icon_view_tinted(cat.icon(), 15.0, move || {
-                                            if is_active() {
-                                                theme().primary
-                                            } else {
-                                                theme().muted_foreground
-                                            }
-                                        }))
-                                        .child(
-                                            text(cat.label())
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .style_when(is_active, |s| {
-                                                    s.font_weight(FontWeight::SEMIBOLD)
-                                                })
-                                                .text_color(move || {
-                                                    if is_active() {
-                                                        theme().foreground
-                                                    } else {
-                                                        theme().sidebar_foreground
-                                                    }
-                                                }),
-                                        )
-                                })),
-                        )
-                        .child(
-                            view()
-                                .px(px(14.0))
-                                .py(px(10.0))
-                                .border_t_1()
-                                .border_color(move || theme().border.opacity(0.75))
-                                .child(
-                                    text("Preferences save automatically")
-                                        .text_size(px(10.5))
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        ),
-                )
-                // Right Scrollable Settings Canvas (centered readable measure)
-                .child(
-                    scroll()
-                        .smooth_wheel(true)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .bg(move || theme().background)
-                        .child(
-                            view()
-                                .w_full()
-                                .items_center()
-                                .px(px(24.0))
-                                .py(px(22.0))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .max_w(px(SETTINGS_CONTENT_MAX_WIDTH))
-                                        .flex_col()
-                                        .gap(px(24.0))
-                                        .child(when(
-                                            move || show_section(SettingsCategory::Appearance),
-                                            move || {
-                                                appearance_section(
-                                                    state,
-                                                    on_select_family,
-                                                    on_set_dark_mode,
-                                                    on_select_app_icon,
-                                                    on_select_rail_pack,
-                                                    on_select_chrome_icon_style,
-                                                    on_toggle_sync_icons_with_theme,
-                                                    on_select_preview_bg,
-                                                    on_decrease_icon_size,
-                                                    on_reset_icon_size,
-                                                    on_increase_icon_size,
-                                                    on_set_icon_size,
-                                                    on_set_start_page_icon_size,
-                                                    on_set_start_page_font_size,
-                                                )
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || show_section(SettingsCategory::Editor),
-                                            move || {
-                                                editor_section(
-                                                    state.editor,
-                                                    on_set_font_family,
-                                                    on_set_font_size,
-                                                    on_set_input_profile,
-                                                    on_editor_change,
-                                                )
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || show_section(SettingsCategory::TypstPreview),
-                                            move || {
-                                                typst_experience_section(
-                                                    state.experience,
-                                                    state.editor,
-                                                    on_experience_change,
-                                                    on_editor_change,
-                                                )
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || show_section(SettingsCategory::StartupPrivacy),
-                                            move || {
-                                                startup_privacy_section(
-                                                    state.experience,
-                                                    state.editor,
-                                                    on_experience_change,
-                                                    on_set_scratch_home,
-                                                    on_browse_scratch_home,
-                                                    on_reset_scratch_home,
-                                                    on_open_scratch_home,
-                                                    on_toggle_privacy_shield,
-                                                    on_toggle_offline,
-                                                    on_toggle_trust,
-                                                )
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || show_section(SettingsCategory::Toolchain),
-                                            move || {
-                                                toolchain_section(
-                                                    state.typst_path_input,
-                                                    state.tinymist_path_input,
-                                                    state.live_state,
-                                                    on_save_and_apply,
-                                                )
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || {
-                                                !show_section(SettingsCategory::Appearance)
-                                                    && !show_section(SettingsCategory::Editor)
-                                                    && !show_section(SettingsCategory::TypstPreview)
-                                                    && !show_section(SettingsCategory::StartupPrivacy)
-                                                    && !show_section(SettingsCategory::Toolchain)
-                                            },
-                                            move || {
-                                                surface_card()
-                                                    .p(px(28.0))
-                                                    .items_center()
-                                                    .gap(px(10.0))
-                                                    .child(
-                                                        view()
-                                                            .w(px(40.0))
-                                                            .h(px(40.0))
-                                                            .rounded(px(10.0))
-                                                            .border_curve(BorderCurve::Continuous)
-                                                            .bg(move || theme().muted)
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(icon_view_tinted(
-                                                                Icon::Search,
-                                                                18.0,
-                                                                move || theme().muted_foreground,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        text("No settings match your search query.")
-                                                            .text_size(px(13.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(move || theme().foreground),
-                                                    )
-                                                    .child(
-                                                        text("Try searching by feature name such as theme, font, smooth scroll, privacy, or tinymist.")
-                                                            .text_size(px(11.5))
-                                                            .text_color(move || {
-                                                                theme().muted_foreground
-                                                            }),
-                                                    )
-                                                    .child(action_button(
-                                                        "Clear Search",
-                                                        ButtonVariant::Secondary,
-                                                        move || search_query.set(String::new()),
-                                                    ))
-                                            },
-                                        )),
-                                ),
-                        ),
-                ),
-        )
-        // 3. Footer Actions Bar
-        .child(
-            view()
-                .h(px(50.0))
-                .flex_shrink(0.0)
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(16.0))
-                .bg(move || theme().sidebar)
-                .border_t_1()
-                .border_color(move || theme().border)
-                .child(action_button(
-                    "Auto-Detect from PATH",
-                    ButtonVariant::Secondary,
-                    on_auto_detect,
-                ))
-                .child(action_button(
-                    "Reset All Defaults",
-                    ButtonVariant::Ghost,
-                    on_reset_all_defaults,
-                ))
-                .child(view().flex_1())
-                .child(action_button(
-                    "Save & Apply",
-                    ButtonVariant::Primary,
-                    on_save_and_apply,
-                )),
-        )
+        .bg(move || theme().background)
+        .child(settings_sidebar(
+            active_section,
+            search_query,
+            on_open_settings_file,
+            on_reset_all_defaults,
+        ))
+        .child(right_pane)
 }
 
 /// Renders the centered, interactive drag-resizable Settings fallback modal when multi-window
@@ -3796,62 +3472,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_category_filter_matches_categories_and_search_queries() {
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::All,
-            SettingsCategory::Appearance,
-            ""
-        ));
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::All,
-            SettingsCategory::Editor,
-            ""
-        ));
-        assert!(!SettingsCategory::matches_filter(
-            SettingsCategory::Editor,
-            SettingsCategory::Appearance,
-            ""
-        ));
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::Editor,
-            SettingsCategory::Appearance,
-            "dracula"
-        ));
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::All,
-            SettingsCategory::Editor,
-            "font size"
-        ));
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::All,
-            SettingsCategory::Toolchain,
-            "tinymist"
-        ));
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::Editor,
-            SettingsCategory::Appearance,
-            "taskbar"
-        ));
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::Editor,
-            SettingsCategory::Appearance,
-            "duotone"
-        ));
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::All,
-            SettingsCategory::StartupPrivacy,
-            "screenshot"
-        ));
-        assert!(SettingsCategory::matches_filter(
-            SettingsCategory::Appearance,
-            SettingsCategory::StartupPrivacy,
-            "privacy shield"
-        ));
-        assert!(!SettingsCategory::matches_filter(
-            SettingsCategory::All,
-            SettingsCategory::Toolchain,
-            "nonexistent-xyz-setting"
-        ));
+    fn settings_category_defaults_to_appearance_and_row_search_matches_tokens() {
+        assert_eq!(SettingsCategory::default(), SettingsCategory::Appearance);
+        assert_eq!(
+            SettingsCategory::GENERAL.len() + SettingsCategory::ADVANCED.len(),
+            SettingsCategory::ALL.len()
+        );
+        let row = SettingRow::new(
+            "Interface Scale",
+            "Scale the entire user interface, toolbars, sidebars, and menus (50% to 300%)",
+            "interface ui scale zoom magnification dpi percent",
+            view(),
+        );
+        assert!(row.matches(&["scale"]));
+        assert!(row.matches(&["ui", "zoom"]));
+        assert!(row.matches(&["interface", "50%"]));
+        assert!(!row.matches(&["tinymist"]));
+    }
+
+    #[test]
+    fn numeric_unit_field_formats_parses_strips_units_and_clamps_cleanly() {
+        assert_eq!(format_setting_number(24.0), "24");
+        assert_eq!(format_setting_number(13.5), "13.5");
+        assert_eq!(format_setting_number(13.25), "13.25");
+        assert_eq!(format_setting_number(-0.0), "0");
+
+        assert_eq!(parse_and_clamp_setting_number("24", 12.0, 36.0), Some(24.0));
+        assert_eq!(
+            parse_and_clamp_setting_number("28px", 12.0, 36.0),
+            Some(28.0)
+        );
+        assert_eq!(
+            parse_and_clamp_setting_number("85%", 50.0, 100.0),
+            Some(85.0)
+        );
+        assert_eq!(
+            parse_and_clamp_setting_number("999", 12.0, 36.0),
+            Some(36.0)
+        );
+        assert_eq!(parse_and_clamp_setting_number("2", 12.0, 36.0), Some(12.0));
+        assert_eq!(parse_and_clamp_setting_number("abc", 12.0, 36.0), None);
+        assert_eq!(parse_and_clamp_setting_number("", 12.0, 36.0), None);
     }
 
     #[test]
@@ -3861,9 +3522,9 @@ mod tests {
                 SETTINGS_FALLBACK_DEFAULT_SIZE.0,
                 SETTINGS_FALLBACK_DEFAULT_SIZE.1
             ),
-            (940.0, 660.0)
+            (960.0, 640.0)
         );
-        assert_eq!(clamp_settings_modal_size(300.0, 200.0), (620.0, 420.0));
+        assert_eq!(clamp_settings_modal_size(300.0, 200.0), (640.0, 440.0));
         assert_eq!(clamp_settings_modal_size(2200.0, 1600.0), (1480.0, 1040.0));
     }
 

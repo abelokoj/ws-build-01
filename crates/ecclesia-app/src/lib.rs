@@ -13,6 +13,10 @@ use ecclesia_ui::app_icons::{
 };
 use ecclesia_ui::privacy::{register_os_privacy_applier, set_privacy_shield_quiet};
 use ecclesia_ui::theme::{Density, ThemeChoice, apply as apply_theme, tokens_for};
+use ecclesia_ui::ui_scale::{
+    DEFAULT_UI_FONT_SIZE_PX, DEFAULT_UI_ZOOM_PCT, apply_os_ui_scale, clamp_ui_font_size_px,
+    clamp_ui_zoom_pct, register_os_ui_scale_applier,
+};
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::Root;
 use nsh_core::element::desktop::{
@@ -138,6 +142,43 @@ fn load_saved_global_prevent_screen_capture() -> bool {
         .unwrap_or(false)
 }
 
+fn parse_saved_ui_scale(raw_json: &str) -> (u16, u16) {
+    let Ok(parsed) = raw_json.parse::<nsh_core::JsonValue>() else {
+        return (DEFAULT_UI_ZOOM_PCT, DEFAULT_UI_FONT_SIZE_PX);
+    };
+    let zoom_pct = parsed
+        .get("ui_zoom_pct")
+        .and_then(nsh_core::JsonValue::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .map_or(DEFAULT_UI_ZOOM_PCT, clamp_ui_zoom_pct);
+    let font_size_px = parsed
+        .get("ui_font_size_px")
+        .and_then(nsh_core::JsonValue::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .map_or(DEFAULT_UI_FONT_SIZE_PX, clamp_ui_font_size_px);
+    (zoom_pct, font_size_px)
+}
+
+fn load_saved_global_ui_scale() -> (u16, u16) {
+    ecclesia_shell::settings::UserSettings::global_file_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map_or((DEFAULT_UI_ZOOM_PCT, DEFAULT_UI_FONT_SIZE_PX), |raw| {
+            parse_saved_ui_scale(&raw)
+        })
+}
+
+fn apply_platform_ui_scale(zoom: f32, font_scale: Option<f32>) {
+    #[cfg(target_os = "windows")]
+    {
+        nsh_platform_windows::set_ui_zoom(zoom);
+        nsh_platform_windows::set_ui_font_scale(font_scale);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (zoom, font_scale);
+    }
+}
+
 fn init_startup_app_icon() {
     register_os_app_icon_applier(app_icon::apply_style_os_wide);
     let initial_style = load_saved_global_app_icon_style();
@@ -146,6 +187,10 @@ fn init_startup_app_icon() {
     register_os_privacy_applier(privacy_shield::apply_screen_capture_protection);
     let initial_privacy = load_saved_global_prevent_screen_capture();
     set_privacy_shield_quiet(initial_privacy);
+
+    register_os_ui_scale_applier(apply_platform_ui_scale);
+    let (initial_zoom_pct, initial_ui_font_px) = load_saved_global_ui_scale();
+    apply_os_ui_scale(initial_zoom_pct, initial_ui_font_px);
 }
 
 /// The app's UI set (`nsh.json` `"rust"`).
@@ -438,6 +483,8 @@ mod tests {
         // 2c. Open Settings modal -> verify paste inputs for `typst` and `tinymist` paths!
         h.press("Settings (Appearance, Toolbar Icon Size, Typst & Tinymist)")
             .expect("open settings modal");
+        h.press("Settings Category: Toolchain")
+            .expect("switch to Toolchain settings section");
         h.wait_for("System Typst Binary Path")
             .expect("typst path setting");
         h.wait_for("System Tinymist Binary Path (Background Runner)")
@@ -779,6 +826,8 @@ mod tests {
             .expect("switch to Dark Mode in Settings");
         h.wait_for("Material Palette: Background #212121 | Foreground #EEFFFF | Accent #80CBC4")
             .expect("Material dark hex palette verified in Settings");
+        h.press("id:setting-theme-family-trigger")
+            .expect("open Color Theme dropdown in Settings");
         h.press("Dracula")
             .expect("select Dracula theme in Settings");
         h.wait_for("Dracula Palette: Background #282A36 | Foreground #F8F8F2 | Accent #BD93F9")
@@ -1598,24 +1647,93 @@ mod tests {
         h.press("Close Preview Background Picker")
             .expect("close preview background bar");
 
-        // 6. Settings Modal: Categorized Sidebar, Editor Font Size, Toolbar Icons + Typst Experience (`Ctrl+,`).
+        // 6. Settings Modal: EcclesiaPDF-style Categorized Sidebar, Interface Scale, UI Font Size,
+        //    Typed Unit Inputs for Toolbar Icons & Editor Font Size + Typst & Preview (`Ctrl+,`).
         h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+        h.wait_for("id:settings-sidebar")
+            .expect("EcclesiaPDF-style Settings sidebar mounted");
         h.wait_for("Settings Category: Editor")
             .expect("Settings category sidebar mounted");
+        h.wait_for("Interface Scale")
+            .expect("Overall Interface Scale (%) control visible");
+        h.press("id:setting-ui-zoom-inc")
+            .expect("step Interface Scale from 100% -> 110%");
+        h.wait_for("Interface scale: 110%")
+            .expect("Interface scale toast updated live");
+        h.press("id:setting-ui-zoom-dec")
+            .expect("restore Interface Scale back to 100%");
+        h.wait_for("Interface scale: 100%")
+            .expect("Interface scale restored to 100%");
+        h.press("id:setting-ui-font-size-inc")
+            .expect("step UI Font Size from 14px -> 15px");
+        h.wait_for("UI font size: 15px")
+            .expect("UI font size toast updated live");
+        h.press("id:setting-ui-font-size-dec")
+            .expect("restore UI Font Size back to 14px");
         h.wait_for("Toolbar, Sidebar & Math Icons Size")
             .expect("Toolbar icon resize section");
-        h.press("Set Toolbar Icon Size to 24px Large")
-            .expect("resize toolbar icons to 24px");
+        h.press("id:setting-toolbar-icon-size-inc")
+            .expect("resize toolbar icons 20 -> 22px");
+        h.press("id:setting-toolbar-icon-size-inc")
+            .expect("resize toolbar icons 22 -> 24px");
         h.wait_for("Toolbar & sidebar icon size: 24px")
             .expect("toolbar icon resize toast");
-        h.press("Set Editor Font Size to 15pt Comfortable")
-            .expect("set editor font size to 15pt in Settings");
+        h.wait_for("Open Tab Filetype Icon Size")
+            .expect("Open Tab Filetype Icon Size setting visible in Settings > Appearance");
+        let default_tab_icon = h
+            .screen()
+            .layout("id:tab-filetype-icon >> nth=0")
+            .expect("query tab filetype icon layout")
+            .expect("tab filetype icon bounds");
+        assert!(
+            (default_tab_icon.bounds.size.width.0 - 20.0).abs() < 1.0
+                && (default_tab_icon.bounds.size.height.0 - 20.0).abs() < 1.0,
+            "default tab filetype icon must match 20x20 Home icon size, got {}x{}",
+            default_tab_icon.bounds.size.width.0,
+            default_tab_icon.bounds.size.height.0
+        );
+        h.clear("id:setting-tab-icon-size-input")
+            .expect("clear Open Tab Filetype Icon Size box");
+        h.type_text("id:setting-tab-icon-size-input", "26\n")
+            .expect("type 26px for Open Tab Filetype Icon Size");
+        h.wait_for("Open tab filetype icon size: 26px")
+            .expect("open tab filetype icon size toast updated to 26px");
+        let resized_tab_icon = h
+            .screen()
+            .layout("id:tab-filetype-icon >> nth=0")
+            .expect("query resized tab filetype icon layout")
+            .expect("resized tab filetype icon bounds");
+        assert!(
+            (resized_tab_icon.bounds.size.width.0 - 26.0).abs() < 1.0,
+            "tab filetype icon must resize live to 26px, got {}",
+            resized_tab_icon.bounds.size.width.0
+        );
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).clamped_tab_icon_size(),
+            26
+        );
+        h.clear("id:setting-tab-icon-size-input")
+            .expect("clear Open Tab Filetype Icon Size box to restore default");
+        h.type_text("id:setting-tab-icon-size-input", "20\n")
+            .expect("restore 20px default for Open Tab Filetype Icon Size");
+        h.wait_for("Open tab filetype icon size: 20px")
+            .expect("open tab filetype icon size restored to 20px default matching Home icon");
+        h.press("Settings Category: Editor")
+            .expect("switch to Editor category in Settings");
+        h.press("id:setting-editor-font-size-inc")
+            .expect("step editor font size 13 -> 14pt");
+        h.press("id:setting-editor-font-size-inc")
+            .expect("step editor font size 14 -> 15pt");
         h.wait_for("Editor font size: 15.0pt")
             .expect("editor font size toast");
-        h.press("Set Editor Font Size to 13pt Default")
-            .expect("restore editor font size to 13pt in Settings");
-        h.wait_for("Typst Experience & Smooth Scrolling")
-            .expect("Typst Experience settings section");
+        h.press("id:setting-editor-font-size-dec")
+            .expect("step editor font size 15 -> 14pt");
+        h.press("id:setting-editor-font-size-dec")
+            .expect("restore editor font size 14 -> 13pt");
+        h.press("Settings Category: Typst & Preview")
+            .expect("switch to Typst & Preview category in Settings");
+        h.wait_for("Live Compilation & Motion")
+            .expect("Typst & Preview settings card");
         h.press_key("escape").expect("Escape closes settings");
 
         // 7. Typst Studio Upgrades: Detypify Pad, Outline + BibTeX, Review & Snapshots, Custom Export Modal.
@@ -1760,12 +1878,12 @@ mod tests {
 
             // Open Settings (`Ctrl+,`) and toggle Remember Last Workspace & Document OFF.
             h.press_key("ctrl+,").expect("Ctrl+, opens settings");
-            h.wait_for("Startup, Session Resume & Privacy")
-                .expect("Startup, Session Resume & Privacy section");
-            h.wait_for("Resume On").expect("resume on pill");
+            h.press("Settings Category: Startup & Privacy")
+                .expect("switch to Startup & Privacy section");
+            h.wait_for("Session Resume & Scratch Storage")
+                .expect("Session Resume & Scratch Storage card");
             h.press("Remember Last Workspace & Document")
                 .expect("toggle remember last session off");
-            h.wait_for("Fresh Start").expect("fresh start pill");
             h.press_key("escape").expect("close settings");
         }
 
@@ -1828,8 +1946,10 @@ mod tests {
         // 2. Tokyo Night & Catppuccin built-in theme presets in Settings (`Ctrl+,`), verifying
         //    Light Mode as default and toggling Dark Mode cleanly.
         h.press_key("ctrl+,").expect("Ctrl+, opens settings");
-        h.wait_for("Tokyo Night").expect("Tokyo Night theme button");
-        h.wait_for("Catppuccin").expect("Catppuccin theme button");
+        h.press("id:setting-theme-family-trigger")
+            .expect("open Color Theme dropdown");
+        h.wait_for("Tokyo Night").expect("Tokyo Night theme option");
+        h.wait_for("Catppuccin").expect("Catppuccin theme option");
         h.press("Tokyo Night").expect("select Tokyo Night theme");
         h.wait_for(
             "Tokyo Night Day Palette: Background #E1E2E7 | Foreground #343B58 | Accent #3760BF",
@@ -1839,6 +1959,8 @@ mod tests {
             .expect("switch to Dark Mode in Settings");
         h.wait_for("Tokyo Night Palette: Background #1A1B26 | Foreground #C0CAF5 | Accent #7AA2F7")
             .expect("Tokyo Night dark palette summary");
+        h.press("id:setting-theme-family-trigger")
+            .expect("re-open Color Theme dropdown");
         h.press("Catppuccin").expect("select Catppuccin theme");
         h.wait_for(
             "Catppuccin Mocha Palette: Background #1E1E2E | Foreground #CDD6F4 | Accent #CBA6F7",
@@ -1909,18 +2031,18 @@ mod tests {
         h.wait_for("Mini Animate: ON (Cursor Trail, Panels & Modals)")
             .expect("Mini Animate ON toast");
         h.press_key("ctrl+,").expect("Ctrl+, opens settings");
+        h.press("Settings Category: Typst & Preview")
+            .expect("switch to Typst & Preview section");
         h.wait_for("Mini Animate (Smooth Cursor, Panels & Modals)")
             .expect("Mini Animate toggle row in Settings");
-        h.wait_for("Cursor: Comet")
-            .expect("default Comet cursor animation style");
-        h.press("Cursor: Comet")
-            .expect("cycle cursor style Comet -> Path Line");
-        h.wait_for("Cursor: Path Line")
-            .expect("Path Line cursor style");
-        h.press("Cursor: Path Line")
-            .expect("cycle cursor style Path Line -> Glow Pulse");
-        h.wait_for("Cursor: Glow Pulse")
-            .expect("Glow Pulse cursor style");
+        h.wait_for("Comet")
+            .expect("default Comet cursor animation segment");
+        h.press("Path Line")
+            .expect("select Path Line cursor style segment");
+        h.press("Glow Pulse")
+            .expect("select Glow Pulse cursor style segment");
+        h.press("Comet")
+            .expect("restore Comet cursor style segment");
         h.press_key("escape").expect("Escape closes settings");
     }
 
@@ -2248,13 +2370,15 @@ mod tests {
 
         // 9. Settings Modal exposes all new toggles under Editor.
         h.press_key("ctrl+,").expect("Ctrl+, opens Settings");
+        h.press("Settings Category: Editor")
+            .expect("switch to Editor section");
         h.wait_for("Sticky Scroll (Alt+Shift+G)")
             .expect("Sticky Scroll setting row");
         h.wait_for("Rainbow Bracket Pair Colorization")
             .expect("Rainbow Brackets setting row");
-        h.wait_for("GPU Minimap & Overview Ruler (Alt+Shift+N)")
-            .expect("GPU Minimap setting row");
-        h.wait_for("Universal Inline Color Swatches (Pigments)")
+        h.wait_for("Code Map / Minimap & Overview Ruler (Alt+Shift+N)")
+            .expect("Code Map / Minimap setting row");
+        h.wait_for("Inline Color Swatches (Pigments)")
             .expect("Pigments setting row");
         h.press_key("escape").expect("Escape closes Settings");
     }
@@ -2402,10 +2526,14 @@ mod tests {
 
         // 4. Settings exposes both Scratch / Home Directory & Hide Binary Files toggles.
         h.press_key("ctrl+,").expect("open Settings modal");
+        h.press("Settings Category: Startup & Privacy")
+            .expect("switch to Startup & Privacy section");
         h.wait_for("Scratch / Home Directory")
             .expect("Scratch / Home Directory setting visible");
-        h.wait_for("Hide Binary & Executable Files in Explorer")
-            .expect("Hide Binary & Executable Files toggle visible");
+        h.press("Settings Category: Editor")
+            .expect("switch to Editor section");
+        h.wait_for("Hide Binary & Build Artifacts in Explorer")
+            .expect("Hide Binary & Build Artifacts toggle visible");
         h.press_key("escape").expect("close Settings modal");
     }
 
@@ -2532,16 +2660,20 @@ mod tests {
         )
         .expect("dropdown closes cleanly on New Workspace");
 
-        // 2. Resizable Settings + 12 v3 App Icons (#01 default) + 3 Colorful Left Toolbar Icon Packs.
+        // 2. Resizable EcclesiaPDF-style Settings + App Icon Dropdown (#01..#12) + Icon Packs + Search.
         h.press_key("ctrl+,").expect("Ctrl+, opens Settings");
         h.wait_for("id:settings-modal")
             .expect("Settings modal / window body visible");
+        h.wait_for("id:settings-open-json-btn")
+            .expect("Open settings.json footer button visible");
         h.press("Settings Category: Appearance")
             .expect("focus Appearance settings category");
+        h.press("id:setting-app-icon-trigger")
+            .expect("open Application Icon dropdown popover");
         h.wait_for("id:app-icon-option-01")
-            .expect("#01 default app icon tile rendered");
+            .expect("#01 default app icon option rendered");
         h.wait_for("id:app-icon-option-12")
-            .expect("#12 app icon tile rendered");
+            .expect("#12 app icon option rendered");
 
         let prev_active = ecclesia_ui::app_icons::active_app_icon();
         h.press("id:app-icon-option-08")
@@ -2597,8 +2729,22 @@ mod tests {
             ecclesia_ui::icons::icons_follow_theme(),
             "enabling Sync Icon Colors with Active Theme must activate dynamic theme icon coloring"
         );
+        h.press("id:setting-theme-family-trigger")
+            .expect("open Color Theme dropdown");
         h.press("Dracula")
             .expect("select Dracula theme while icon color sync is enabled");
+
+        // Verify cross-section live row-by-row search inside Settings sidebar!
+        h.type_text("id:settings-search-input", "scroll")
+            .expect("search settings for 'scroll'");
+        h.wait_for("Search Results")
+            .expect("Search Results heading shown during live Settings search");
+        h.wait_for("Scroll Past Last Line")
+            .expect("Editor scroll row surfaced in Search Results");
+        h.wait_for("Smooth Scrolling")
+            .expect("Typst scroll row surfaced in Search Results");
+        h.press("Clear Search")
+            .expect("clear Settings search query");
 
         let saved = ecclesia_shell::settings::UserSettings::load(&tmp.0);
         assert_eq!(saved.parsed_app_icon_style(), AppIconStyle::Icon08);
@@ -2624,8 +2770,8 @@ mod tests {
             ecclesia_ui::privacy::is_privacy_shield_active(),
             "enabling Privacy Shield must activate OS capture protection immediately"
         );
-        h.wait_for("Privacy Shield: ON")
-            .expect("Privacy Shield: ON badge visible in Startup & Privacy header");
+        h.wait_for("Protected")
+            .expect("Protected status badge visible in Privacy & Security card");
         assert!(
             ecclesia_shell::settings::UserSettings::load(&tmp.0).prevent_screen_capture,
             "Privacy Shield preference must persist to settings.json"
@@ -2665,6 +2811,45 @@ mod tests {
         )
         .expect("Privacy Shield pill dismissed cleanly");
         assert!(!ecclesia_shell::settings::UserSettings::load(&tmp.0).prevent_screen_capture);
+
+        // Left-sidebar Privacy Shield toggle sits directly above Settings and switches ON/OFF in one click!
+        h.wait_for("id:rail-privacy-shield-btn")
+            .expect("Left sidebar Privacy Shield toggle button visible");
+        let rail_privacy_box = h
+            .screen()
+            .layout("id:rail-privacy-shield-btn")
+            .expect("query rail privacy button layout")
+            .expect("rail privacy button bounds");
+        let rail_settings_box = h
+            .screen()
+            .layout("Settings (Appearance, Toolbar Icon Size, Typst & Tinymist)")
+            .expect("query rail settings button layout")
+            .expect("rail settings button bounds");
+        assert!(
+            rail_privacy_box.bounds.origin.y.0 < rail_settings_box.bounds.origin.y.0,
+            "Privacy Shield rail icon (y={}) must sit above Settings icon (y={})",
+            rail_privacy_box.bounds.origin.y.0,
+            rail_settings_box.bounds.origin.y.0
+        );
+        h.press("id:rail-privacy-shield-btn")
+            .expect("click left-sidebar Privacy Shield icon to turn ON");
+        assert!(
+            ecclesia_ui::privacy::is_privacy_shield_active(),
+            "left-sidebar Privacy Shield button must activate screen-capture protection"
+        );
+        h.wait_for("id:status-privacy-shield-pill")
+            .expect("Privacy Shield pill appears when enabled from left rail");
+        h.press("id:rail-privacy-shield-btn")
+            .expect("click left-sidebar Privacy Shield icon to turn OFF");
+        assert!(
+            !ecclesia_ui::privacy::is_privacy_shield_active(),
+            "left-sidebar Privacy Shield button must disable screen-capture protection"
+        );
+        h.wait_for_gone(
+            "id:status-privacy-shield-pill",
+            std::time::Duration::from_millis(500),
+        )
+        .expect("Privacy Shield pill hides when disabled from left rail");
         ecclesia_ui::privacy::set_privacy_shield_quiet(prev_privacy);
 
         // Live Titlebar App Icon Badge + Document Right-Click Hide / Show Code Map.
@@ -2914,14 +3099,16 @@ mod tests {
         );
 
         // 6. Settings -> Typst & Preview exposes both "Show Symbol Names in Typst Studio" and
-        //    configurable "Symbol Box Fill (%)" (default 92%) with live persistence.
+        //    editable typed numeric unit input for "Symbol Box Fill (%)" (default 92%).
         h.press_key("ctrl+,").expect("open Settings modal");
+        h.press("Settings Category: Typst & Preview")
+            .expect("switch to Typst & Preview section");
         h.wait_for("Show Symbol Names in Typst Studio")
             .expect("Show Symbol Names setting visible");
         h.wait_for("Symbol Box Fill (%)")
             .expect("Symbol Box Fill (%) setting visible");
-        h.wait_for("92%")
-            .expect("default 92% Symbol Box Fill visible");
+        h.wait_for("id:setting-typst-symbol-fill-input")
+            .expect("typed numeric unit box for Symbol Box Fill visible");
 
         h.press("id:setting-typst-symbol-names")
             .expect("re-enable Show Symbol Names from Settings");
@@ -2930,19 +3117,23 @@ mod tests {
             "Show Symbol Names ON must persist from Settings"
         );
 
-        h.press("id:setting-typst-symbol-fill-80")
-            .expect("set Symbol Box Fill to 80%");
+        h.clear("id:setting-typst-symbol-fill-input")
+            .expect("clear Symbol Box Fill numeric input");
+        h.type_text("id:setting-typst-symbol-fill-input", "80\n")
+            .expect("type 80% into Symbol Box Fill box and press Enter");
         assert_eq!(
             ecclesia_shell::settings::UserSettings::load(&tmp.0).typst_symbol_fill_pct,
             80,
-            "80% Symbol Box Fill must persist from Settings"
+            "80% Symbol Box Fill must persist from Settings typed box"
         );
-        h.press("id:setting-typst-symbol-fill-92")
-            .expect("restore Symbol Box Fill to 92%");
+        h.clear("id:setting-typst-symbol-fill-input")
+            .expect("clear Symbol Box Fill numeric input to restore 92");
+        h.type_text("id:setting-typst-symbol-fill-input", "92\n")
+            .expect("type 92% and press Enter");
         assert_eq!(
             ecclesia_shell::settings::UserSettings::load(&tmp.0).typst_symbol_fill_pct,
             92,
-            "92% Symbol Box Fill must persist from Settings"
+            "92% Symbol Box Fill must persist from Settings typed box"
         );
 
         h.press_key("escape").expect("close Settings modal");
@@ -3149,21 +3340,25 @@ mod tests {
             );
         }
         // Verify Home / Start Page Icon & Font Size settings (+30% defaults: 24px icons, 16px text)
-        // adjust live and persist cleanly to workspace settings.json.
+        // adjust live via EcclesiaPDF-style typed numeric unit boxes and persist cleanly.
         h.press_key("ctrl+,")
             .expect("open Settings from Start Page");
         h.wait_for("id:settings-modal")
             .expect("Settings modal visible");
-        h.press("Settings Category: Appearance")
-            .expect("select Appearance category");
+        h.press("Settings Category: Home Page")
+            .expect("select Home Page category");
         h.wait_for("id:settings-start-page-sizing-card")
             .expect("Home / Start Page Icon & Font Size card visible");
         h.wait_for("Icons 24px | Text 16px")
             .expect("default +30% Start Page icon (24px) & font (16px) badge visible");
-        h.press("id:start-page-icon-size-preset-32")
-            .expect("set Home Page icon size to 32px");
-        h.press("id:start-page-font-size-preset-20")
-            .expect("set Home Page font size to 20px");
+        h.clear("id:setting-start-page-icon-size-input")
+            .expect("clear Home Page icon size box");
+        h.type_text("id:setting-start-page-icon-size-input", "32\n")
+            .expect("type 32px for Home Page icon size");
+        h.clear("id:setting-start-page-font-size-input")
+            .expect("clear Home Page font size box");
+        h.type_text("id:setting-start-page-font-size-input", "20\n")
+            .expect("type 20px for Home Page font size");
         h.wait_for("Icons 32px | Text 20px")
             .expect("Start Page sizing badge updated live to 32px / 20px");
         let saved_sp = ecclesia_shell::settings::UserSettings::load(&tmp.0);
@@ -3302,9 +3497,39 @@ mod tests {
         let mut h = Headless::start(engine_cfg).expect("boot headless workbench");
         h.wait_for("long_paper.typ").expect("long_paper.typ opened");
 
-        // 1. Jump to line 383 via Ctrl+G and verify `383` stays on a single line with zero vertical
-        //    overlap against lines `382` and `384`.
-        h.press_key("ctrl+g").expect("open Go to Line modal");
+        // 1. Verify the active gutter line-number badge hugs its digits symmetrically and expands
+        //    horizontally as digit count grows (1 digit `7` < 2 digits `74` < 3 digits `383`)
+        //    with zero vertical wrapping or overlap against adjacent lines `382` and `384`.
+        h.press_key("ctrl+g")
+            .expect("open Go to Line modal for line 7");
+        h.wait_for("Go to Line / Column (Ctrl+G)")
+            .expect("Go to Line modal visible");
+        h.type_text("Type line[:col] (e.g. 42 or 12:8) and press Enter...", "7")
+            .expect("type target line 7");
+        h.press_key("enter").expect("jump to line 7");
+        h.wait_for("7").expect("active 1-digit line 7 visible");
+        let n7 = h
+            .screen()
+            .layout("7")
+            .expect("query line 7 layout")
+            .expect("line 7 layout bounds");
+
+        h.press_key("ctrl+g")
+            .expect("open Go to Line modal for line 74");
+        h.wait_for("Go to Line / Column (Ctrl+G)")
+            .expect("Go to Line modal visible");
+        h.type_text("Type line[:col] (e.g. 42 or 12:8) and press Enter...", "74")
+            .expect("type target line 74");
+        h.press_key("enter").expect("jump to line 74");
+        h.wait_for("74").expect("active 2-digit line 74 visible");
+        let n74 = h
+            .screen()
+            .layout("74")
+            .expect("query line 74 layout")
+            .expect("line 74 layout bounds");
+
+        h.press_key("ctrl+g")
+            .expect("open Go to Line modal for line 383");
         h.wait_for("Go to Line / Column (Ctrl+G)")
             .expect("Go to Line modal visible");
         h.type_text(
@@ -3334,6 +3559,15 @@ mod tests {
             .expect("query line 384 layout")
             .expect("line 384 layout bounds");
 
+        assert!(
+            n7.bounds.size.width.0 + 3.0 < n74.bounds.size.width.0
+                && n74.bounds.size.width.0 + 3.0 < n383.bounds.size.width.0,
+            "active line badge must hug digits symmetrically and expand horizontally across 1/2/3 digits: w(7)={}, w(74)={}, w(383)={}",
+            n7.bounds.size.width.0,
+            n74.bounds.size.width.0,
+            n383.bounds.size.width.0
+        );
+
         let expected_row_h = 20.0 * 1.54;
         assert!(
             n383.bounds.size.height.0 <= expected_row_h + 2.0,
@@ -3353,7 +3587,7 @@ mod tests {
             n384.bounds.origin.y.0
         );
 
-        // 2. Verify Scroll Past Last Line defaults to 15 lines and is adjustable + persisted in Settings > Editor.
+        // 2. Verify Scroll Past Last Line defaults to 15 lines and is editable via typed unit box in Settings > Editor.
         let loaded_default = ecclesia_shell::settings::UserSettings::load(&tmp.0);
         assert!(loaded_default.scroll_beyond_last_line);
         assert_eq!(loaded_default.clamped_scroll_beyond_last_line_count(), 15);
@@ -3363,21 +3597,21 @@ mod tests {
             .expect("switch to Editor category");
         h.wait_for("Scroll Past Last Line")
             .expect("Scroll Past Last Line setting visible");
-        h.wait_for("id:setting-scroll-beyond-value")
-            .expect("Scroll Past Last Line count badge visible");
-        h.wait_for("15 lines")
-            .expect("default 15 lines displayed in Settings");
+        h.wait_for("id:setting-scroll-beyond-input")
+            .expect("Scroll Past Last Line typed numeric input visible");
 
-        h.press("id:setting-scroll-beyond-inc5")
-            .expect("increase extra scroll lines by +5");
+        h.press("id:setting-scroll-beyond-inc1")
+            .expect("increase extra scroll lines 15 -> 16");
         assert_eq!(
             ecclesia_shell::settings::UserSettings::load(&tmp.0)
                 .clamped_scroll_beyond_last_line_count(),
-            20
+            16
         );
 
-        h.press("id:setting-scroll-beyond-preset-25")
-            .expect("select 25-line preset");
+        h.clear("id:setting-scroll-beyond-input")
+            .expect("clear Scroll Past Last Line input");
+        h.type_text("id:setting-scroll-beyond-input", "25\n")
+            .expect("type 25 lines and press Enter");
         assert_eq!(
             ecclesia_shell::settings::UserSettings::load(&tmp.0)
                 .clamped_scroll_beyond_last_line_count(),
@@ -3392,8 +3626,10 @@ mod tests {
             24
         );
 
-        h.press("id:setting-scroll-beyond-preset-15")
-            .expect("restore default 15-line preset");
+        h.clear("id:setting-scroll-beyond-input")
+            .expect("clear Scroll Past Last Line input to restore 15");
+        h.type_text("id:setting-scroll-beyond-input", "15\n")
+            .expect("type 15 lines and press Enter");
         assert_eq!(
             ecclesia_shell::settings::UserSettings::load(&tmp.0)
                 .clamped_scroll_beyond_last_line_count(),

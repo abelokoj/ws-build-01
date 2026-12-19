@@ -12,6 +12,7 @@ use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange, EditorStyl
 use nsh_base::text_view::PartStyle;
 use nsh_base::theme;
 use nsh_core::element::{AdaptiveColor, BorderCurve, Style as InlineStyle, StyleRefinement};
+use nsh_core::geometry::auto;
 use nsh_core::prelude::{FontWeight, Hsla, SharedString, Styled, hsla, px};
 use nsh_core::{Color, PropertyValue, StyleKey};
 
@@ -38,24 +39,27 @@ fn static_hex(hex: &str) -> Hsla {
 }
 
 /// Computed horizontal and vertical gutter metrics so framed active line numbers (`1`..`999999+`)
-/// always render on a single crisp line with zero wrapping and zero overlap against adjacent lines
-/// or editor code at every font size (`10pt..=28pt`).
+/// always hug their digits with equal symmetric left/right inner padding, expand/shrink smoothly
+/// as digit count changes, and render on a single crisp line with zero overlap against adjacent
+/// lines or editor code at every font size (`9pt..=28pt`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GutterLineNumberMetrics {
-    /// Digit count allocated for the current buffer (minimum `2`, matching NSH).
+    /// Maximum digit count allocated for the current buffer (minimum `2`, matching NSH).
     pub digits: usize,
-    /// Full border-box width applied to both `EditorPart::LineNumber` and
-    /// `EditorPart::ActiveLineNumber`.
+    /// Digit count of the currently active line (`1` for lines `1..=9`, `2` for `10..=99`, etc.).
+    pub active_digits: usize,
+    /// Full border-box width budget for `digits` (kept for metrics verification).
     pub slot_width_px: f32,
-    /// Horizontal inner padding inside the line-number slot (`px(...)`).
+    /// Symmetric horizontal inner padding applied equally to left & right of the active badge.
     pub pad_x_px: f32,
     /// Border thickness around the active line-number badge (`1.5px`).
     pub border_px: f32,
     /// Tight single-line height inside the badge so the bordered box fits cleanly inside
     /// `font_size_pt * 1.54` without encroaching on lines `n - 1` or `n + 1`.
     pub badge_line_height_px: f32,
-    /// Right padding applied to `EditorPart::Gutter` so the widened number column never overlaps
-    /// editor code text on the right.
+    /// Left padding applied to `EditorPart::Gutter` so max-digit framed badges never clip left.
+    pub gutter_left_pad_px: f32,
+    /// Right padding applied to `EditorPart::Gutter` so framed badges never collide with code.
     pub gutter_right_pad_px: f32,
 }
 
@@ -67,37 +71,37 @@ pub fn compute_gutter_line_number_metrics(
     font_size_pt: f32,
 ) -> GutterLineNumberMetrics {
     let digits = (line_count.max(1).ilog10() as usize + 1).max(2);
-    compute_gutter_line_number_metrics_for_digits(digits, font_size_pt)
+    compute_gutter_line_number_metrics_for_digits(digits, digits, font_size_pt)
 }
 
-/// Computes single-line gutter metrics for an explicit digit width (`digits.max(2)`) and font size.
+/// Computes single-line gutter metrics for an explicit buffer digit width (`digits.max(2)`),
+/// active cursor line digit count (`active_digits.max(1)`), and font size.
 #[must_use]
 pub fn compute_gutter_line_number_metrics_for_digits(
     digits: usize,
+    active_digits: usize,
     font_size_pt: f32,
 ) -> GutterLineNumberMetrics {
     let digits = digits.max(2);
+    let active_digits = active_digits.max(1);
     let font_pt = if font_size_pt.is_finite() {
         font_size_pt.clamp(8.0, 48.0)
     } else {
         13.0
     };
     let border_px = 1.5_f32;
-    let pad_x_px = (font_pt * 0.32).clamp(4.0, 8.0).round();
-    // Conservative bold monospace digit width (`0.70em`) covers wide coding fonts such as
-    // Maple Mono NF, JetBrains Mono, and Cascadia Code at bold weight without wrapping.
-    let digit_content_w = digits as f32 * font_pt * 0.70;
-    let safety_slack = 4.0_f32;
-    let slot_width_px = (digit_content_w + 2.0 * border_px + 2.0 * pad_x_px + safety_slack)
-        .ceil()
-        .max(36.0);
+    // Equal left & right inset strictly narrower than one monospace digit (`~0.56em`) so
+    // `ml(auto())` right-aligns shorter numbers (`active_digits < digits`) with zero shift.
+    let pad_x_px = (font_pt * 0.28).clamp(3.5, 6.0).round();
+    let frame_inset = pad_x_px + border_px;
 
-    // NSH reserves `ceil(zero_width * digits)` (~0.56em..0.62em per digit) inside the gutter's
-    // inner box. Reserve the exact excess width via right padding on `EditorPart::Gutter` so the
-    // widened number slot and fold marker never collide with editor text.
-    let nsh_min_number_w = (digits as f32 * font_pt * 0.56).floor();
-    let extra_over_nsh = (slot_width_px - nsh_min_number_w).max(0.0);
-    let gutter_right_pad_px = (4.0 + extra_over_nsh).ceil();
+    let digit_content_w = digits as f32 * font_pt * 0.70;
+    let slot_width_px = (digit_content_w + 2.0 * frame_inset).ceil().max(28.0);
+
+    // Reserve symmetric horizontal room on `EditorPart::Gutter` so the active badge's left and
+    // right borders extend cleanly around the aligned digit column without clipping or crowding.
+    let gutter_left_pad_px = (12.0 + frame_inset).ceil();
+    let gutter_right_pad_px = (4.0 + frame_inset + 2.0).ceil();
 
     // Editor lines use `font_pt * 1.54`. Keep the framed badge's total height (`inner + 2*border`)
     // strictly inside the line height so it never bleeds into lines `n - 1` or `n + 1`.
@@ -107,10 +111,12 @@ pub fn compute_gutter_line_number_metrics_for_digits(
 
     GutterLineNumberMetrics {
         digits,
+        active_digits,
         slot_width_px,
         pad_x_px,
         border_px,
         badge_line_height_px,
+        gutter_left_pad_px,
         gutter_right_pad_px,
     }
 }
@@ -178,26 +184,49 @@ fn build_current_line_editor_styles_with_colors(
         return out;
     }
 
-    // Reserve extra horizontal width on the gutter wrapper and apply a matching single-line box
-    // geometry to inactive and active line numbers so digits never wrap and never jitter horizontally.
+    let frame_inset = metrics.pad_x_px + metrics.border_px;
+
+    // Reserve symmetric horizontal room on the gutter wrapper while keeping inactive line numbers
+    // right-aligned on NSH's native digit column. The active badge auto-sizes (`w(auto())`) with
+    // identical left/right padding so its box hugs 1, 2, 3, or 4+ digits symmetrically!
     out.gutter = Some(PartStyle(
         StyleRefinement::default()
+            .pl(px(metrics.gutter_left_pad_px))
             .pr(px(metrics.gutter_right_pad_px))
             .into(),
     ));
     out.line_number = Some(PartStyle(
         StyleRefinement::default()
-            .w(px(metrics.slot_width_px))
-            .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(metrics.pad_x_px))
-            .py(px(0.0))
             .line_height(px(metrics.badge_line_height_px))
-            .border(px(metrics.border_px))
-            .border_color(AdaptiveColor::TRANSPARENT)
             .text_right()
             .into(),
     ));
+
+    let active_badge_base = |bg: AdaptiveColor, border_col: AdaptiveColor, fg: AdaptiveColor| {
+        let base = StyleRefinement::default()
+            .w(auto())
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .bg(bg)
+            .border(px(metrics.border_px))
+            .border_color(border_col)
+            .rounded(px(5.5))
+            .border_curve(BorderCurve::Continuous)
+            .px(px(metrics.pad_x_px))
+            .py(px(0.0))
+            .line_height(px(metrics.badge_line_height_px))
+            .mr(px(-frame_inset))
+            .text_center()
+            .font_weight(FontWeight::BOLD)
+            .text_color(fg);
+        let positioned = if metrics.active_digits < metrics.digits {
+            base.ml(auto())
+        } else {
+            base.ml(px(-frame_inset))
+        };
+        PartStyle(positioned.into())
+    };
 
     match style {
         CurrentLineStyle::AccentBand => {
@@ -218,24 +247,7 @@ fn build_current_line_editor_styles_with_colors(
                     .border_l_color(left_bar)
                     .into(),
             ));
-            out.active_line_number = Some(PartStyle(
-                StyleRefinement::default()
-                    .w(px(metrics.slot_width_px))
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .bg(badge_bg)
-                    .border(px(metrics.border_px))
-                    .border_color(badge_border)
-                    .rounded(px(5.5))
-                    .border_curve(BorderCurve::Continuous)
-                    .px(px(metrics.pad_x_px))
-                    .py(px(0.0))
-                    .line_height(px(metrics.badge_line_height_px))
-                    .text_right()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(foreground)
-                    .into(),
-            ));
+            out.active_line_number = Some(active_badge_base(badge_bg, badge_border, foreground));
         }
         CurrentLineStyle::WarmAmber => {
             let (line_bg, border_tb, left_bar, badge_bg, badge_border, num_fg) = if dark_mode {
@@ -269,23 +281,10 @@ fn build_current_line_editor_styles_with_colors(
                     .border_l_color(left_bar)
                     .into(),
             ));
-            out.active_line_number = Some(PartStyle(
-                StyleRefinement::default()
-                    .w(px(metrics.slot_width_px))
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .bg(badge_bg)
-                    .border(px(metrics.border_px))
-                    .border_color(badge_border)
-                    .rounded(px(5.5))
-                    .border_curve(BorderCurve::Continuous)
-                    .px(px(metrics.pad_x_px))
-                    .py(px(0.0))
-                    .line_height(px(metrics.badge_line_height_px))
-                    .text_right()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(num_fg)
-                    .into(),
+            out.active_line_number = Some(active_badge_base(
+                badge_bg.into(),
+                badge_border.into(),
+                num_fg.into(),
             ));
         }
         CurrentLineStyle::NeutralFramed => {
@@ -316,23 +315,10 @@ fn build_current_line_editor_styles_with_colors(
                     .border_b_color(border_tb)
                     .into(),
             ));
-            out.active_line_number = Some(PartStyle(
-                StyleRefinement::default()
-                    .w(px(metrics.slot_width_px))
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .bg(badge_bg)
-                    .border(px(metrics.border_px))
-                    .border_color(badge_border)
-                    .rounded(px(5.5))
-                    .border_curve(BorderCurve::Continuous)
-                    .px(px(metrics.pad_x_px))
-                    .py(px(0.0))
-                    .line_height(px(metrics.badge_line_height_px))
-                    .text_right()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(num_fg)
-                    .into(),
+            out.active_line_number = Some(active_badge_base(
+                badge_bg.into(),
+                badge_border.into(),
+                num_fg.into(),
             ));
         }
         CurrentLineStyle::Off => {}

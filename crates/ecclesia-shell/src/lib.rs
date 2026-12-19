@@ -121,6 +121,7 @@ use ecclesia_ui::controls::{
     close_x_button, keycap, pill_badge, right_tooltip, search_input_with_focus, status_pill,
     vertical_resize_handle,
 };
+use ecclesia_ui::file_icons::{FileTypeIcon, file_type_icon_view};
 use ecclesia_ui::icons::{
     ChromeIconStyle, Icon, icon_view, icon_view_sized, icon_view_tinted, set_chrome_icon_style,
     set_icons_follow_theme,
@@ -132,6 +133,9 @@ use ecclesia_ui::rail_icons::{RailIcon, RailIconPack, rail_icon_view_themed};
 use ecclesia_ui::theme::{
     DEFAULT_CODE_FONT_STACK, DEFAULT_MATH_FONT_STACK, Density, FAMILIES, ThemeChoice,
     apply as apply_theme, code_font_stack_for,
+};
+use ecclesia_ui::ui_scale::{
+    apply_os_ui_scale, cross_platform_fallback_scale, platform_handles_native_ui_zoom,
 };
 use editor_visuals::{
     WordMatchSummary, build_current_line_editor_styles_for_metrics,
@@ -564,7 +568,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let settings_modal_size = signal(SETTINGS_FALLBACK_DEFAULT_SIZE);
     let detached_settings = stored(None::<WindowRef>);
     let settings_toggle_handler = stored(None::<std::rc::Rc<dyn Fn()>>);
-    let settings_category = signal(SettingsCategory::All);
+    let settings_category = signal(SettingsCategory::default());
     let settings_search_query = signal(String::new());
     let datetime_modal_open = signal(false);
     let datetime_default_format =
@@ -736,10 +740,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let typst_preview_bg_theme = signal(initial_preview_bg_theme);
     let typst_bg_picker_open = signal(false);
     let typst_icon_size_px = signal(services.with(|s| s.user_settings.clamped_typst_icon_size()));
+    let tab_icon_size_px = signal(services.with(|s| s.user_settings.clamped_tab_icon_size()));
     let start_page_icon_size_px =
         signal(services.with(|s| s.user_settings.clamped_start_page_icon_size()));
     let start_page_font_size_px =
         signal(services.with(|s| s.user_settings.clamped_start_page_font_size()));
+    let ui_zoom_pct = signal(services.with(|s| s.user_settings.clamped_ui_zoom_pct()));
+    let ui_font_size_px = signal(services.with(|s| s.user_settings.clamped_ui_font_size_px()));
+    apply_os_ui_scale(ui_zoom_pct.get_untracked(), ui_font_size_px.get_untracked());
     let typst_symbol_box_size_px =
         signal(services.with(|s| s.user_settings.clamped_typst_symbol_box_size()));
     let typst_symbol_box_save_seq = signal(0_u64);
@@ -1199,6 +1207,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         current_cursor_line,
         scratch_home_dir,
         explorer_hide_binaries,
+        typst_icon_size_px,
         typst_studio: typst_studio_cx,
     };
 
@@ -7323,8 +7332,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             typst_path_input,
             tinymist_path_input,
             typst_icon_size_px,
+            tab_icon_size_px,
             start_page_icon_size_px,
             start_page_font_size_px,
+            ui_zoom_pct,
+            ui_font_size_px,
             live_state: typst_live,
             experience: typst_experience,
             editor: EditorPreferencesSettings {
@@ -7429,15 +7441,31 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     choice.label()
                 )));
             },
-            move || dispatch(CommandId::DecreaseTypstIconSize),
-            move || dispatch(CommandId::ResetTypstIconSize),
-            move || dispatch(CommandId::IncreaseTypstIconSize),
             move |size_px: u16| {
                 let saved = services.with_mut(|mut s| s.save_typst_icon_size(size_px));
                 typst_icon_size_px.set(saved);
                 toast_status.set(SharedString::from(format!(
                     "Toolbar & sidebar icon size: {saved}px"
                 )));
+            },
+            move |size_px: u16| {
+                let saved = services.with_mut(|mut s| s.save_tab_icon_size(size_px));
+                tab_icon_size_px.set(saved);
+                toast_status.set(SharedString::from(format!(
+                    "Open tab filetype icon size: {saved}px"
+                )));
+            },
+            move |zoom_pct: u16| {
+                let saved = services.with_mut(|mut s| s.save_ui_zoom_pct(zoom_pct));
+                ui_zoom_pct.set(saved);
+                apply_os_ui_scale(saved, ui_font_size_px.get_untracked());
+                toast_status.set(SharedString::from(format!("Interface scale: {saved}%")));
+            },
+            move |font_px: u16| {
+                let saved = services.with_mut(|mut s| s.save_ui_font_size_px(font_px));
+                ui_font_size_px.set(saved);
+                apply_os_ui_scale(ui_zoom_pct.get_untracked(), saved);
+                toast_status.set(SharedString::from(format!("UI font size: {saved}px")));
             },
             move |size_px: u16| {
                 let saved = services.with_mut(|mut s| s.save_start_page_icon_size(size_px));
@@ -7542,6 +7570,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             save_toolchain_paths,
             auto_detect_toolchain_paths,
             move || {
+                let path = services.with(|s| s.ensure_settings_file_path());
+                close_settings();
+                if open_local_path(path.clone()) {
+                    toast_status.set(SharedString::from(format!("Opened {}", path.display())));
+                }
+            },
+            move || {
                 let defaults = services.with_mut(|mut s| s.reset_user_settings());
                 family_idx.set(
                     FAMILIES
@@ -7563,8 +7598,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 set_icons_follow_theme(defaults.sync_icons_with_theme);
                 apply_theme_tokens_only();
                 typst_icon_size_px.set(defaults.clamped_typst_icon_size());
+                tab_icon_size_px.set(defaults.clamped_tab_icon_size());
                 start_page_icon_size_px.set(defaults.clamped_start_page_icon_size());
                 start_page_font_size_px.set(defaults.clamped_start_page_font_size());
+                let default_ui_zoom = defaults.clamped_ui_zoom_pct();
+                let default_ui_font = defaults.clamped_ui_font_size_px();
+                ui_zoom_pct.set(default_ui_zoom);
+                ui_font_size_px.set(default_ui_font);
+                apply_os_ui_scale(default_ui_zoom, default_ui_font);
                 typst_symbol_box_save_seq.update(|v| *v = v.wrapping_add(1));
                 typst_symbol_box_size_px.set(defaults.clamped_typst_symbol_box_size());
                 typst_symbol_show_names.set(defaults.typst_symbol_show_names);
@@ -7612,6 +7653,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 minimap_enabled.set(defaults.minimap_enabled);
                 pigments_enabled.set(defaults.pigments_enabled);
                 local_history_enabled.set(defaults.local_history_enabled);
+                explorer_hide_binaries.set(defaults.explorer_hide_binaries);
                 persist_session_state(false);
                 toast_status.set(SharedString::from(
                     "Settings reset to defaults (Light Mode)",
@@ -7671,7 +7713,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .flex_1()
                     .size_full()
                     .bg(move || theme().popover)
-                    .child(build_settings_body())
+                    .child(wrap_with_cross_platform_ui_scale(
+                        ui_zoom_pct,
+                        ui_font_size_px,
+                        build_settings_body(),
+                    ))
             });
 
         match open_window(win) {
@@ -9486,7 +9532,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
-    view()
+    let shell_root = view()
         .test_id("ecclesia-workbench")
         .flex_1()
         .flex_col()
@@ -9562,7 +9608,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         // reserves native macOS traffic-light and Windows caption insets via its own horizontal padding.
         .child(
             title_bar()
-                .h(px(metrics.title_bar_height))
+                .h(move || {
+                    px(metrics
+                        .title_bar_height
+                        .max(f32::from(tab_icon_size_px.get()) + 14.0))
+                })
                 .bg(move || theme().sidebar)
                 .border_b_1()
                 .border_color(move || theme().border)
@@ -9640,16 +9690,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             ),
                         )
                         // EcclesiaPDF-style Workspace Switcher Button (Phosphor vector / custom emoji icon)
-                        .child(workspace_switcher_button(wb, ws_dialog_state, move || {
-                            tab_list_open.set(false);
-                            ws_dialog_state.update(|cur| {
-                                *cur = if *cur == WorkspaceDialogState::Switcher {
-                                    WorkspaceDialogState::Closed
-                                } else {
-                                    WorkspaceDialogState::Switcher
-                                };
-                            });
-                        }))
+                        .child(workspace_switcher_button(
+                            wb,
+                            ws_dialog_state,
+                            typst_icon_size_px,
+                            move || {
+                                tab_list_open.set(false);
+                                ws_dialog_state.update(|cur| {
+                                    *cur = if *cur == WorkspaceDialogState::Switcher {
+                                        WorkspaceDialogState::Closed
+                                    } else {
+                                        WorkspaceDialogState::Switcher
+                                    };
+                                });
+                            },
+                        ))
                         // O(1) Bounded Colored Tab Strip (windowed around active tab, with per-tab close).
                         // Empty space to the right of open tabs remains draggable to move the window!
                         .child(
@@ -9699,7 +9754,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                         };
                                         let pill = view()
                                             .window_drag(false)
-                                            .h(px(metrics.tab_height))
+                                            .h(move || {
+                                                px(metrics
+                                                    .tab_height
+                                                    .max(f32::from(tab_icon_size_px.get()) + 8.0))
+                                            })
                                             .flex_row()
                                             .items_center()
                                             .rounded(move || {
@@ -9735,12 +9794,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         hex_mode.set(false);
                                                         activate_tab_in_context(&cx_click, tab_id);
                                                     })
-                                                    .h(px(metrics.tab_height))
-                                                    .pl(px(10.0))
+                                                    .h(move || {
+                                                        px(metrics.tab_height.max(
+                                                            f32::from(tab_icon_size_px.get()) + 8.0,
+                                                        ))
+                                                    })
+                                                    .pl(px(8.0))
                                                     .pr(px(6.0))
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap_1()
+                                                    .gap(px(6.0))
                                                     .hover(|s| s.bg(move || theme().accent))
                                                     .child(when(
                                                         move || tab_sig.get().tab_color.is_some(),
@@ -9763,9 +9826,30 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                 })
                                                         },
                                                     ))
+                                                    .child(
+                                                        view()
+                                                            .test_id("tab-filetype-icon")
+                                                            .flex_shrink(0.0)
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(dynamic(move || {
+                                                                let kind = tab_file_type_icon(
+                                                                    &tab_sig.get(),
+                                                                );
+                                                                file_type_icon_view(
+                                                                    kind,
+                                                                    move || {
+                                                                        f32::from(
+                                                                            tab_icon_size_px.get(),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .into_element()
+                                                            })),
+                                                    )
                                                     .child(when(
                                                         move || tab_sig.get().pinned,
-                                                        move || icon_view(Icon::Pin, 11.0),
+                                                        move || icon_view(Icon::Pin, 14.5),
                                                     ))
                                                     .child(
                                                         text(move || {
@@ -9776,7 +9860,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                 t.title
                                                             }
                                                         })
-                                                        .text_xs()
+                                                        .text_size(px(13.0))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(move || theme().foreground),
                                                     ),
@@ -9789,8 +9873,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                             "Close {}",
                                                             tab_sig.get_untracked().title
                                                         ),
-                                                        18.0,
-                                                        10.0,
+                                                        20.0,
+                                                        12.5,
                                                         4.0,
                                                         move || {
                                                             close_preview_tab(tab_id);
@@ -10086,6 +10170,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         })
                         .child(view().flex_1())
                         .child(rail_divider())
+                        .child(rail_privacy_shield_button(
+                            prevent_screen_capture,
+                            RailIconStyleSignals {
+                                pack: rail_icon_pack,
+                                sync_theme: sync_icons_with_theme,
+                                family_idx,
+                                size_px: typst_icon_size_px,
+                            },
+                            move || dispatch(CommandId::ToggleScreenCaptureProtection),
+                        ))
                         .child(rail_pack_icon_button(
                             RailIcon::Settings,
                             RailIconStyleSignals {
@@ -10661,6 +10755,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 });
                                                                                 (lines.max(1).ilog10() as usize + 1).max(2)
                                                                             });
+                                                                            let active_line_digits = computed(move || {
+                                                                                current_cursor_line.get().max(1).ilog10() as usize + 1
+                                                                            });
                                                                             let svc_comp = services;
                                                                             let svc_def = services;
                                                                             let ed_for_comp =
@@ -10699,8 +10796,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     })
                                                                                 })
                                                                                 .font_size(move || {
+                                                                                    let ui_font_scale =
+                                                                                        nsh_core::prelude::font_scale()
+                                                                                            .max(0.25);
                                                                                     px(editor_font_size
-                                                                                        .get())
+                                                                                        .get()
+                                                                                        / ui_font_scale)
                                                                                 })
                                                                                 .line_height(
                                                                                     move || {
@@ -10773,11 +10874,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     let digits =
                                                                                         buffer_line_digits
                                                                                             .get();
+                                                                                    let active_digits =
+                                                                                        active_line_digits
+                                                                                            .get();
                                                                                     let font_pt =
                                                                                         editor_font_size
                                                                                             .get();
                                                                                     let metrics = compute_gutter_line_number_metrics_for_digits(
-                                                                                        digits, font_pt,
+                                                                                        digits,
+                                                                                        active_digits,
+                                                                                        font_pt,
                                                                                     );
                                                                                     build_current_line_editor_styles_for_metrics(
                                                                                         current_line_style
@@ -12172,7 +12278,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         .gap_2()
                                                         .border_b_1()
                                                         .border_color(move || theme().border)
-                                                        .child(icon_view(Icon::Terminal, 13.0))
+                                                        .child(icon_view(Icon::Terminal, 15.5))
                                                         .child(
                                                             text("INTEGRATED TERMINAL (VT100 | OSC 133)")
                                                                 .text_xs()
@@ -12385,7 +12491,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             .bg(move || theme().primary)
                             .hover(|s| s.opacity(0.9))
                             .active(|s| s.opacity(0.8))
-                            .child(icon_view_tinted(Icon::Shield, 11.0, move || {
+                            .child(icon_view_tinted(Icon::Shield, 14.0, move || {
                                 theme().primary_foreground
                             }))
                             .child(
@@ -14198,7 +14304,69 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         move || break_mode.set(false),
                     ))
             },
-        ))
+        ));
+
+    wrap_with_cross_platform_ui_scale(ui_zoom_pct, ui_font_size_px, shell_root)
+}
+
+/// Resolves the distinctive filetype SVG icon shown to the left of an opened file tab title.
+fn tab_file_type_icon(tab: &crate::workbench::EditorTab) -> FileTypeIcon {
+    match &tab.kind {
+        TabKind::File { path: Some(p) } => FileTypeIcon::from_filename(p.as_str()),
+        TabKind::File { path: None } => FileTypeIcon::from_filename(&tab.title),
+        TabKind::BufferNote { .. } => FileTypeIcon::Note,
+        TabKind::TypstPreview { .. } => FileTypeIcon::Typst,
+        TabKind::HexInspector => FileTypeIcon::Code,
+        TabKind::DirectoryBuffer { .. } => FileTypeIcon::Config,
+    }
+}
+
+/// Cross-platform UI scale wrapper:
+/// - On Windows (`platform_handles_native_ui_zoom() == true`), `nsh-platform-windows` scales the
+///   window DPI natively so this returns `inner` with zero transform overhead.
+/// - On macOS & Linux, wraps `inner` in an inverse-sized top-left-anchored GPU `scale(...)` layer
+///   so live `50%..=300%` Interface Scale works immediately across all three desktop platforms.
+fn wrap_with_cross_platform_ui_scale(
+    ui_zoom_pct: Signal<u16>,
+    ui_font_size_px: Signal<u16>,
+    inner: impl IntoElement,
+) -> AnyElement {
+    if platform_handles_native_ui_zoom() {
+        return inner.into_element();
+    }
+    view()
+        .flex_1()
+        .size_full()
+        .overflow_hidden()
+        .child(
+            view()
+                .w(move || {
+                    relative(
+                        1.0 / cross_platform_fallback_scale(
+                            ui_zoom_pct.get(),
+                            ui_font_size_px.get(),
+                        ),
+                    )
+                })
+                .h(move || {
+                    relative(
+                        1.0 / cross_platform_fallback_scale(
+                            ui_zoom_pct.get(),
+                            ui_font_size_px.get(),
+                        ),
+                    )
+                })
+                .transform_origin(nsh_core::TransformOrigin {
+                    x: px(0.0).into(),
+                    y: px(0.0).into(),
+                    z: Points::ZERO,
+                })
+                .scale(move || {
+                    cross_platform_fallback_scale(ui_zoom_pct.get(), ui_font_size_px.get())
+                })
+                .child(inner),
+        )
+        .into_element()
 }
 
 #[derive(Clone, Copy)]
@@ -14225,6 +14393,74 @@ fn rail_divider() -> impl IntoElement {
         .my(px(4.0))
         .rounded_full()
         .bg(move || theme().border.opacity(0.75))
+}
+
+/// Dedicated left-sidebar quick toggle placed right above Settings to switch Privacy Shield
+/// (prevent screenshots & screen recording) ON or OFF with one click.
+fn rail_privacy_shield_button(
+    active_sig: Signal<bool>,
+    style: RailIconStyleSignals,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let active = move || active_sig.get();
+    let icon_size_px = move || f32::from(style.size_px.get()).clamp(14.0, 32.0);
+    let box_size_px = move || (icon_size_px() + 12.0).clamp(32.0, 46.0);
+
+    view()
+        .w_full()
+        .flex_shrink(0.0)
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .left(px(1.0))
+                .top(move || px(((box_size_px() - 20.0) * 0.5).max(2.0)))
+                .child(ecclesia_ui::controls::left_accent_bar(active, 20.0)),
+        )
+        .child(
+            button()
+                .test_id("rail-privacy-shield-btn")
+                .on_press(on_press)
+                .accessibility_label(
+                    "Toggle Privacy Shield (Prevent Screenshots & Screen Recording)",
+                )
+                .tooltip(right_tooltip(
+                    "Privacy Shield: Toggle Screenshot & Screen Recording Protection (Ctrl+Shift+Alt+P)",
+                ))
+                .cursor(Cursor::Pointer)
+                .selected(active)
+                .w(move || px(box_size_px()))
+                .h(move || px(box_size_px()))
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .border_curve(nsh_core::element::BorderCurve::Continuous)
+                .style_when(active, |s| {
+                    s.bg(move || theme().primary.opacity(0.18))
+                        .border_1()
+                        .border_color(move || theme().primary)
+                })
+                .hover(|s| s.bg(move || theme().sidebar_accent))
+                .active(|s| s.opacity(0.82))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .child(icon_view_sized(Icon::Shield, icon_size_px))
+                .child(when(active, move || {
+                    view()
+                        .absolute()
+                        .pointer_events(PointerEvents::None)
+                        .right(px(2.0))
+                        .bottom(px(2.0))
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded_full()
+                        .border(px(1.5))
+                        .border_color(move || theme().sidebar)
+                        .bg(move || theme().primary)
+                })),
+        )
 }
 
 fn rail_pack_icon_button(

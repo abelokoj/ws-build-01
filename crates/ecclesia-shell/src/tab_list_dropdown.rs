@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 use ecclesia_search::{Base64Variant, base64_encode};
 use ecclesia_ui::controls::{bar_tooltip, close_x_button};
+use ecclesia_ui::file_icons::{FileTypeIcon, file_type_icon_view};
 use ecclesia_ui::icons::{Icon, bold_chevron_down_view, icon_view_tinted};
 use nsh_base::{MenuEvent, MenuItemElement, button, input, menu, menu_item, menu_separator, theme};
 use nsh_core::EllipsizeMode;
@@ -1163,12 +1164,9 @@ where
         .items_center()
         .gap(px(9.0))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(icon_view_tinted(Icon::FileText, 15.0, move || {
-            if active() {
-                theme().primary
-            } else {
-                theme().muted_foreground
-            }
+        .child(dynamic(move || {
+            let kind = entry.with(|e| FileTypeIcon::from_filename(&e.title));
+            file_type_icon_view(kind, || 18.0).into_element()
         }))
         .child(when(
             move || tab_color().is_some(),
@@ -1184,7 +1182,7 @@ where
             },
         ))
         .child(when(pinned, move || {
-            icon_view_tinted(Icon::Pin, 11.0, move || theme().primary)
+            icon_view_tinted(Icon::Pin, 14.0, move || theme().primary)
         }))
         .child(
             text(title)
@@ -1228,7 +1226,7 @@ where
         .child(when(
             move || hovered.get() && close_target().is_some(),
             move || {
-                close_x_button("Close tab", 22.0, 10.0, 5.0, move || {
+                close_x_button("Close tab", 24.0, 12.5, 5.0, move || {
                     if let Some(target) = close_target() {
                         match target {
                             CloseTarget::Single(tid) => on_close_tab(tid),
