@@ -1767,8 +1767,11 @@ fn draw_one(
     };
     let (bw, bh) = frame.size();
     let (bw, bh) = (bw as f32, bh as f32);
-    // Shrinking more than a 2× screen would: filtered like mipmaps.
-    let interpolation: D2D1_INTERPOLATION_MODE = if bw > fw * cx.scale * 2.0 {
+    // Use High-Quality Cubic whenever downscaling by more than 5% so dense typography and vector
+    // documents stay crisp; 1:1 physical-pixel bitmaps sample exact pixel centers cleanly.
+    let phys_w = fw * cx.scale;
+    let phys_h = fh * cx.scale;
+    let interpolation: D2D1_INTERPOLATION_MODE = if bw > phys_w * 1.05 || bh > phys_h * 1.05 {
         D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
     } else {
         D2D1_INTERPOLATION_MODE_LINEAR

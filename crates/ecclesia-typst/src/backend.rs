@@ -709,6 +709,78 @@ impl fmt::Debug for RgbaPageBuffer {
     }
 }
 
+/// High-resolution cropped horizontal band (`y0_pt..y1_pt`) of a single Typst page rasterized at
+/// exact 1:1 physical device pixels (`pixel_per_pt` up to `6.0` = `432 PPI`), overlaid over a
+/// compact full-page base image so `200%–300%` HiDPI zoom stays native-PDF sharp while keeping
+/// memory usage tiny.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPageBand {
+    /// 0-based page index in document order.
+    pub page_index: usize,
+    /// Band top edge in Typst points (`y0_pt * 100` integer hundredths for `Eq`).
+    pub y0_pt_x100: u32,
+    /// Band bottom edge in Typst points (`y1_pt * 100` integer hundredths for `Eq`).
+    pub y1_pt_x100: u32,
+    /// Rasterization scale bucket (`(pixel_per_pt * 100.0).round()`).
+    pub scale_bucket: u32,
+    /// Monotonic compile revision that produced this band.
+    pub render_rev: u64,
+    /// Straight-RGBA8 light-mode pixel buffer for `[y0_pt..y1_pt]`.
+    pub rgba_buffer: RgbaPageBuffer,
+    /// Optional worker-precomputed themed straight-RGBA8 pixel buffer for
+    /// `(effective_theme, preserve_images)`.
+    pub themed_rgba_buffer: Option<(PreviewBackgroundTheme, bool, RgbaPageBuffer)>,
+}
+
+impl RenderedPageBand {
+    /// Band top edge in Typst points (`pt`).
+    #[must_use]
+    pub fn y0_pt(&self) -> f32 {
+        self.y0_pt_x100 as f32 / 100.0
+    }
+
+    /// Band bottom edge in Typst points (`pt`).
+    #[must_use]
+    pub fn y1_pt(&self) -> f32 {
+        self.y1_pt_x100 as f32 / 100.0
+    }
+
+    /// Band height in Typst points (`pt`).
+    #[must_use]
+    pub fn height_pt(&self) -> f32 {
+        (self.y1_pt() - self.y0_pt()).max(0.01)
+    }
+
+    /// Returns `true` when this band already covers `[need_y0_pt..need_y1_pt]` at a scale within
+    /// `tolerance_bucket` of `target_scale_bucket`.
+    #[must_use]
+    pub fn covers(&self, need_y0_pt: f32, need_y1_pt: f32, target_scale_bucket: u32) -> bool {
+        let scale_ok = self.scale_bucket.abs_diff(target_scale_bucket) <= 12;
+        scale_ok && self.y0_pt() <= need_y0_pt + 2.0 && self.y1_pt() >= need_y1_pt - 2.0
+    }
+
+    /// Attaches a worker-precomputed themed straight-RGBA8 pixel buffer for
+    /// `(theme, preserve_images)`.
+    pub fn set_themed_rgba(
+        &mut self,
+        theme: PreviewBackgroundTheme,
+        preserve_images: bool,
+        buffer: RgbaPageBuffer,
+    ) {
+        self.themed_rgba_buffer = Some((theme, preserve_images, buffer));
+    }
+
+    /// Total RGBA pixel bytes currently resident in RAM for this band.
+    #[must_use]
+    pub fn rgba_memory_bytes(&self) -> usize {
+        self.rgba_buffer.pixels.len()
+            + self
+                .themed_rgba_buffer
+                .as_ref()
+                .map_or(0, |(_, _, b)| b.pixels.len())
+    }
+}
+
 /// One Typst page rendered for live preview (either zero-PNG in-memory straight RGBA8 pixels,
 /// disk-backed vector SVG/PNG files, or inline light/dark `data:` URIs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -746,6 +818,10 @@ pub struct RenderedTypstPage {
     /// zero UI-thread work and zero disk sidecars.
     #[serde(skip)]
     pub themed_rgba_buffer: Option<(PreviewBackgroundTheme, bool, RgbaPageBuffer)>,
+    /// Optional exact-1:1 physical-pixel viewport band overlaid on top of the compact base page
+    /// at high zoom (`200%–300%` HiDPI) for native-PDF sharpness with minimal RAM.
+    #[serde(skip)]
+    pub crisp_band: Option<RenderedPageBand>,
 }
 
 impl RenderedTypstPage {
@@ -773,6 +849,7 @@ impl RenderedTypstPage {
             dark_data_uri: String::new(),
             rgba_buffer: Some(rgba_buffer),
             themed_rgba_buffer: None,
+            crisp_band: None,
         }
     }
 
@@ -801,6 +878,7 @@ impl RenderedTypstPage {
             dark_data_uri: String::new(),
             rgba_buffer: None,
             themed_rgba_buffer: None,
+            crisp_band: None,
         }
     }
 
@@ -833,6 +911,7 @@ impl RenderedTypstPage {
             dark_data_uri: String::new(),
             rgba_buffer: None,
             themed_rgba_buffer: None,
+            crisp_band: None,
         }
     }
 
@@ -861,6 +940,7 @@ impl RenderedTypstPage {
             dark_data_uri: String::new(),
             rgba_buffer: None,
             themed_rgba_buffer: None,
+            crisp_band: None,
         }
     }
 
@@ -886,6 +966,37 @@ impl RenderedTypstPage {
         buffer: RgbaPageBuffer,
     ) {
         self.themed_rgba_buffer = Some((theme, preserve_images, buffer));
+    }
+
+    /// Drops resident in-memory RGBA pixel buffers (`rgba_buffer`, `themed_rgba_buffer`, and
+    /// `crisp_band`) for off-screen pages while preserving exact Typst point dimensions and
+    /// compile revision so the page stays a zero-RAM lazy placeholder until scrolled back into view.
+    pub fn evict_rgba_buffers(&mut self) {
+        if self.rgba_buffer.is_some()
+            || self.themed_rgba_buffer.is_some()
+            || self.crisp_band.is_some()
+        {
+            self.rgba_buffer = None;
+            self.themed_rgba_buffer = None;
+            self.crisp_band = None;
+            if self.svg_path.is_none() && self.data_uri.is_empty() {
+                self.png_bytes_len = 0;
+            }
+        }
+    }
+
+    /// Total in-memory RGBA pixel bytes currently retained by this page descriptor.
+    #[must_use]
+    pub fn rgba_memory_bytes(&self) -> usize {
+        self.rgba_buffer.as_ref().map_or(0, |b| b.pixels.len())
+            + self
+                .themed_rgba_buffer
+                .as_ref()
+                .map_or(0, |(_, _, b)| b.pixels.len())
+            + self
+                .crisp_band
+                .as_ref()
+                .map_or(0, RenderedPageBand::rgba_memory_bytes)
     }
 
     /// Returns `true` when this page is backed by a direct PNG file on disk (decoded directly by
@@ -1060,6 +1171,7 @@ pub(crate) fn build_rendered_page_fast(
         dark_data_uri,
         rgba_buffer: None,
         themed_rgba_buffer: None,
+        crisp_band: None,
     }
 }
 

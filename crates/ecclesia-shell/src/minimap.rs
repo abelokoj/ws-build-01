@@ -69,19 +69,47 @@ pub enum OverviewMarkKind {
 }
 
 impl OverviewMarkKind {
-    /// Returns the crisp semantic [`Hsla`] tick color for this marker category.
+    /// Returns the high-contrast static [`Hsla`] fallback tick color for this marker category.
     #[must_use]
     pub const fn color_hsla(self) -> Hsla {
         match self {
-            Self::GitAdded => rgb(0x22c55e).to_hsla(),
-            Self::GitModified => rgb(0x38bdf8).to_hsla(),
-            Self::GitDeleted => rgb(0xf43f5e).to_hsla(),
-            Self::DiagnosticError => rgb(0xef4444).to_hsla(),
-            Self::DiagnosticWarn => rgb(0xf59e0b).to_hsla(),
-            Self::SearchMatch => rgb(0xeab308).to_hsla(),
-            Self::TodoItem => rgb(0x06b6d4).to_hsla(),
-            Self::StyleToken => rgb(0xa855f7).to_hsla(),
+            Self::GitAdded => rgb(0x15803d).to_hsla(),
+            Self::GitModified => rgb(0x0369a1).to_hsla(),
+            Self::GitDeleted => rgb(0xbe123c).to_hsla(),
+            Self::DiagnosticError => rgb(0xb91c1c).to_hsla(),
+            Self::DiagnosticWarn => rgb(0xb45309).to_hsla(),
+            Self::SearchMatch => rgb(0xa16207).to_hsla(),
+            Self::TodoItem => rgb(0x0e7490).to_hsla(),
+            Self::StyleToken => rgb(0x7e22ce).to_hsla(),
         }
+    }
+
+    /// Returns the active-theme semantic [`Hsla`] tick color for this marker category so every
+    /// Overview Ruler mark maintains >= 3.0:1 contrast in Light, Dark, and High-Contrast modes.
+    #[must_use]
+    pub fn themed_color_hsla(self) -> Hsla {
+        let th = theme();
+        self.color_in_theme(&th)
+    }
+
+    #[must_use]
+    fn color_in_theme(self, th: &nsh_base::Theme) -> Hsla {
+        let adaptive = match self {
+            Self::GitAdded => th
+                .color("success")
+                .unwrap_or_else(|| self.color_hsla().into()),
+            Self::GitModified => th.color("info").unwrap_or_else(|| self.color_hsla().into()),
+            Self::GitDeleted | Self::DiagnosticError => th.destructive,
+            Self::DiagnosticWarn | Self::SearchMatch => th
+                .color("warning")
+                .unwrap_or_else(|| self.color_hsla().into()),
+            Self::TodoItem => th
+                .color("typst-accent")
+                .or_else(|| th.color("info"))
+                .unwrap_or_else(|| self.color_hsla().into()),
+            Self::StyleToken => th.primary,
+        };
+        color(adaptive)
     }
 
     /// Returns the vertical tick thickness (in points) for this marker category.
@@ -440,7 +468,7 @@ fn paint_minimap(snap: &MinimapSnapshot, widget_height: f32) -> Painter {
             let y = line_to_y(mark.line_0 as usize, snap.total_lines, h)
                 .clamp(0.0, (h - tick_h).max(0.0));
             if last_kind != Some(mark.kind) {
-                painter = painter.fill_color(mark.kind.color_hsla());
+                painter = painter.fill_color(mark.kind.color_in_theme(&th));
                 last_kind = Some(mark.kind);
             }
             painter = painter.fill_rect(
@@ -576,6 +604,7 @@ pub(crate) fn minimap_view(
                     nsh_base::menu_item()
                         .on_select(on_hide_codemap)
                         .accessibility_label("Hide Code Map")
+                        .cursor(Cursor::Pointer)
                         .flex_row()
                         .items_center()
                         .gap_3()

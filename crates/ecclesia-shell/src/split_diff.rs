@@ -9,7 +9,8 @@
 #![forbid(unsafe_code)]
 
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button_with_tooltip, bar_tooltip, close_action_button, keycap, pill_badge,
+    ButtonVariant, action_button_with_tooltip, action_button_with_tooltip_disabled, bar_tooltip,
+    close_action_button, keycap, pill_badge,
 };
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
@@ -388,6 +389,7 @@ pub(crate) fn split_diff_modal_view(
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
+                .shadow_lg()
                 .flex_col()
                 .overflow_hidden()
                 // 1. Header Bar: Title + Source Mode Pills + Summary Badge + Close
@@ -422,7 +424,7 @@ pub(crate) fn split_diff_modal_view(
                     move || state.with(|s| s.source == SplitDiffSource::OtherTab),
                     move || other_tab_selector_bar(state, on_action),
                 ))
-                // 3. Action Toolbar Row: Hunk Navigation + Swap + Restore Left -> Buffer
+                // 3. Action Toolbar Row: Hunk Navigation + Swap + Restore Left to Buffer
                 .child(
                     view()
                         .px(px(14.0))
@@ -433,16 +435,18 @@ pub(crate) fn split_diff_modal_view(
                         .bg(move || theme().card)
                         .border_b_1()
                         .border_color(move || theme().border)
-                        .child(action_button_with_tooltip(
+                        .child(action_button_with_tooltip_disabled(
                             "Prev Hunk",
                             "Jump to previous diff hunk",
                             ButtonVariant::Secondary,
+                            move || state.with(|s| s.doc.hunk_row_indices.is_empty()),
                             move || on_action(SplitDiffAction::PrevHunk),
                         ))
-                        .child(action_button_with_tooltip(
+                        .child(action_button_with_tooltip_disabled(
                             "Next Hunk",
                             "Jump to next diff hunk",
                             ButtonVariant::Secondary,
+                            move || state.with(|s| s.doc.hunk_row_indices.is_empty()),
                             move || on_action(SplitDiffAction::NextHunk),
                         ))
                         .child(pill_badge(move || {
@@ -463,10 +467,11 @@ pub(crate) fn split_diff_modal_view(
                             ButtonVariant::Secondary,
                             move || on_action(SplitDiffAction::SwapSides),
                         ))
-                        .child(action_button_with_tooltip(
-                            "Restore Left -> Buffer",
+                        .child(action_button_with_tooltip_disabled(
+                            "Restore Left to Buffer",
                             "Replace the right-side editor buffer with the left-side baseline text",
                             ButtonVariant::Primary,
+                            move || state.with(|s| s.doc.hunk_row_indices.is_empty()),
                             move || on_action(SplitDiffAction::ApplyLeftToRight),
                         )),
                 )
@@ -502,6 +507,7 @@ pub(crate) fn split_diff_modal_view(
                                         })
                                     })
                                     .text_xs()
+                                    .number_of_lines(1)
                                     .font_family(DEFAULT_CODE_FONT_STACK)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || theme().foreground),
@@ -529,6 +535,7 @@ pub(crate) fn split_diff_modal_view(
                                         })
                                     })
                                     .text_xs()
+                                    .number_of_lines(1)
                                     .font_family(DEFAULT_CODE_FONT_STACK)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || theme().foreground),
@@ -633,11 +640,15 @@ fn split_source_pills(
 ) -> impl IntoElement {
     let mut row = view().flex_row().items_center().gap_1();
     for source in SplitDiffSource::ALL {
+        let hovered = signal(false);
+        let is_active = move || state.with(|s| s.source == source);
         row = row.child(
             button()
                 .accessibility_label(source.label())
                 .tooltip(bar_tooltip(source.label()))
-                .selected(move || state.with(|s| s.source == source))
+                .selected(is_active)
+                .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                 .on_press(move || on_action(SplitDiffAction::SelectSource(source)))
                 .cursor(Cursor::Pointer)
                 .h(px(26.0))
@@ -645,21 +656,30 @@ fn split_source_pills(
                 .rounded(move || theme().radius * 0.7)
                 .border_1()
                 .border_color(move || {
-                    if state.with(|s| s.source == source) {
+                    if is_active() {
                         theme().primary
                     } else {
                         theme().border
                     }
                 })
                 .bg(move || {
-                    if state.with(|s| s.source == source) {
+                    if is_active() {
                         theme().primary
                     } else {
                         theme().secondary
                     }
                 })
-                .hover(|s| s.bg(move || theme().accent))
-                .active(|s| s.opacity(0.85))
+                .hover(move |s| {
+                    s.bg(move || {
+                        if is_active() {
+                            theme().primary.opacity(0.88)
+                        } else {
+                            theme().accent
+                        }
+                    })
+                })
+                .active(|s| s.opacity(0.84))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .items_center()
                 .justify_center()
                 .child(
@@ -667,8 +687,10 @@ fn split_source_pills(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
-                            if state.with(|s| s.source == source) {
+                            if is_active() {
                                 theme().primary_foreground
+                            } else if hovered.get() {
+                                theme().accent_foreground
                             } else {
                                 theme().secondary_foreground
                             }
@@ -746,9 +768,13 @@ fn other_tab_selector_bar(
             |(tab_id, title)| format!("{tab_id}:{title}"),
             move |item_sig, _| {
                 let (tab_id, title) = item_sig.get_untracked();
+                let hovered = signal(false);
+                let is_active = move || state.with(|s| s.selected_other_tab == Some(tab_id));
                 button()
                     .accessibility_label(format!("Compare with tab {title}"))
-                    .selected(move || state.with(|s| s.selected_other_tab == Some(tab_id)))
+                    .selected(is_active)
+                    .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                    .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                     .on_press(move || on_action(SplitDiffAction::SelectOtherTab(tab_id)))
                     .cursor(Cursor::Pointer)
                     .h(px(24.0))
@@ -756,20 +782,30 @@ fn other_tab_selector_bar(
                     .rounded(px(5.0))
                     .border_1()
                     .border_color(move || {
-                        if state.with(|s| s.selected_other_tab == Some(tab_id)) {
+                        if is_active() {
                             theme().primary
                         } else {
                             theme().border
                         }
                     })
                     .bg(move || {
-                        if state.with(|s| s.selected_other_tab == Some(tab_id)) {
+                        if is_active() {
                             theme().primary
                         } else {
                             theme().card
                         }
                     })
-                    .hover(|s| s.bg(move || theme().accent))
+                    .hover(move |s| {
+                        s.bg(move || {
+                            if is_active() {
+                                theme().primary.opacity(0.88)
+                            } else {
+                                theme().accent
+                            }
+                        })
+                    })
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .items_center()
                     .justify_center()
                     .child(
@@ -777,8 +813,10 @@ fn other_tab_selector_bar(
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || {
-                                if state.with(|s| s.selected_other_tab == Some(tab_id)) {
+                                if is_active() {
                                     theme().primary_foreground
+                                } else if hovered.get() {
+                                    theme().accent_foreground
                                 } else {
                                     theme().foreground
                                 }

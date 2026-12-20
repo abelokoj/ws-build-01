@@ -6,11 +6,11 @@
 use std::sync::OnceLock;
 
 use ecclesia_search::{Base64Variant, base64_encode};
-use ecclesia_ui::controls::{bar_tooltip, close_hover_fg, close_x_button};
+use ecclesia_ui::controls::{ButtonVariant, action_button, bar_tooltip, close_x_button};
 use ecclesia_ui::icons::{Icon, icon_view_tinted};
 use nsh_base::{MenuItemElement, button, context_menu, input, menu_item, theme, toggle};
 use nsh_core::EllipsizeMode;
-use nsh_core::element::{AdaptiveColor, ClaimRequest, TouchClaim};
+use nsh_core::element::{AdaptiveColor, BorderCurve, ClaimRequest, TouchClaim};
 use nsh_core::prelude::*;
 
 use crate::workbench::{StackColor, WorkbenchState, Workspace, WorkspaceId};
@@ -346,6 +346,7 @@ fn switcher_dropdown_overlay(
                             .items_center()
                             .justify_center()
                             .hover(|s| s.bg(move || theme().accent))
+                            .active(|s| s.opacity(0.84))
                             .focus_visible(|s| {
                                 s.outline(px(2.0)).outline_color(move || theme().ring)
                             })
@@ -596,6 +597,7 @@ fn workspace_dropdown_row(
         .accessibility_label(move || {
             Some(SharedString::from(format!("{}, {}", name(), subtitle())))
         })
+        .selected(is_active)
         .on_press(move || {
             on_close();
             on_switch_workspace(ws_id);
@@ -603,12 +605,16 @@ fn workspace_dropdown_row(
         .cursor(Cursor::Pointer)
         .flex_1()
         .min_w(px(0.0))
+        .rounded(px(7.0))
+        .border_curve(BorderCurve::Continuous)
         .flex_row()
         .items_center()
         .gap(px(12.0))
         .py(px(6.0))
         .pl(px(8.0))
         .pr(px(4.0))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             view()
                 .w(px(28.0))
@@ -702,6 +708,7 @@ fn ws_menu_item(
     menu_item()
         .on_select(select)
         .accessibility_label(label)
+        .cursor(Cursor::Pointer)
         .flex_row()
         .items_center()
         .min_h(px(32.0))
@@ -907,7 +914,9 @@ fn delete_workspace_overlay(
     });
 
     let heading_text = format!("Delete Workspace \"{name}\"?");
-    let hint_text = if count == 1 {
+    let hint_text = if count == 0 {
+        "This workspace has no open tabs.".to_owned()
+    } else if count == 1 {
         format!(
             "Should its 1 tab move to \"{neighbour}\", or close and move to Recently Closed Trash?"
         )
@@ -917,9 +926,56 @@ fn delete_workspace_overlay(
         )
     };
 
+    let actions_row = if count == 0 {
+        view()
+            .flex_row()
+            .gap_2()
+            .justify_end()
+            .child(dialog_button(
+                "Cancel",
+                DialogButtonTone::Secondary,
+                on_close,
+            ))
+            .child(dialog_button(
+                "Delete Workspace",
+                DialogButtonTone::Destructive,
+                move || {
+                    on_close();
+                    on_delete_workspace(ws_id, false);
+                },
+            ))
+    } else {
+        view()
+            .flex_row()
+            .gap_2()
+            .justify_end()
+            .child(dialog_button(
+                "Cancel",
+                DialogButtonTone::Secondary,
+                on_close,
+            ))
+            .child(dialog_button(
+                "Move Tabs",
+                DialogButtonTone::Secondary,
+                move || {
+                    on_close();
+                    on_delete_workspace(ws_id, true);
+                },
+            ))
+            .child(dialog_button(
+                "Close Tabs",
+                DialogButtonTone::Destructive,
+                move || {
+                    on_close();
+                    on_delete_workspace(ws_id, false);
+                },
+            ))
+    };
+
     let card = view()
         .w(px(410.0))
         .rounded(px(12.0))
+        .border_curve(BorderCurve::Continuous)
         .bg(move || theme().popover)
         .border_1()
         .border_color(move || theme().border)
@@ -938,33 +994,7 @@ fn delete_workspace_overlay(
                 .text_size(px(13.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .justify_end()
-                .child(dialog_button(
-                    "Cancel",
-                    DialogButtonTone::Secondary,
-                    on_close,
-                ))
-                .child(dialog_button(
-                    "Move Tabs",
-                    DialogButtonTone::Secondary,
-                    move || {
-                        on_close();
-                        on_delete_workspace(ws_id, true);
-                    },
-                ))
-                .child(dialog_button(
-                    "Close Tabs",
-                    DialogButtonTone::Destructive,
-                    move || {
-                        on_close();
-                        on_delete_workspace(ws_id, false);
-                    },
-                )),
-        );
+        .child(actions_row);
 
     view()
         .absolute()
@@ -1015,6 +1045,11 @@ fn color_swatch_toggle(
         .bg(fill)
         .border_2()
         .border_color(move || theme().popover)
+        .hover(|s| {
+            s.opacity(0.88)
+                .border_color(move || theme().foreground.opacity(0.65))
+        })
+        .active(|s| s.opacity(0.80))
         .pressed_style(|s| s.border_color(move || theme().foreground))
         .focus_visible(|s| s.border_color(move || theme().ring))
 }
@@ -1024,46 +1059,12 @@ fn dialog_button(
     tone: DialogButtonTone,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let base = button()
-        .accessibility_label(label)
-        .on_press(on_press)
-        .cursor(Cursor::Pointer)
-        .h(px(30.0))
-        .px(px(12.0))
-        .rounded(px(7.0))
-        .items_center()
-        .justify_center()
-        .active(|s| s.opacity(0.84))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring));
-
-    match tone {
-        DialogButtonTone::Primary => base.bg(move || theme().primary).child(
-            text(label)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().primary_foreground),
-        ),
-        DialogButtonTone::Secondary => base
-            .bg(move || theme().secondary)
-            .border_1()
-            .border_color(move || theme().border)
-            .hover(|s| s.bg(move || theme().accent))
-            .child(
-                text(label)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().secondary_foreground),
-            ),
-        DialogButtonTone::Destructive => base
-            .bg(move || theme().destructive)
-            .hover(|s| s.opacity(0.92))
-            .child(
-                text(label)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(close_hover_fg),
-            ),
-    }
+    let variant = match tone {
+        DialogButtonTone::Primary => ButtonVariant::Primary,
+        DialogButtonTone::Secondary => ButtonVariant::Secondary,
+        DialogButtonTone::Destructive => ButtonVariant::Danger,
+    };
+    action_button(label, variant, on_press)
 }
 
 #[cfg(test)]

@@ -7,10 +7,12 @@
 #![forbid(unsafe_code)]
 
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button_with_tooltip, bar_tooltip, close_x_button,
+    ButtonVariant, action_button_with_tooltip_disabled, bar_tooltip, close_x_button,
 };
+use ecclesia_ui::icons::{Icon, icon_view_tinted};
 use nsh_base::editor::{EditorSearch, EditorSearchResult};
 use nsh_base::{button, input, theme};
+use nsh_core::element::BorderCurve;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
@@ -34,7 +36,7 @@ pub struct EditorFindBarState {
     pub whole_word: bool,
     /// Interpret `query` as a Rust regular expression (`.*`).
     pub regex: bool,
-    /// Restrict search to the active editor selection (`≡`).
+    /// Restrict search to the active editor selection.
     pub in_selection: bool,
     /// Preserve letter casing when replacing (`AB`).
     pub preserve_case: bool,
@@ -110,14 +112,16 @@ impl EditorFindBarState {
         let suffix = if self.result_count >= 10_000 { "+" } else { "" };
         if let Some(cur) = self.result_current {
             format!("{} of {}{suffix}", cur.saturating_add(1), self.result_count)
+        } else if self.result_count == 1 {
+            "1 match".to_owned()
         } else {
-            format!("{} match(es){suffix}", self.result_count)
+            format!("{} matches{suffix}", self.result_count)
         }
     }
 }
 
 /// Extracts a clean auto-seed query from an editor selection (single-line, trimmed of trailing
-/// newlines, bounded at 200 bytes — matching VS Code / Zed `Ctrl+F` behavior).
+/// newlines, bounded at 200 bytes, matching VS Code / Zed `Ctrl+F` behavior).
 #[must_use]
 pub fn seed_query_from_selection(selection: &str) -> Option<String> {
     if selection.is_empty() || selection.len() > MAX_AUTO_SEED_BYTES {
@@ -166,15 +170,18 @@ pub fn apply_preserve_case(matched: &str, replacement: &str) -> String {
     replacement.to_owned()
 }
 
-/// Compact toggle pill (`Aa`, `ab`, `.*`, `≡`, `AB`) rendered inside the Find & Replace bar.
+/// Compact toggle pill (`Aa`, `ab`, `.*`, `AB`) rendered inside the Find & Replace bar.
 fn find_option_pill(
     label: &'static str,
     tooltip_text: &'static str,
     active: impl Fn() -> bool + Copy + 'static,
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let hovered = signal(false);
     button()
         .on_press(on_toggle)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .accessibility_label(tooltip_text)
         .tooltip(bar_tooltip(tooltip_text))
         .cursor(Cursor::Pointer)
@@ -183,6 +190,7 @@ fn find_option_pill(
         .min_w(px(26.0))
         .px(px(5.0))
         .rounded(px(4.0))
+        .border_curve(BorderCurve::Continuous)
         .items_center()
         .justify_center()
         .border_1()
@@ -200,7 +208,16 @@ fn find_option_pill(
                 theme().secondary
             }
         })
-        .hover(|s| s.bg(move || theme().accent))
+        .hover(move |s| {
+            s.bg(move || {
+                if active() {
+                    theme().primary.opacity(0.88)
+                } else {
+                    theme().accent
+                }
+            })
+        })
+        .active(|s| s.opacity(0.82))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
@@ -209,6 +226,8 @@ fn find_option_pill(
                 .text_color(move || {
                     if active() {
                         theme().primary_foreground
+                    } else if hovered.get() {
+                        theme().accent_foreground
                     } else {
                         theme().secondary_foreground
                     }
@@ -216,13 +235,117 @@ fn find_option_pill(
         )
 }
 
-/// Compact navigation button (`↑` Prev / `↓` Next) inside the Find bar.
-fn find_nav_button(
-    glyph: &'static str,
+/// Compact vector-icon toggle pill (e.g. Find in Selection) rendered inside the Find bar.
+fn find_icon_option_pill(
+    icon: Icon,
     tooltip_text: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_toggle: impl Fn() + 'static,
+) -> impl IntoElement {
+    let hovered = signal(false);
+    button()
+        .on_press(on_toggle)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .accessibility_label(tooltip_text)
+        .tooltip(bar_tooltip(tooltip_text))
+        .cursor(Cursor::Pointer)
+        .selected(active)
+        .h(px(24.0))
+        .min_w(px(26.0))
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .border_curve(BorderCurve::Continuous)
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(move || {
+            if active() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if active() {
+                theme().primary
+            } else {
+                theme().secondary
+            }
+        })
+        .hover(move |s| {
+            s.bg(move || {
+                if active() {
+                    theme().primary.opacity(0.88)
+                } else {
+                    theme().accent
+                }
+            })
+        })
+        .active(|s| s.opacity(0.82))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(icon_view_tinted(icon, 13.0, move || {
+            if active() {
+                theme().primary_foreground
+            } else if hovered.get() {
+                theme().accent_foreground
+            } else {
+                theme().secondary_foreground
+            }
+        }))
+}
+
+/// Compact Select All Matches action pill with reactive disabled styling.
+fn find_select_all_button(
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let hovered = signal(false);
+    button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .accessibility_label("Select All Matches (Alt+Enter)")
+        .tooltip(bar_tooltip("Select All Matches (Alt+Enter)"))
+        .cursor(Cursor::Pointer)
+        .h(px(24.0))
+        .min_w(px(26.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .border_curve(BorderCurve::Continuous)
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().secondary)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.82))
+        .disabled_style(|s| s.opacity(0.45))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            text("All")
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if hovered.get() {
+                        theme().accent_foreground
+                    } else {
+                        theme().secondary_foreground
+                    }
+                }),
+        )
+}
+
+/// Compact navigation button (Prev / Next) inside the Find bar.
+fn find_nav_button(
+    icon: Icon,
+    tooltip_text: &'static str,
+    disabled: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
+        .disabled(disabled)
         .on_press(on_press)
         .accessibility_label(tooltip_text)
         .tooltip(bar_tooltip(tooltip_text))
@@ -230,17 +353,14 @@ fn find_nav_button(
         .w(px(24.0))
         .h(px(24.0))
         .rounded(px(4.0))
+        .border_curve(BorderCurve::Continuous)
         .items_center()
         .justify_center()
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.84))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(
-            text(glyph)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
+        .child(icon_view_tinted(icon, 13.5, move || theme().foreground))
 }
 
 /// Renders the floating top-right inline **Find & Replace** bar inside the editor canvas.
@@ -278,254 +398,289 @@ pub fn editor_find_bar_view(
         on_replace_all();
     });
 
+    let no_matches = move || {
+        state.with(|s| s.query.is_empty() || s.result_count == 0 || s.result_error.is_some())
+    };
+
     view()
-        .test_id("editor-find-bar")
         .absolute()
         .top(px(8.0))
+        .left(px(8.0))
         .right(px(22.0))
-        .w(px(486.0))
-        .max_w(px(540.0))
-        .p(px(8.0))
-        .gap(px(6.0))
-        .rounded(px(10.0))
-        .bg(move || theme().popover)
-        .border_1()
-        .border_color(move || theme().border)
-        .flex_col()
-        // Row 1: Replace Toggle + Find Input + Options (Aa, ab, .*, ≡) + Counter + Prev/Next/All + Close
+        .pointer_events(PointerEvents::BoxNone)
+        .flex_row()
+        .justify_end()
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .child(
-                    button()
-                        .test_id("editor-find-toggle-replace")
-                        .on_press(move || {
-                            state.update(|s| {
-                                s.replace_expanded = !s.replace_expanded;
-                            });
-                        })
-                        .accessibility_label("Toggle Replace")
-                        .tooltip(bar_tooltip("Toggle Replace (Ctrl+H)"))
-                        .cursor(Cursor::Pointer)
-                        .w(px(22.0))
-                        .h(px(26.0))
-                        .rounded(px(4.0))
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(move || theme().accent))
-                        .child(
-                            text(move || {
-                                if state.with(|s| s.replace_expanded) {
-                                    "▾"
-                                } else {
-                                    "▸"
-                                }
-                            })
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
-                        ),
-                )
-                // Visible bordered Find Input Box
+                .test_id("editor-find-bar")
+                .pointer_events(PointerEvents::Auto)
+                .flex_1()
+                .min_w(px(0.0))
+                .max_w(px(486.0))
+                .p(px(8.0))
+                .gap(px(6.0))
+                .rounded(px(10.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_md()
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .flex_col()
+                // Row 1: Replace Toggle + Find Input + Options (Aa, ab, .*, selection) + Counter + Prev/Next/All + Close
                 .child(
                     view()
-                        .flex_1()
-                        .min_w(px(120.0))
-                        .h(px(28.0))
-                        .px(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(move || theme().background)
-                        .border_1()
-                        .border_color(move || {
-                            if state.with(|s| s.result_error.is_some()) {
-                                theme().destructive
-                            } else {
-                                theme().input
-                            }
-                        })
-                        .focus_within(|s| s.border_color(move || theme().primary))
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(2.0))
-                        .child(each(
-                            move || vec![state.with(|s| s.focus_find_nonce)],
-                            |n| *n,
-                            move |_, _| {
-                                input()
-                                    .test_id("editor-find-input")
-                                    .value(move || state.with(|s| s.query.clone()))
-                                    .on_change(move |val: &str| {
-                                        state.update(|s| {
-                                            if s.query != val {
-                                                s.query = val.to_owned();
-                                            }
-                                        });
+                        .gap(px(5.0))
+                        .child(
+                            button()
+                                .test_id("editor-find-toggle-replace")
+                                .on_press(move || {
+                                    state.update(|s| {
+                                        s.replace_expanded = !s.replace_expanded;
+                                    });
+                                })
+                                .accessibility_label("Toggle Replace")
+                                .tooltip(bar_tooltip("Toggle Replace (Ctrl+H)"))
+                                .expanded(move || Some(state.with(|s| s.replace_expanded)))
+                                .cursor(Cursor::Pointer)
+                                .w(px(22.0))
+                                .h(px(26.0))
+                                .rounded(px(4.0))
+                                .border_curve(BorderCurve::Continuous)
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(move || theme().accent))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
+                                .child(dynamic(move || {
+                                    let icon = if state.with(|s| s.replace_expanded) {
+                                        Icon::ChevronDown
+                                    } else {
+                                        Icon::ChevronRight
+                                    };
+                                    icon_view_tinted(icon, 13.0, move || theme().muted_foreground)
+                                        .into_element()
+                                })),
+                        )
+                        // Visible bordered Find Input Box
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(120.0))
+                                .h(px(28.0))
+                                .px(px(6.0))
+                                .rounded(px(6.0))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(move || theme().background)
+                                .border_1()
+                                .border_color(move || {
+                                    if state.with(|s| s.result_error.is_some()) {
+                                        theme().destructive
+                                    } else {
+                                        theme().input
+                                    }
+                                })
+                                .focus_within(|s| s.border_color(move || theme().primary))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(each(
+                                    move || vec![state.with(|s| s.focus_find_nonce)],
+                                    |n| *n,
+                                    move |_, _| {
+                                        input()
+                                            .test_id("editor-find-input")
+                                            .label("Find")
+                                            .value(move || state.with(|s| s.query.clone()))
+                                            .on_change(move |val: &str| {
+                                                state.update(|s| {
+                                                    if s.query != val {
+                                                        s.query = val.to_owned();
+                                                    }
+                                                });
+                                            })
+                                            .on_submit(move |_: &str| on_find_next())
+                                            .placeholder("Find")
+                                            .placeholder_color(|| color(theme().muted_foreground))
+                                            .caret_color(|| color(theme().primary))
+                                            .auto_focus(true)
+                                            .flex_1()
+                                            .min_w(px(52.0))
+                                            .h(px(26.0))
+                                            .px(px(2.0))
+                                            .text_xs()
+                                            .text_color(move || theme().foreground)
+                                    },
+                                ))
+                                .child(find_option_pill(
+                                    "Aa",
+                                    "Match Case",
+                                    move || state.with(|s| s.case_sensitive),
+                                    move || state.update(|s| s.case_sensitive = !s.case_sensitive),
+                                ))
+                                .child(find_option_pill(
+                                    "ab",
+                                    "Match Whole Word",
+                                    move || state.with(|s| s.whole_word),
+                                    move || state.update(|s| s.whole_word = !s.whole_word),
+                                ))
+                                .child(find_option_pill(
+                                    ".*",
+                                    "Use Regular Expression",
+                                    move || state.with(|s| s.regex),
+                                    move || state.update(|s| s.regex = !s.regex),
+                                ))
+                                .child(find_icon_option_pill(
+                                    Icon::AlignJustify,
+                                    "Find in Selection",
+                                    move || state.with(|s| s.in_selection),
+                                    move || state.update(|s| s.in_selection = !s.in_selection),
+                                )),
+                        )
+                        // Match Count / Error Status Badge
+                        .child(
+                            text(move || state.with(EditorFindBarState::match_counter_label))
+                                .test_id("editor-find-count")
+                                .min_w(px(58.0))
+                                .tabular_nums()
+                                .text_size(px(11.0))
+                                .text_color(move || {
+                                    state.with(|s| {
+                                        if s.result_error.is_some()
+                                            || (!s.query.is_empty() && s.result_count == 0)
+                                        {
+                                            theme().destructive
+                                        } else {
+                                            theme().muted_foreground
+                                        }
                                     })
-                                    .on_submit(move |_: &str| on_find_next())
-                                    .placeholder("Find")
-                                    .placeholder_color(|| color(theme().muted_foreground))
-                                    .caret_color(|| color(theme().primary))
-                                    .auto_focus(true)
-                                    .flex_1()
-                                    .min_w(px(60.0))
-                                    .h(px(26.0))
-                                    .px(px(2.0))
-                                    .text_xs()
-                                    .text_color(move || theme().foreground)
-                            },
+                                }),
+                        )
+                        .child(find_nav_button(
+                            Icon::ArrowUp,
+                            "Previous Match (Shift+F3 / Shift+Enter)",
+                            no_matches,
+                            on_find_prev,
                         ))
-                        .child(find_option_pill(
-                            "Aa",
-                            "Match Case",
-                            move || state.with(|s| s.case_sensitive),
-                            move || state.update(|s| s.case_sensitive = !s.case_sensitive),
+                        .child(find_nav_button(
+                            Icon::ArrowDown,
+                            "Next Match (F3 / Enter)",
+                            no_matches,
+                            on_find_next,
                         ))
-                        .child(find_option_pill(
-                            "ab",
-                            "Match Whole Word",
-                            move || state.with(|s| s.whole_word),
-                            move || state.update(|s| s.whole_word = !s.whole_word),
-                        ))
-                        .child(find_option_pill(
-                            ".*",
-                            "Use Regular Expression",
-                            move || state.with(|s| s.regex),
-                            move || state.update(|s| s.regex = !s.regex),
-                        ))
-                        .child(find_option_pill(
-                            "≡",
-                            "Find in Selection",
-                            move || state.with(|s| s.in_selection),
-                            move || state.update(|s| s.in_selection = !s.in_selection),
+                        .child(find_select_all_button(no_matches, on_select_all_matches))
+                        .child(close_x_button(
+                            "Close Find (Esc)",
+                            24.0,
+                            12.0,
+                            4.0,
+                            on_close,
                         )),
                 )
-                // Match Count / Error Status Badge
-                .child(
-                    text(move || state.with(EditorFindBarState::match_counter_label))
-                        .test_id("editor-find-count")
-                        .min_w(px(58.0))
-                        .text_size(px(11.0))
-                        .text_color(move || {
-                            state.with(|s| {
-                                if s.result_error.is_some()
-                                    || (!s.query.is_empty() && s.result_count == 0)
-                                {
-                                    theme().destructive
-                                } else {
-                                    theme().muted_foreground
-                                }
-                            })
-                        }),
-                )
-                .child(find_nav_button(
-                    "↑",
-                    "Previous Match (Shift+F3 / Shift+Enter)",
-                    on_find_prev,
+                // Optional Regex Error Hint
+                .child(when(
+                    move || state.with(|s| s.result_error.is_some()),
+                    move || {
+                        text(move || state.with(|s| s.result_error.clone().unwrap_or_default()))
+                            .px(px(28.0))
+                            .text_size(px(10.5))
+                            .text_color(move || theme().destructive)
+                    },
                 ))
-                .child(find_nav_button(
-                    "↓",
-                    "Next Match (F3 / Enter)",
-                    on_find_next,
-                ))
-                .child(find_option_pill(
-                    "All",
-                    "Select All Matches (Alt+Enter)",
-                    || false,
-                    on_select_all_matches,
-                ))
-                .child(close_x_button(
-                    "Close Find (Esc)",
-                    24.0,
-                    12.0,
-                    4.0,
-                    on_close,
+                // Row 2: Replace Input + Preserve Case (`AB`) + Replace + Replace All
+                .child(when(
+                    move || state.with(|s| s.replace_expanded),
+                    move || {
+                        view()
+                            .test_id("editor-replace-row")
+                            .w_full()
+                            .min_w(px(0.0))
+                            .pl(px(27.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(120.0))
+                                    .h(px(28.0))
+                                    .px(px(6.0))
+                                    .rounded(px(6.0))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || theme().background)
+                                    .border_1()
+                                    .border_color(move || theme().input)
+                                    .focus_within(|s| s.border_color(move || theme().primary))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(each(
+                                        move || vec![state.with(|s| s.focus_replace_nonce)],
+                                        |n| *n,
+                                        move |_, _| {
+                                            let focus_rep =
+                                                state.with_untracked(|s| s.focus_replace_nonce > 0);
+                                            input()
+                                                .test_id("editor-replace-input")
+                                                .label("Replace")
+                                                .value(move || {
+                                                    state.with(|s| s.replace_text.clone())
+                                                })
+                                                .on_change(move |val: &str| {
+                                                    state.update(|s| {
+                                                        if s.replace_text != val {
+                                                            s.replace_text = val.to_owned();
+                                                        }
+                                                    });
+                                                })
+                                                .on_submit(move |_: &str| on_replace_one())
+                                                .placeholder("Replace")
+                                                .placeholder_color(|| {
+                                                    color(theme().muted_foreground)
+                                                })
+                                                .caret_color(|| color(theme().primary))
+                                                .auto_focus(focus_rep)
+                                                .flex_1()
+                                                .min_w(px(52.0))
+                                                .h(px(26.0))
+                                                .px(px(2.0))
+                                                .text_xs()
+                                                .text_color(move || theme().foreground)
+                                        },
+                                    ))
+                                    .child(find_option_pill(
+                                        "AB",
+                                        "Preserve Case",
+                                        move || state.with(|s| s.preserve_case),
+                                        move || {
+                                            state.update(|s| s.preserve_case = !s.preserve_case)
+                                        },
+                                    )),
+                            )
+                            .child(action_button_with_tooltip_disabled(
+                                "Replace",
+                                "Replace Current Match (Enter)",
+                                ButtonVariant::Secondary,
+                                no_matches,
+                                on_replace_one,
+                            ))
+                            .child(action_button_with_tooltip_disabled(
+                                "Replace All",
+                                "Replace All Matches (Ctrl+Alt+Enter)",
+                                ButtonVariant::Primary,
+                                no_matches,
+                                on_replace_all,
+                            ))
+                    },
                 )),
         )
-        // Optional Regex Error Hint
-        .child(when(
-            move || state.with(|s| s.result_error.is_some()),
-            move || {
-                text(move || state.with(|s| s.result_error.clone().unwrap_or_default()))
-                    .px(px(28.0))
-                    .text_size(px(10.5))
-                    .text_color(move || theme().destructive)
-            },
-        ))
-        // Row 2: Replace Input + Preserve Case (`AB`) + Replace + Replace All
-        .child(when(
-            move || state.with(|s| s.replace_expanded),
-            move || {
-                view()
-                    .test_id("editor-replace-row")
-                    .pl(px(27.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(120.0))
-                            .h(px(28.0))
-                            .px(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(move || theme().background)
-                            .border_1()
-                            .border_color(move || theme().input)
-                            .focus_within(|s| s.border_color(move || theme().primary))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(each(
-                                move || vec![state.with(|s| s.focus_replace_nonce)],
-                                |n| *n,
-                                move |_, _| {
-                                    let focus_rep =
-                                        state.with_untracked(|s| s.focus_replace_nonce > 0);
-                                    input()
-                                        .test_id("editor-replace-input")
-                                        .value(move || state.with(|s| s.replace_text.clone()))
-                                        .on_change(move |val: &str| {
-                                            state.update(|s| {
-                                                if s.replace_text != val {
-                                                    s.replace_text = val.to_owned();
-                                                }
-                                            });
-                                        })
-                                        .on_submit(move |_: &str| on_replace_one())
-                                        .placeholder("Replace")
-                                        .placeholder_color(|| color(theme().muted_foreground))
-                                        .caret_color(|| color(theme().primary))
-                                        .auto_focus(focus_rep)
-                                        .flex_1()
-                                        .min_w(px(60.0))
-                                        .h(px(26.0))
-                                        .px(px(2.0))
-                                        .text_xs()
-                                        .text_color(move || theme().foreground)
-                                },
-                            ))
-                            .child(find_option_pill(
-                                "AB",
-                                "Preserve Case",
-                                move || state.with(|s| s.preserve_case),
-                                move || state.update(|s| s.preserve_case = !s.preserve_case),
-                            )),
-                    )
-                    .child(action_button_with_tooltip(
-                        "Replace",
-                        "Replace Current Match (Enter)",
-                        ButtonVariant::Secondary,
-                        on_replace_one,
-                    ))
-                    .child(action_button_with_tooltip(
-                        "Replace All",
-                        "Replace All Matches (Ctrl+Alt+Enter)",
-                        ButtonVariant::Primary,
-                        on_replace_all,
-                    ))
-            },
-        ))
 }
 
 #[cfg(test)]
@@ -549,6 +704,14 @@ mod tests {
         st.result_count = 3;
         st.result_current = Some(0);
         assert_eq!(st.match_counter_label(), "1 of 3");
+
+        st.result_count = 1;
+        st.result_current = None;
+        assert_eq!(st.match_counter_label(), "1 match");
+
+        st.result_count = 4;
+        st.result_current = None;
+        assert_eq!(st.match_counter_label(), "4 matches");
 
         st.result_count = 0;
         st.result_current = None;

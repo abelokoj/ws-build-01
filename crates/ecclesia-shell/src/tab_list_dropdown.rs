@@ -531,7 +531,8 @@ fn collect_closed_entries(wb: &WorkbenchState, query: &str) -> Vec<TabEntry> {
             }
             ClosedItem::Stack { stack, tabs } => {
                 let ws_name = workspace_name_for(wb, stack.workspace_id);
-                let title = format!("Stack: {} ({} tabs)", stack.name, tabs.len());
+                let tab_word = if tabs.len() == 1 { "tab" } else { "tabs" };
+                let title = format!("Stack: {} ({} {tab_word})", stack.name, tabs.len());
                 let mut search_blob = format!(
                     "{} {} {}",
                     title.to_ascii_lowercase(),
@@ -647,9 +648,12 @@ pub fn tab_list_dropdown_overlay(
                         .h(px(30.0))
                         .flex_shrink(0.0)
                         .rounded(px(6.0))
+                        .border_curve(BorderCurve::Continuous)
                         .items_center()
                         .justify_center()
                         .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.84))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                         .child(
                             image(dots_icon_src())
                                 .w(px(18.0))
@@ -802,9 +806,7 @@ pub fn tab_list_dropdown_overlay(
                 view()
                     .w_full()
                     .flex_col()
-                    .px(px(12.0))
-                    .pb(px(12.0))
-                    .gap(px(6.0))
+                    .pb(px(6.0))
                     .child(section_card(Section::Open, cx, open_entries))
                     .child(section_card(Section::Inactive, cx, inactive_entries))
                     .child(section_card(Section::Duplicates, cx, duplicate_entries))
@@ -837,7 +839,7 @@ pub fn tab_list_dropdown_overlay(
                 );
 
             let right_offset = if cfg!(target_os = "windows") {
-                136.0
+                142.0
             } else {
                 8.0
             };
@@ -953,7 +955,7 @@ where
 
     let header_fg = move || {
         if is_open() {
-            theme().primary_foreground
+            theme().foreground
         } else {
             theme().popover_foreground
         }
@@ -972,7 +974,13 @@ where
             .w(px(w))
             .h(px(h))
             .object_fit(ResizeMode::Contain)
-            .tint_color(header_fg)
+            .tint_color(move || {
+                if is_open() {
+                    theme().foreground
+                } else {
+                    theme().muted_foreground
+                }
+            })
             .into_element()
     });
 
@@ -981,29 +989,16 @@ where
         .min_w(px(24.0))
         .px(px(7.0))
         .rounded(px(5.0))
+        .border_curve(BorderCurve::Continuous)
         .items_center()
         .justify_center()
-        .bg(move || {
-            if is_open() {
-                Hsla::parse_hex("#ffffff38")
-                    .expect("valid static hex color")
-                    .into()
-            } else {
-                theme().muted
-            }
-        })
+        .bg(move || theme().muted)
         .child(
             text(move || count().to_string())
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .tabular_nums()
-                .text_color(move || {
-                    if is_open() {
-                        theme().primary_foreground
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
+                .text_color(move || theme().foreground),
         );
 
     let header = button()
@@ -1014,19 +1009,20 @@ where
             expanded.update(|arr| arr[idx] = !arr[idx]);
         })
         .w_full()
-        .h(px(38.0))
-        .px(px(10.0))
+        .h(px(36.0))
+        .px(px(12.0))
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .bg(move || {
             if is_open() {
-                theme().primary
+                theme().secondary
             } else {
-                theme().background
+                theme().popover
             }
         })
-        .hover(|s| s.opacity(0.94))
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             view()
@@ -1041,8 +1037,8 @@ where
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(13.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(header_fg),
         )
         .child(count_badge);
@@ -1062,7 +1058,7 @@ where
                 .child(when(
                     move || entries().is_empty(),
                     move || {
-                        view().px(px(12.0)).py(px(10.0)).child(
+                        view().px(px(14.0)).py(px(10.0)).child(
                             text("No tabs in this section")
                                 .text_size(px(12.0))
                                 .text_color(move || theme().muted_foreground),
@@ -1076,12 +1072,9 @@ where
         .test_id(section.test_id())
         .w_full()
         .flex_col()
-        .rounded(px(8.0))
-        .border_curve(BorderCurve::Continuous)
-        .overflow_hidden()
-        .border_1()
+        .border_t_1()
         .border_color(move || theme().border)
-        .bg(move || theme().background)
+        .bg(move || theme().popover)
         .child(header)
         .child(body)
 }
@@ -1104,7 +1097,6 @@ where
         ..
     } = cx;
 
-    let hovered = signal(false);
     let title = move || entry.with(|e| e.title.clone());
     let badge = move || entry.with(|e| e.workspace_badge.clone());
     let active = move || entry.with(|e| e.active);
@@ -1198,15 +1190,19 @@ where
         .child(
             view()
                 .h(px(22.0))
+                .min_w(px(0.0))
                 .max_w(px(104.0))
+                .overflow_hidden()
                 .px(px(9.0))
                 .flex_shrink(0.0)
                 .rounded(px(5.0))
+                .border_curve(BorderCurve::Continuous)
                 .items_center()
                 .justify_center()
                 .bg(move || theme().muted)
                 .child(
                     text(badge)
+                        .min_w(px(0.0))
                         .number_of_lines(1_u32)
                         .text_overflow(EllipsizeMode::Middle)
                         .text_size(px(11.5))
@@ -1215,29 +1211,36 @@ where
         );
 
     view()
+        .group()
         .w_full()
         .flex_row()
         .items_center()
         .pr(px(6.0))
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .hover(|s| s.bg(move || theme().accent))
+        .focus_within(|s| s.bg(move || theme().accent))
         .child(main_btn)
         .child(when(
-            move || hovered.get() && close_target().is_some(),
+            move || close_target().is_some(),
             move || {
-                close_x_button("Close tab", 24.0, 12.5, 5.0, move || {
-                    if let Some(target) = close_target() {
-                        match target {
-                            CloseTarget::Single(tid) => on_close_tab(tid),
-                            CloseTarget::Duplicates(ids) => {
-                                for tid in ids {
-                                    on_close_tab(tid);
+                let close_label = format!("Close {}", entry.with_untracked(|e| e.title.clone()));
+                view()
+                    .flex_shrink(0.0)
+                    .opacity(0.0_f32)
+                    .group_hover(|s| s.opacity(1.0_f32))
+                    .group_focus_within(|s| s.opacity(1.0_f32))
+                    .focus_within(|s| s.opacity(1.0_f32))
+                    .child(close_x_button(close_label, 24.0, 12.5, 5.0, move || {
+                        if let Some(target) = close_target() {
+                            match target {
+                                CloseTarget::Single(tid) => on_close_tab(tid),
+                                CloseTarget::Duplicates(ids) => {
+                                    for tid in ids {
+                                        on_close_tab(tid);
+                                    }
                                 }
                             }
                         }
-                    }
-                })
+                    }))
             },
         ))
 }
@@ -1467,7 +1470,7 @@ mod tests {
         let closed = collect_closed_entries(&wb, "");
         assert_eq!(closed.len(), 3);
         // Most recent (index 2: Algorithms stack) comes first.
-        assert_eq!(closed[0].title, "Stack: Algorithms (1 tabs)");
+        assert_eq!(closed[0].title, "Stack: Algorithms (1 tab)");
         assert_eq!(closed[0].action, RowAction::RestoreClosed(2));
         assert_eq!(closed[0].tab_color, Some(StackColor::Emerald));
 

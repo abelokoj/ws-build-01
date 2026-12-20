@@ -16,11 +16,12 @@ use std::process::Command;
 use chrono::Local;
 use ecclesia_git::{RESTRICTED_GIT_CONFIG_ARGS, compute_gutter_hunks};
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button, close_action_button, keycap, pill_badge,
+    ButtonVariant, action_button, bar_tooltip, close_action_button, keycap,
 };
-use ecclesia_ui::icons::{Icon, icon_view};
+use ecclesia_ui::icons::{Icon, icon_view, icon_view_tinted};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, theme};
+use nsh_core::element::{AdaptiveColor, BorderCurve};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -726,6 +727,7 @@ pub(crate) fn timeline_modal_view(
                         .bg(move || theme().popover)
                         .border_1()
                         .border_color(move || theme().border)
+                        .shadow_lg()
                         .flex_col()
                         .overflow_hidden()
                         // 1. Header Bar: Title + File Badge + Filter Pills + Save Checkpoint + Close
@@ -786,15 +788,31 @@ fn timeline_header_bar(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().popover_foreground),
         )
-        .child(pill_badge(move || {
-            state.with(|s| {
-                if s.file_label.is_empty() {
-                    "Untitled".to_owned()
-                } else {
-                    s.file_label.clone()
-                }
-            })
-        }))
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w(px(180.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(move || theme().radius * 0.5)
+                .border_curve(BorderCurve::Continuous)
+                .bg(move || theme().muted)
+                .overflow_hidden()
+                .child(
+                    text(move || {
+                        state.with(|s| {
+                            if s.file_label.is_empty() {
+                                "Untitled".to_owned()
+                            } else {
+                                s.file_label.clone()
+                            }
+                        })
+                    })
+                    .text_xs()
+                    .number_of_lines(1)
+                    .text_color(move || theme().muted_foreground),
+                ),
+        )
         .child(view().w(px(6.0)))
         .child(timeline_filter_pill("All", None, state, on_action))
         .child(timeline_filter_pill(
@@ -829,31 +847,45 @@ fn timeline_filter_pill(
     state: Signal<TimelineModalState>,
     on_action: impl Fn(TimelineAction) + Copy + 'static,
 ) -> impl IntoElement {
+    let hovered = signal(false);
+    let is_active = move || state.with(|s| s.filter_source == target);
     button()
         .accessibility_label(format!("Filter timeline: {label}"))
+        .tooltip(bar_tooltip(format!("Filter timeline: {label}")))
         .cursor(Cursor::Pointer)
-        .selected(move || state.with(|s| s.filter_source == target))
+        .selected(is_active)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press(move || on_action(TimelineAction::SetFilter(target)))
         .h(px(26.0))
         .px(px(9.0))
         .rounded(move || theme().radius * 0.7)
         .border_1()
         .border_color(move || {
-            if state.with(|s| s.filter_source == target) {
+            if is_active() {
                 theme().primary
             } else {
                 theme().border
             }
         })
         .bg(move || {
-            if state.with(|s| s.filter_source == target) {
+            if is_active() {
                 theme().primary
             } else {
                 theme().secondary
             }
         })
-        .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.opacity(0.85))
+        .hover(move |s| {
+            s.bg(move || {
+                if is_active() {
+                    theme().primary.opacity(0.88)
+                } else {
+                    theme().accent
+                }
+            })
+        })
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .items_center()
         .justify_center()
         .child(
@@ -861,8 +893,10 @@ fn timeline_filter_pill(
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
-                    if state.with(|s| s.filter_source == target) {
+                    if is_active() {
                         theme().primary_foreground
+                    } else if hovered.get() {
+                        theme().accent_foreground
                     } else {
                         theme().secondary_foreground
                     }
@@ -925,8 +959,11 @@ fn timeline_entries_column(
                         let title = entry.title;
                         let timestamp = entry.timestamp_display;
                         let subtitle = entry.subtitle;
+                        let row_a11y =
+                            format!("Select {} {} at {}", source.badge_label(), title, timestamp);
 
                         button()
+                            .accessibility_label(row_a11y)
                             .cursor(Cursor::Pointer)
                             .selected(move || state.with(|s| s.selected_idx == orig_idx))
                             .on_press(move || on_action(TimelineAction::SelectEntry(orig_idx)))
@@ -939,7 +976,7 @@ fn timeline_entries_column(
                                 if state.with(|s| s.selected_idx == orig_idx) {
                                     theme().primary
                                 } else {
-                                    theme().popover
+                                    AdaptiveColor::TRANSPARENT
                                 }
                             })
                             .flex_col()
@@ -947,7 +984,10 @@ fn timeline_entries_column(
                             .gap(px(3.0))
                             .hover(|s| s.bg(move || theme().accent))
                             .selected_style(|s| s.bg(move || theme().secondary))
-                            .active(|s| s.opacity(0.88))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(
                                 view()
                                     .w_full()
@@ -956,12 +996,13 @@ fn timeline_entries_column(
                                     .gap(px(6.0))
                                     .child(timeline_source_badge(source))
                                     .child(
-                                        text(title)
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(move || theme().popover_foreground),
+                                        view().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                            text(title)
+                                                .text_xs()
+                                                .number_of_lines(1)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().popover_foreground),
+                                        ),
                                     ),
                             )
                             .child(
@@ -972,15 +1013,23 @@ fn timeline_entries_column(
                                     .gap(px(6.0))
                                     .child(
                                         text(timestamp)
+                                            .flex_shrink(0.0)
                                             .text_xs()
                                             .font_family(DEFAULT_CODE_FONT_STACK)
                                             .text_color(move || theme().muted_foreground),
                                     )
                                     .child(view().flex_1())
                                     .child(
-                                        text(subtitle)
-                                            .text_xs()
-                                            .text_color(move || theme().muted_foreground),
+                                        view()
+                                            .min_w(px(0.0))
+                                            .flex_shrink(1.0)
+                                            .overflow_hidden()
+                                            .child(
+                                                text(subtitle)
+                                                    .text_xs()
+                                                    .number_of_lines(1)
+                                                    .text_color(move || theme().muted_foreground),
+                                            ),
                                     ),
                             )
                     },
@@ -990,20 +1039,11 @@ fn timeline_entries_column(
 
 /// Renders the colored `Local` or `Git` source pill badge for a timeline row.
 fn timeline_source_badge(source: TimelineSource) -> impl IntoElement {
-    let badge_bg = match source {
-        TimelineSource::LocalSave => {
-            AdaptiveColor::new(hsla(0.42, 0.65, 0.42, 0.16), hsla(0.42, 0.72, 0.56, 0.22))
-        }
-        TimelineSource::GitCommit => {
-            AdaptiveColor::new(hsla(0.60, 0.75, 0.48, 0.16), hsla(0.60, 0.80, 0.64, 0.22))
-        }
-    };
-    let badge_fg = match source {
-        TimelineSource::LocalSave => {
-            AdaptiveColor::new(rgb(0x047857).to_hsla(), rgb(0x34d399).to_hsla())
-        }
-        TimelineSource::GitCommit => {
-            AdaptiveColor::new(rgb(0x1d4ed8).to_hsla(), rgb(0x60a5fa).to_hsla())
+    let semantic_fg = move || {
+        let t = theme();
+        match source {
+            TimelineSource::LocalSave => t.color("success").unwrap_or(t.primary),
+            TimelineSource::GitCommit => t.color("info").unwrap_or(t.primary),
         }
     };
 
@@ -1011,13 +1051,13 @@ fn timeline_source_badge(source: TimelineSource) -> impl IntoElement {
         .px(px(6.0))
         .py(px(1.0))
         .rounded(px(4.0))
-        .bg(badge_bg)
+        .bg(move || semantic_fg().opacity(0.16))
         .flex_shrink(0.0)
         .child(
             text(source.badge_label())
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(badge_fg),
+                .text_color(semantic_fg),
         )
 }
 
@@ -1047,6 +1087,7 @@ fn timeline_preview_column(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_col()
                         .gap(px(2.0))
                         .child(
@@ -1057,6 +1098,7 @@ fn timeline_preview_column(
                                 })
                             })
                             .text_xs()
+                            .number_of_lines(1)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || theme().foreground),
                         )
@@ -1074,6 +1116,7 @@ fn timeline_preview_column(
                                 })
                             })
                             .text_xs()
+                            .number_of_lines(1)
                             .text_color(move || theme().muted_foreground),
                         ),
                 )
@@ -1104,9 +1147,26 @@ fn timeline_preview_column(
                                     })
                                 },
                                 move || {
+                                    let del_hovered = signal(false);
+                                    let del_fg = move || {
+                                        if del_hovered.get() {
+                                            let t = theme();
+                                            t.color("destructive-foreground")
+                                                .unwrap_or(t.primary_foreground)
+                                        } else {
+                                            theme().secondary_foreground
+                                        }
+                                    };
                                     button()
                                         .accessibility_label("Delete Local Snapshot")
+                                        .tooltip(bar_tooltip("Delete local snapshot"))
                                         .cursor(Cursor::Pointer)
+                                        .on_mouse_enter(move |_: &MouseEvent| {
+                                            del_hovered.set(true);
+                                        })
+                                        .on_mouse_leave(move |_: &MouseEvent| {
+                                            del_hovered.set(false);
+                                        })
                                         .on_press(move || {
                                             let snap_id = state.with_untracked(|s| {
                                                 s.selected_entry().and_then(|e| {
@@ -1121,20 +1181,31 @@ fn timeline_preview_column(
                                         })
                                         .h(px(28.0))
                                         .px(px(9.0))
+                                        .flex_shrink(0.0)
                                         .rounded(move || theme().radius * 0.75)
                                         .border_1()
-                                        .border_color(move || theme().border)
+                                        .border_color(move || {
+                                            if del_hovered.get() {
+                                                theme().destructive
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
                                         .bg(move || theme().secondary)
                                         .hover(|s| s.bg(move || theme().destructive))
-                                        .active(|s| s.opacity(0.85))
+                                        .active(|s| s.opacity(0.84))
+                                        .focus_visible(|s| {
+                                            s.outline(px(2.0)).outline_color(move || theme().ring)
+                                        })
                                         .flex_row()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .child(icon_view(Icon::Trash, 12.0))
+                                        .child(icon_view_tinted(Icon::Trash, 12.0, del_fg))
                                         .child(
                                             text("Delete")
                                                 .text_xs()
-                                                .text_color(move || theme().secondary_foreground),
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(del_fg),
                                         )
                                 },
                             ))

@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ecclesia_ui::controls::{ButtonVariant, action_button, close_action_button, pill_badge};
+use ecclesia_ui::controls::{
+    ButtonVariant, action_button, action_button_disabled, close_action_button, pill_badge,
+};
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, input, theme};
@@ -322,6 +324,7 @@ pub(crate) fn multibuffer_modal_view(
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
+                .shadow_lg()
                 .flex_col()
                 .overflow_hidden()
                 // 1. Header Bar
@@ -366,7 +369,7 @@ pub(crate) fn multibuffer_modal_view(
                                 }
                             })
                         }))
-                        .child(action_button(
+                        .child(action_button_disabled(
                             move || {
                                 state.with(|s| {
                                     let dirty = s.dirty_count();
@@ -378,10 +381,11 @@ pub(crate) fn multibuffer_modal_view(
                                 })
                             },
                             ButtonVariant::Primary,
+                            move || state.with(|s| s.dirty_count() == 0),
                             move || on_action(MultibufferAction::SaveAllDirty),
                         ))
                         .child(close_action_button(
-                            "Close (Esc)",
+                            "Close",
                             "Close Editable Multibuffer (Esc)",
                             move || on_action(MultibufferAction::Close),
                         )),
@@ -507,8 +511,12 @@ fn source_tab_button(
     on_action: impl Fn(MultibufferAction) + Copy + 'static,
 ) -> impl IntoElement {
     let is_active = move || state.with(|s| s.source == source);
+    let hovered = signal(false);
     button()
         .accessibility_label(source.label())
+        .selected(is_active)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press(move || on_action(MultibufferAction::SwitchSource(source)))
         .cursor(Cursor::Pointer)
         .h(px(28.0))
@@ -531,8 +539,17 @@ fn source_tab_button(
                 theme().secondary
             }
         })
-        .hover(|s| s.opacity(0.92))
+        .hover(move |s| {
+            s.bg(move || {
+                if is_active() {
+                    theme().primary.opacity(0.88)
+                } else {
+                    theme().accent
+                }
+            })
+        })
         .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(source.label())
                 .text_xs()
@@ -540,6 +557,8 @@ fn source_tab_button(
                 .text_color(move || {
                     if is_active() {
                         theme().primary_foreground
+                    } else if hovered.get() {
+                        theme().accent_foreground
                     } else {
                         theme().secondary_foreground
                     }
@@ -557,6 +576,12 @@ fn multibuffer_excerpt_card(
     let open_path = meta.file_path.clone();
     let start_line_0 = meta.start_line_0;
     let range_label = format!("L{}–L{}", meta.start_line_0 + 1, meta.end_line_0 + 1);
+    let display_path = meta.display_path;
+    let editor_a11y = format!(
+        "Edit excerpt {display_path} lines {} to {}",
+        meta.start_line_0 + 1,
+        meta.end_line_0 + 1
+    );
     let badge = meta.header_badge;
     let has_badge = !badge.trim().is_empty();
     let min_editor_height = ((meta.initial_line_count as f32) * 19.0 + 16.0).clamp(64.0, 260.0);
@@ -597,8 +622,9 @@ fn multibuffer_excerpt_card(
                 .child(icon_view(Icon::FileText, 13.0))
                 .child(
                     view().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                        text(meta.display_path)
+                        text(display_path)
                             .text_xs()
+                            .number_of_lines(1)
                             .font_family(DEFAULT_CODE_FONT_STACK)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || theme().card_foreground),
@@ -637,34 +663,39 @@ fn multibuffer_excerpt_card(
         )
         // Editable Multiline Code Region
         .child(
-            view().p(px(6.0)).bg(move || theme().background).child(
-                input()
-                    .multiline(true)
-                    .value(move || {
-                        state.with(|s| {
-                            s.excerpts
-                                .iter()
-                                .find(|e| e.id == id)
-                                .map(|e| e.edited_text.clone())
-                                .unwrap_or_default()
+            view()
+                .p(px(6.0))
+                .bg(move || theme().background)
+                .focus_within(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .child(
+                    input()
+                        .label(editor_a11y)
+                        .multiline(true)
+                        .value(move || {
+                            state.with(|s| {
+                                s.excerpts
+                                    .iter()
+                                    .find(|e| e.id == id)
+                                    .map(|e| e.edited_text.clone())
+                                    .unwrap_or_default()
+                            })
                         })
-                    })
-                    .on_change(move |next: &str| {
-                        on_action(MultibufferAction::UpdateExcerptText {
-                            id,
-                            text: next.to_owned(),
-                        });
-                    })
-                    .placeholder("Edit excerpt...")
-                    .placeholder_color(|| color(theme().muted_foreground))
-                    .caret_color(|| color(theme().primary))
-                    .w_full()
-                    .min_h(px(min_editor_height))
-                    .p(px(6.0))
-                    .text_xs()
-                    .font_family(DEFAULT_CODE_FONT_STACK)
-                    .text_color(move || theme().foreground),
-            ),
+                        .on_change(move |next: &str| {
+                            on_action(MultibufferAction::UpdateExcerptText {
+                                id,
+                                text: next.to_owned(),
+                            });
+                        })
+                        .placeholder("Edit excerpt...")
+                        .placeholder_color(|| color(theme().muted_foreground))
+                        .caret_color(|| color(theme().primary))
+                        .w_full()
+                        .min_h(px(min_editor_height))
+                        .p(px(6.0))
+                        .text_xs()
+                        .font_family(DEFAULT_CODE_FONT_STACK)
+                        .text_color(move || theme().foreground),
+                ),
         )
 }
 

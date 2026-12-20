@@ -22,10 +22,13 @@ use ecclesia_typst::{
     match_typst_snippets, search_typst_packages, typst_command_catalog,
     typst_universe_package_count,
 };
-use ecclesia_ui::controls::{ButtonVariant, action_button, close_action_button, pill_badge};
-use ecclesia_ui::icons::{Icon, icon_view};
+use ecclesia_ui::controls::{
+    ButtonVariant, action_button, bar_tooltip, close_action_button, pill_badge,
+};
+use ecclesia_ui::icons::{Icon, icon_view, icon_view_tinted};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, input, theme};
+use nsh_core::element::BorderCurve;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
@@ -839,15 +842,33 @@ pub(crate) fn typst_assist_popup(
     );
 
     view()
+        .test_id("typst-assist-popup")
         .absolute()
-        .bottom(px(40.0))
+        .top_0()
+        .bottom_0()
         .left_0()
         .right_0()
+        .px(px(16.0))
+        .pb(px(40.0))
         .items_center()
+        .justify_end()
+        .child(
+            button()
+                .accessibility_label("Dismiss Typst Autocomplete")
+                .on_press(on_close)
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right_0(),
+        )
         .child(
             view()
-                .w(px(700.0))
+                .w_full()
+                .max_w(px(700.0))
                 .rounded(px(12.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_lg()
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -1156,6 +1177,7 @@ pub(crate) fn typst_assist_popup(
                                                                 }
                                                             })
                                                             .accessibility_label(a11y_row)
+                                                            .cursor(Cursor::Pointer)
                                                             .selected(move || {
                                                                 assist.with(|a| {
                                                                     a.selected_index == row_idx
@@ -1166,6 +1188,7 @@ pub(crate) fn typst_assist_popup(
                                                             .px(px(6.0))
                                                             .py(px(5.0))
                                                             .rounded(px(6.0))
+                                                            .border_curve(BorderCurve::Continuous)
                                                             .flex_row()
                                                             .items_center()
                                                             .hover(|s| {
@@ -1188,24 +1211,30 @@ pub(crate) fn typst_assist_popup(
                                                                 accept_item(accept_on_btn.clone());
                                                             })
                                                             .accessibility_label(a11y_insert)
-                                                            .px(px(5.0))
-                                                            .py(px(4.0))
+                                                            .tooltip(bar_tooltip(
+                                                                "Insert completion",
+                                                            ))
+                                                            .cursor(Cursor::Pointer)
+                                                            .w(px(24.0))
+                                                            .h(px(24.0))
+                                                            .items_center()
+                                                            .justify_center()
                                                             .rounded(px(5.0))
+                                                            .border_curve(BorderCurve::Continuous)
                                                             .hover(|s| {
                                                                 s.bg(move || theme().accent)
                                                             })
+                                                            .active(|s| s.opacity(0.84))
                                                             .focus_visible(|s| {
                                                                 s.outline(px(2.0)).outline_color(
                                                                     move || theme().ring,
                                                                 )
                                                             })
-                                                            .child(
-                                                                text("+")
-                                                                    .text_xs()
-                                                                    .text_color(move || {
-                                                                        theme().muted_foreground
-                                                                    }),
-                                                            ),
+                                                            .child(icon_view_tinted(
+                                                                Icon::Plus,
+                                                                12.0,
+                                                                move || theme().foreground,
+                                                            )),
                                                     )
                                             },
                                         )),
@@ -1289,7 +1318,8 @@ pub(crate) fn typst_assist_popup(
                                                             .w_full()
                                                             .p_2()
                                                             .rounded(px(6.0))
-                                                            .bg(move || theme().background)
+                                                            .border_curve(BorderCurve::Continuous)
+                                                            .bg(white())
                                                             .border_1()
                                                             .border_color(move || theme().border)
                                                             .items_center()
@@ -1504,14 +1534,16 @@ pub(crate) fn typst_assist_popup(
                                                                     })
                                                                 },
                                                                 move || {
-                                                                    text(move || {
+                                                                    let status_color = move || {
+                                                                        let th = theme();
                                                                         selected_item
                                                                             .get()
                                                                             .and_then(|i| {
                                                                                 i.package_meta
                                                                             })
-                                                                            .map(|m| {
-                                                                                match m
+                                                                            .map_or(
+                                                                                th.muted_foreground,
+                                                                                |m| match m
                                                                                     .called_version
                                                                                     .as_deref()
                                                                                 {
@@ -1519,35 +1551,86 @@ pub(crate) fn typst_assist_popup(
                                                                                         if called
                                                                                             == m.latest_version =>
                                                                                     {
-                                                                                        "Up to date"
-                                                                                            .to_owned()
+                                                                                        th.color("success")
+                                                                                            .unwrap_or(th.primary)
                                                                                     }
                                                                                     Some(called)
                                                                                         if m.all_versions
                                                                                             .iter()
                                                                                             .any(|v| v == called) =>
                                                                                     {
-                                                                                        "Update available"
-                                                                                            .to_owned()
+                                                                                        th.color("warning")
+                                                                                            .unwrap_or(th.primary)
                                                                                     }
                                                                                     Some(_) => {
-                                                                                        "Version not in index"
-                                                                                            .to_owned()
+                                                                                        th.destructive
                                                                                     }
                                                                                     None => {
-                                                                                        String::new()
+                                                                                        th.muted_foreground
                                                                                     }
-                                                                                }
+                                                                                },
+                                                                            )
+                                                                    };
+                                                                    view()
+                                                                        .px(px(6.0))
+                                                                        .py(px(1.5))
+                                                                        .rounded(px(4.0))
+                                                                        .border_curve(
+                                                                            BorderCurve::Continuous,
+                                                                        )
+                                                                        .bg(move || {
+                                                                            status_color()
+                                                                                .opacity(0.14)
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            status_color()
+                                                                                .opacity(0.40)
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                selected_item
+                                                                                    .get()
+                                                                                    .and_then(|i| {
+                                                                                        i.package_meta
+                                                                                    })
+                                                                                    .map(|m| {
+                                                                                        match m
+                                                                                            .called_version
+                                                                                            .as_deref()
+                                                                                        {
+                                                                                            Some(called)
+                                                                                                if called
+                                                                                                    == m.latest_version =>
+                                                                                            {
+                                                                                                "Up to date"
+                                                                                                    .to_owned()
+                                                                                            }
+                                                                                            Some(called)
+                                                                                                if m.all_versions
+                                                                                                    .iter()
+                                                                                                    .any(|v| v == called) =>
+                                                                                            {
+                                                                                                "Update available"
+                                                                                                    .to_owned()
+                                                                                            }
+                                                                                            Some(_) => {
+                                                                                                "Version not in index"
+                                                                                                    .to_owned()
+                                                                                            }
+                                                                                            None => {
+                                                                                                String::new()
+                                                                                            }
+                                                                                        }
+                                                                                    })
+                                                                                    .unwrap_or_default()
                                                                             })
-                                                                            .unwrap_or_default()
-                                                                    })
-                                                                    .text_size(px(10.5))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(move || {
-                                                                        theme().primary
-                                                                    })
+                                                                            .text_size(px(10.5))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(status_color),
+                                                                        )
                                                                 },
                                                             ))
                                                     },
@@ -1824,6 +1907,9 @@ pub(crate) fn typst_assist_popup(
                                                                                 .px(px(6.0))
                                                                                 .py(px(2.0))
                                                                                 .rounded(px(5.0))
+                                                                                .border_curve(
+                                                                                    BorderCurve::Continuous,
+                                                                                )
                                                                                 .border_1()
                                                                                 .border_color(
                                                                                     move || {
@@ -1842,8 +1928,17 @@ pub(crate) fn typst_assist_popup(
                                                                                         theme().secondary
                                                                                     }
                                                                                 })
-                                                                                .hover(|s| {
-                                                                                    s.opacity(0.88)
+                                                                                .hover(move |s| {
+                                                                                    s.bg(move || {
+                                                                                        if is_active {
+                                                                                            theme().primary.opacity(0.88)
+                                                                                        } else {
+                                                                                            theme().accent
+                                                                                        }
+                                                                                    })
+                                                                                })
+                                                                                .active(|s| {
+                                                                                    s.opacity(0.84)
                                                                                 })
                                                                                 .focus_visible(
                                                                                     |s| {

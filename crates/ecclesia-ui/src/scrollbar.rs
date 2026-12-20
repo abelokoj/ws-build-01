@@ -213,10 +213,17 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
 
     // Smoothly expand from `idle_w` (6px visible strip) to `track_w` (16px easy-grab bar) when
     // the pointer enters the scrollbar edge zone or drags the thumb, and collapse smoothly after
-    // leaving (with a 160ms anti-flicker grace delay; 0% idle CPU when settled).
+    // leaving (with a 160ms anti-flicker grace delay; 0% idle CPU when settled). Snaps immediately
+    // when OS Reduce Motion is enabled.
     effect(move || {
         let want_expanded = over_track.get() || over_thumb.get() || drag.get().is_some();
         let target_t = if want_expanded { 1.0_f32 } else { 0.0_f32 };
+        if nsh_core::prelude::reduce_motion() {
+            let next_gen = anim_gen.get_untracked().wrapping_add(1);
+            anim_gen.set(next_gen);
+            expand_t.set(target_t);
+            return;
+        }
         let start_t = expand_t.get_untracked();
         if (start_t - target_t).abs() < 0.005 {
             expand_t.set(target_t);
@@ -415,6 +422,7 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
 
     let thumb_pill = view()
         .flex_1()
+        .cursor(Cursor::Pointer)
         .rounded(px(999.0))
         .bg(move || {
             if drag.get().is_some() {
@@ -423,7 +431,7 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
                 theme().foreground.opacity(0.68)
             } else {
                 let t = expand_t.get();
-                theme().foreground.opacity(0.38 + 0.16 * t)
+                theme().foreground.opacity(0.48 + 0.14 * t)
             }
         })
         .on_mouse_enter(move |_: &MouseEvent| over_thumb.set(true))
@@ -509,6 +517,9 @@ fn EcclesiaBoundedScrollbar(props: EcclesiaBoundedScrollbarProps) -> impl IntoEl
     let hover_gutter = view()
         .absolute()
         .overflow_hidden()
+        .role(AccessibilityRole::Scrollbar)
+        .accessibility_orientation(Some(axis))
+        .cursor(Cursor::Default)
         .map(|v| match axis {
             Axis::Vertical => v
                 .top_0()

@@ -2,7 +2,7 @@
 //!
 //! Embeds two complementary vector sets:
 //! 1. **Adobe Acrobat 2026 v2 / Ecclesia Model Icons (`assets/chrome_icons_acrobat_v2/`)**:
-//!    42 standalone `48x48` pure-vector pastel-duotone SVGs (`2.05px` rounded monoline strokes,
+//!    49 standalone `48x48` pure-vector pastel-duotone SVGs (`2.05px` rounded monoline strokes,
 //!    `20-24%` single-hue translucent pastel fills, crisp `#FFFFFF` accents) matching
 //!    `EcclesiaPDF`'s exact `pro_tool_icons.rs` pattern. Rendered automatically by [`icon_view`]
 //!    and [`icon_view_sized`] across toolbars, panels, Typst Studio, previews, and modals, and
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use nsh_core::prelude::*;
 
-/// Compile-time embedded `48x48` Adobe Acrobat 2026 v2 / Ecclesia Model SVGs for all 42 [`Icon`]
+/// Compile-time embedded `48x48` Adobe Acrobat 2026 v2 / Ecclesia Model SVGs for all [`Icon`]
 /// variants (exact `EcclesiaPDF` `embed_pack!` pattern).
 macro_rules! embed_acrobat_chrome_pack {
     () => {
@@ -64,13 +64,27 @@ macro_rules! embed_acrobat_chrome_pack {
             include_str!("../assets/chrome_icons_acrobat_v2/40-presentation.svg"),
             include_str!("../assets/chrome_icons_acrobat_v2/41-palette.svg"),
             include_str!("../assets/chrome_icons_acrobat_v2/42-clock.svg"),
+            // 43-chevron-right
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none"><rect x="10.5" y="8.5" width="27" height="31" rx="5" fill="#6874E8" fill-opacity="0.18" stroke="#6874E8" stroke-width="2.05"/><path d="M21 16l8 8-8 8" stroke="#6874E8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            // 44-chevron-left
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none"><rect x="10.5" y="8.5" width="27" height="31" rx="5" fill="#6874E8" fill-opacity="0.18" stroke="#6874E8" stroke-width="2.05"/><path d="M27 16l-8 8 8 8" stroke="#6874E8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            // 45-arrow-up
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none"><circle cx="24" cy="24" r="16" fill="#2584EA" fill-opacity="0.20" stroke="#2584EA" stroke-width="2.05"/><path d="M24 33V15M16.5 22.5L24 15l7.5 7.5" stroke="#2584EA" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            // 46-arrow-down
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none"><circle cx="24" cy="24" r="16" fill="#2584EA" fill-opacity="0.20" stroke="#2584EA" stroke-width="2.05"/><path d="M24 15v18M16.5 25.5L24 33l7.5-7.5" stroke="#2584EA" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            // 47-check
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none"><circle cx="24" cy="24" r="16" fill="#3FA318" fill-opacity="0.20" stroke="#3FA318" stroke-width="2.05"/><path d="M16 24.5l5.5 5.5 11-11.5" stroke="#3FA318" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            // 48-minus
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none"><circle cx="24" cy="24" r="16" fill="#179A94" fill-opacity="0.20" stroke="#179A94" stroke-width="2.05"/><path d="M15.5 24h17" stroke="#179A94" stroke-width="2.4" stroke-linecap="round"/></svg>"##,
+            // 49-align-justify
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none"><rect x="8.5" y="9.5" width="31" height="29" rx="5" fill="#8B57E6" fill-opacity="0.18" stroke="#8B57E6" stroke-width="2.05"/><path d="M15 17.5h18M15 24h18M15 30.5h18" stroke="#8B57E6" stroke-width="2.35" stroke-linecap="round"/></svg>"##,
         ]
     };
 }
 
 const PACK_ACROBAT_CHROME_SVGS: [&str; Icon::COUNT] = embed_acrobat_chrome_pack!();
 
-/// Selectable style for all 42 toolbar, panel, Explorer, Start Page, and Typst Studio icons
+/// Selectable style for all 49 toolbar, panel, Explorer, Start Page, and Typst Studio icons
 /// rendered via [`icon_view`] and [`icon_view_sized`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
@@ -125,7 +139,7 @@ impl ChromeIconStyle {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::AcrobatModel => {
-                "42 pastel-duotone 48x48 vectors matching EcclesiaPDF across toolbars, Explorer, panels & Typst Studio"
+                "49 pastel-duotone 48x48 vectors matching EcclesiaPDF across toolbars, Explorer, panels & Typst Studio"
             }
             Self::ClassicMonochrome => {
                 "Previous single-color optically-normalized Lucide vectors across toolbars, panels & Typst Studio"
@@ -290,6 +304,20 @@ pub enum Icon {
     Palette,
     /// Insert date, time, and ISO week number clock icon.
     Clock,
+    /// Chevron right (disclosure / breadcrumb / next).
+    ChevronRight,
+    /// Chevron left (back / previous).
+    ChevronLeft,
+    /// Arrow up (previous match / move up).
+    ArrowUp,
+    /// Arrow down (next match / move down).
+    ArrowDown,
+    /// Checkmark (verified / selected / applied).
+    Check,
+    /// Minus (collapse / decrement / remove).
+    Minus,
+    /// Align justify / wrap lines.
+    AlignJustify,
 }
 
 impl Icon {
@@ -409,6 +437,13 @@ impl Icon {
                 r#"<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>"#
             }
             Self::Clock => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>"#,
+            Self::ChevronRight => r#"<polyline points="9 18 15 12 9 6"/>"#,
+            Self::ChevronLeft => r#"<polyline points="15 18 9 12 15 6"/>"#,
+            Self::ArrowUp => r#"<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>"#,
+            Self::ArrowDown => r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#,
+            Self::Check => r#"<polyline points="20 6 9 17 4 12"/>"#,
+            Self::Minus => r#"<path d="M5 12h14"/>"#,
+            Self::AlignJustify => r#"<path d="M3 6h18"/><path d="M3 12h18"/><path d="M3 18h18"/>"#,
         }
     }
 
@@ -458,11 +493,18 @@ impl Icon {
             Self::Presentation => 39,
             Self::Palette => 40,
             Self::Clock => 41,
+            Self::ChevronRight => 42,
+            Self::ChevronLeft => 43,
+            Self::ArrowUp => 44,
+            Self::ArrowDown => 45,
+            Self::Check => 46,
+            Self::Minus => 47,
+            Self::AlignJustify => 48,
         }
     }
 
     /// Total number of icons in [`Icon`].
-    pub const COUNT: usize = 42;
+    pub const COUNT: usize = 49;
 
     /// Computes and caches the optically normalized square `viewBox` (`(x, y, side, side)`) so
     /// this icon's rendered ink fills an exact [`OPTICAL_INK_FILL_RATIO`] (`82%`) span centered in
@@ -618,16 +660,16 @@ fn encode_svg_uri(markup: &str) -> String {
 pub fn icon_view(icon: Icon, size_px: f32) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
-        let dark = crate::rail_icons::active_dark_mode();
+        let is_dark = nsh_core::prelude::dark();
         match active_chrome_icon_style() {
             ChromeIconStyle::AcrobatModel => {
                 if icons_follow_theme() {
                     icon.acrobat_themed_data_uri_for_mode(
                         crate::rail_icons::active_theme_family_index(),
-                        dark,
+                        is_dark,
                     )
                 } else {
-                    icon.acrobat_data_uri_for_mode(dark)
+                    icon.acrobat_data_uri_for_mode(is_dark)
                 }
             }
             ChromeIconStyle::ClassicMonochrome => icon.data_uri("currentColor"),
@@ -644,16 +686,16 @@ pub fn icon_view(icon: Icon, size_px: f32) -> impl IntoElement {
 pub fn icon_view_sized(icon: Icon, size_px: impl Fn() -> f32 + Copy + 'static) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
-        let dark = crate::rail_icons::active_dark_mode();
+        let is_dark = nsh_core::prelude::dark();
         match active_chrome_icon_style() {
             ChromeIconStyle::AcrobatModel => {
                 if icons_follow_theme() {
                     icon.acrobat_themed_data_uri_for_mode(
                         crate::rail_icons::active_theme_family_index(),
-                        dark,
+                        is_dark,
                     )
                 } else {
-                    icon.acrobat_data_uri_for_mode(dark)
+                    icon.acrobat_data_uri_for_mode(is_dark)
                 }
             }
             ChromeIconStyle::ClassicMonochrome => icon.data_uri("currentColor"),
@@ -676,13 +718,13 @@ pub fn icon_view_preview_style(
 ) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
-        let dark = crate::rail_icons::active_dark_mode();
+        let is_dark = nsh_core::prelude::dark();
         match style {
             ChromeIconStyle::AcrobatModel => {
                 if sync_theme() {
-                    icon.acrobat_themed_data_uri_for_mode(family_idx(), dark)
+                    icon.acrobat_themed_data_uri_for_mode(family_idx(), is_dark)
                 } else {
-                    icon.acrobat_data_uri_for_mode(dark)
+                    icon.acrobat_data_uri_for_mode(is_dark)
                 }
             }
             ChromeIconStyle::ClassicMonochrome => icon.data_uri("currentColor"),
@@ -784,6 +826,13 @@ mod tests {
         Icon::Presentation,
         Icon::Palette,
         Icon::Clock,
+        Icon::ChevronRight,
+        Icon::ChevronLeft,
+        Icon::ArrowUp,
+        Icon::ArrowDown,
+        Icon::Check,
+        Icon::Minus,
+        Icon::AlignJustify,
     ];
 
     #[test]

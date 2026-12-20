@@ -10,11 +10,12 @@
 use std::fmt::Write as _;
 
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button_with_tooltip, bar_tooltip, close_action_button, pill_badge,
+    ButtonVariant, action_button_with_tooltip, action_button_with_tooltip_disabled,
+    close_action_button, pill_badge,
 };
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
-use nsh_base::{button, theme};
+use nsh_base::theme;
 use nsh_core::element::AdaptiveColor;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
@@ -691,18 +692,25 @@ pub(crate) fn inline_diff_peek_view(
                 .border_color(move || theme().border)
                 .child(icon_view(Icon::GitBranch, 13.0))
                 .child(
-                    text(move || {
-                        state.with(|s| {
-                            if s.file_label.trim().is_empty() {
-                                "Inline Diff".to_owned()
-                            } else {
-                                s.file_label.clone()
-                            }
-                        })
-                    })
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().foreground),
+                    view()
+                        .min_w(px(0.0))
+                        .max_w(px(260.0))
+                        .overflow_hidden()
+                        .child(
+                            text(move || {
+                                state.with(|s| {
+                                    if s.file_label.trim().is_empty() {
+                                        "Inline Diff".to_owned()
+                                    } else {
+                                        s.file_label.clone()
+                                    }
+                                })
+                            })
+                            .text_xs()
+                            .number_of_lines(1)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                        ),
                 )
                 .child(pill_badge(move || {
                     state.with(|s| match s.active_hunk() {
@@ -768,14 +776,20 @@ pub(crate) fn inline_diff_peek_view(
                     },
                 ))
                 .child(view().flex_1())
-                .child(compact_peek_button(
+                .child(action_button_with_tooltip_disabled(
                     "Prev",
                     "Previous Diff Hunk",
+                    ButtonVariant::Secondary,
+                    move || state.with(|s| s.hunks.is_empty()),
                     move || on_action(InlineDiffAction::PrevHunk),
                 ))
-                .child(compact_peek_button("Next", "Next Diff Hunk", move || {
-                    on_action(InlineDiffAction::NextHunk)
-                }))
+                .child(action_button_with_tooltip_disabled(
+                    "Next",
+                    "Next Diff Hunk",
+                    ButtonVariant::Secondary,
+                    move || state.with(|s| s.hunks.is_empty()),
+                    move || on_action(InlineDiffAction::NextHunk),
+                ))
                 .child(when(
                     move || state.with(|s| s.has_git_head && !s.hunks.is_empty()),
                     move || {
@@ -812,9 +826,10 @@ pub(crate) fn inline_diff_peek_view(
                                     }
                                 },
                             ))
-                            .child(compact_peek_button(
+                            .child(action_button_with_tooltip(
                                 "Copy Original",
                                 "Copy the original removed lines to the clipboard",
+                                ButtonVariant::Secondary,
                                 move || {
                                     if let Some(idx) =
                                         state.with_untracked(|s| s.active_hunk().map(|(i, _)| i))
@@ -825,9 +840,10 @@ pub(crate) fn inline_diff_peek_view(
                             ))
                     },
                 ))
-                .child(compact_peek_button(
+                .child(action_button_with_tooltip(
                     "Split Diff",
                     "Open side-by-side Split Diff view",
+                    ButtonVariant::Secondary,
                     move || on_action(InlineDiffAction::OpenSplitDiff),
                 ))
                 .child(close_action_button(
@@ -935,12 +951,12 @@ fn inline_diff_preview_row(line: PreviewDiffLine) -> impl IntoElement {
         .px(px(8.0))
         .py(px(2.5))
         .rounded(px(4.0))
-        .border_l_1()
+        .border_1()
         .border_color(move || {
             if is_added {
-                diff_added_color()
+                diff_added_color().opacity(0.32)
             } else {
-                diff_deleted_color()
+                diff_deleted_color().opacity(0.32)
             }
         })
         .bg(move || {
@@ -975,35 +991,6 @@ fn inline_diff_preview_row(line: PreviewDiffLine) -> impl IntoElement {
                     .font_family(DEFAULT_CODE_FONT_STACK)
                     .text_color(move || theme().foreground),
             ),
-        )
-}
-
-/// Compact secondary pill button used for inline peek navigation and utility actions.
-fn compact_peek_button(
-    label: &'static str,
-    tooltip_text: &'static str,
-    on_press: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    button()
-        .accessibility_label(tooltip_text)
-        .tooltip(bar_tooltip(tooltip_text))
-        .on_press(on_press)
-        .cursor(Cursor::Pointer)
-        .h(px(26.0))
-        .px(px(8.0))
-        .rounded(move || theme().radius * 0.7)
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().secondary)
-        .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.opacity(0.85))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .items_center()
-        .justify_center()
-        .child(
-            text(label)
-                .text_xs()
-                .text_color(move || theme().secondary_foreground),
         )
 }
 

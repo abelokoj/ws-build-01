@@ -5,7 +5,7 @@ pub mod word_count;
 
 pub use pygments_hl::{
     PygmentsHighlighter, detect_language, ensure_pygments_highlighter, export_highlighted,
-    map_token, register_all_pygments_languages,
+    highlight_code_tokens, map_token, register_all_pygments_languages,
 };
 pub use word_count::DocumentMetrics;
 

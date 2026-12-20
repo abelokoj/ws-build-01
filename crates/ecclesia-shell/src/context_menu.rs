@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Notepad++-inspired cascading editor right-click context menu (`on_context_menu` & `Shift+F10`)
 //! with a crisp left icon gutter, compact zero-scroll top-level structure, hover-triggered side
 //! flyout submenus (`>`), and combined **Notepad++**, **VS Code**, and **Zed** power actions:
@@ -20,7 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ecclesia_search::{Base64Variant, SpellIssue, WordSpanAtCursor, base64_encode};
-use ecclesia_ui::controls::keycap;
+use ecclesia_ui::controls::{keycap, pill_badge};
+use ecclesia_ui::icons::{Icon, icon_view_tinted};
 use nsh_base::{EditorCommand, button, theme};
 use nsh_core::element::{BorderCurve, MouseEvent};
 use nsh_core::prelude::*;
@@ -196,58 +198,102 @@ impl MenuIcon {
     const fn svg_markup(self) -> &'static str {
         match self {
             Self::Cut => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><circle cx="6.5" cy="6.5" r="3.2" fill="#E04444" fill-opacity="0.22" stroke="#E04444" stroke-width="1.9"/><circle cx="6.5" cy="17.5" r="3.2" fill="#E04444" fill-opacity="0.22" stroke="#E04444" stroke-width="1.9"/><path d="M9.2 8.7L20 18.5M9.2 15.3L20 5.5" stroke="#738299" stroke-width="2" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><circle cx="6.5" cy="6.5" r="3.2" fill="#C62828" fill-opacity="0.20" stroke="#C62828" stroke-width="1.9"/><circle cx="6.5" cy="17.5" r="3.2" fill="#C62828" fill-opacity="0.20" stroke="#C62828" stroke-width="1.9"/><path d="M9.2 8.7L20 18.5M9.2 15.3L20 5.5" stroke="#3D4B5E" stroke-width="2" stroke-linecap="round"/></svg>"##
             }
             Self::Copy => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><path d="M9 17H6a2 2 0 0 1-2-2V5.5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2V7H11a2 2 0 0 0-2 2v8Z" fill="#2584EA" fill-opacity="0.24"/><path d="M9 17H6a2 2 0 0 1-2-2V5.5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2V7" stroke="#2584EA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><rect x="9" y="7" width="11" height="13.5" rx="2" fill="#2584EA" fill-opacity="0.10" stroke="#2584EA" stroke-width="1.8"/><path d="M12 11.5h5M12 15h5" stroke="#2584EA" stroke-width="1.6" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><path d="M9 17H6a2 2 0 0 1-2-2V5.5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2V7H11a2 2 0 0 0-2 2v8Z" fill="#1565C0" fill-opacity="0.22"/><path d="M9 17H6a2 2 0 0 1-2-2V5.5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2V7" stroke="#1565C0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><rect x="9" y="7" width="11" height="13.5" rx="2" fill="#1565C0" fill-opacity="0.10" stroke="#1565C0" stroke-width="1.8"/><path d="M12 11.5h5M12 15h5" stroke="#1565C0" stroke-width="1.6" stroke-linecap="round"/></svg>"##
             }
             Self::Paste => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="5" y="4.5" width="14" height="16.5" rx="2.2" fill="#D46D0B" fill-opacity="0.20" stroke="#D46D0B" stroke-width="1.8"/><rect x="8.5" y="2.5" width="7" height="3.8" rx="1.2" fill="#D46D0B" fill-opacity="0.32" stroke="#D46D0B" stroke-width="1.7"/><path d="M8.5 11.5h7M8.5 15h5" stroke="#D46D0B" stroke-width="1.7" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="5" y="4.5" width="14" height="16.5" rx="2.2" fill="#A64D00" fill-opacity="0.18" stroke="#A64D00" stroke-width="1.8"/><rect x="8.5" y="2.5" width="7" height="3.8" rx="1.2" fill="#A64D00" fill-opacity="0.28" stroke="#A64D00" stroke-width="1.7"/><path d="M8.5 11.5h7M8.5 15h5" stroke="#A64D00" stroke-width="1.7" stroke-linecap="round"/></svg>"##
             }
             Self::Delete => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><circle cx="12" cy="12" r="9" fill="#E04444" fill-opacity="0.20"/><path d="M7.5 7.5L16.5 16.5M16.5 7.5L7.5 16.5" stroke="#E04444" stroke-width="2.5" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><circle cx="12" cy="12" r="9" fill="#C62828" fill-opacity="0.18"/><path d="M7.5 7.5L16.5 16.5M16.5 7.5L7.5 16.5" stroke="#C62828" stroke-width="2.5" stroke-linecap="round"/></svg>"##
             }
             Self::SelectAll => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="4" y="3.5" width="16" height="17" rx="2.2" fill="#6874E8" fill-opacity="0.20" stroke="#6874E8" stroke-width="1.8"/><rect x="7" y="7" width="10" height="3" rx="1" fill="#6874E8"/><rect x="7" y="11.5" width="10" height="2.4" rx="0.9" fill="#6874E8" fill-opacity="0.72"/><rect x="7" y="15.3" width="7" height="2.2" rx="0.9" fill="#6874E8" fill-opacity="0.52"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="4" y="3.5" width="16" height="17" rx="2.2" fill="#4338CA" fill-opacity="0.18" stroke="#4338CA" stroke-width="1.8"/><rect x="7" y="7" width="10" height="3" rx="1" fill="#4338CA"/><rect x="7" y="11.5" width="10" height="2.4" rx="0.9" fill="#4338CA" fill-opacity="0.72"/><rect x="7" y="15.3" width="7" height="2.2" rx="0.9" fill="#4338CA" fill-opacity="0.52"/></svg>"##
             }
             Self::BeginSelect => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="6" y="6" width="12" height="12" rx="2" fill="#179A94" fill-opacity="0.20"/><path d="M8 4H5.5a1.5 1.5 0 0 0-1.5 1.5V8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16M16 20h2.5a1.5 1.5 0 0 0 1.5-1.5V16" stroke="#179A94" stroke-width="1.9" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="6" y="6" width="12" height="12" rx="2" fill="#0F766E" fill-opacity="0.18"/><path d="M8 4H5.5a1.5 1.5 0 0 0-1.5 1.5V8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16M16 20h2.5a1.5 1.5 0 0 0 1.5-1.5V16" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round"/></svg>"##
             }
             Self::Uppercase => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.5" fill="#2584EA" fill-opacity="0.18" stroke="#2584EA" stroke-width="1.6"/><path d="M5.5 16L8 8.5L10.5 16M6.3 13.6h3.4M13 16l2.6-7.5L18.2 16M13.9 13.6h3.4" stroke="#2584EA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.5" fill="#1565C0" fill-opacity="0.16" stroke="#1565C0" stroke-width="1.6"/><path d="M5.5 16L8 8.5L10.5 16M6.3 13.6h3.4M13 16l2.6-7.5L18.2 16M13.9 13.6h3.4" stroke="#1565C0" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
             }
             Self::Lowercase => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.5" fill="#6874E8" fill-opacity="0.18" stroke="#6874E8" stroke-width="1.6"/><circle cx="8.2" cy="13.5" r="2.6" stroke="#6874E8" stroke-width="1.8"/><path d="M10.8 11v5.2" stroke="#6874E8" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.6" cy="13.5" r="2.6" stroke="#6874E8" stroke-width="1.8"/><path d="M18.2 11v5.2" stroke="#6874E8" stroke-width="1.8" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.5" fill="#4338CA" fill-opacity="0.16" stroke="#4338CA" stroke-width="1.6"/><circle cx="8.2" cy="13.5" r="2.6" stroke="#4338CA" stroke-width="1.8"/><path d="M10.8 11v5.2" stroke="#4338CA" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.6" cy="13.5" r="2.6" stroke="#4338CA" stroke-width="1.8"/><path d="M18.2 11v5.2" stroke="#4338CA" stroke-width="1.8" stroke-linecap="round"/></svg>"##
             }
             Self::TitleCase => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.5" fill="#179A94" fill-opacity="0.18" stroke="#179A94" stroke-width="1.6"/><path d="M5.5 16L8.2 8.2L10.9 16M6.5 13.5h3.4" stroke="#179A94" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15.8" cy="13.6" r="2.4" stroke="#179A94" stroke-width="1.8"/><path d="M18.2 11.2v4.8" stroke="#179A94" stroke-width="1.8" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.5" fill="#0F766E" fill-opacity="0.16" stroke="#0F766E" stroke-width="1.6"/><path d="M5.5 16L8.2 8.2L10.9 16M6.5 13.5h3.4" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15.8" cy="13.6" r="2.4" stroke="#0F766E" stroke-width="1.8"/><path d="M18.2 11.2v4.8" stroke="#0F766E" stroke-width="1.8" stroke-linecap="round"/></svg>"##
             }
             Self::SentenceCase => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.5" fill="#8B57E6" fill-opacity="0.18" stroke="#8B57E6" stroke-width="1.6"/><path d="M11 9.3c-.5-.8-1.5-1.1-2.5-1.1-1.3 0-2.3.7-2.3 1.8 0 2.1 5 1.3 5 4 0 1.2-1.1 2-2.6 2-1.3 0-2.3-.5-2.8-1.3" stroke="#8B57E6" stroke-width="1.85" stroke-linecap="round"/><path d="M14.2 13.5h4.2" stroke="#8B57E6" stroke-width="1.85" stroke-linecap="round"/><circle cx="18.2" cy="16" r="1.2" fill="#8B57E6"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="2.5" y="3.5" width="19" height="17" rx="3.5" fill="#6D28D9" fill-opacity="0.16" stroke="#6D28D9" stroke-width="1.6"/><path d="M11 9.3c-.5-.8-1.5-1.1-2.5-1.1-1.3 0-2.3.7-2.3 1.8 0 2.1 5 1.3 5 4 0 1.2-1.1 2-2.6 2-1.3 0-2.3-.5-2.8-1.3" stroke="#6D28D9" stroke-width="1.85" stroke-linecap="round"/><path d="M14.2 13.5h4.2" stroke="#6D28D9" stroke-width="1.85" stroke-linecap="round"/><circle cx="18.2" cy="16" r="1.2" fill="#6D28D9"/></svg>"##
             }
             Self::WordCount => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="3" y="3.5" width="18" height="17" rx="3.5" fill="#10B981" fill-opacity="0.18" stroke="#10B981" stroke-width="1.7"/><path d="M9.5 7.5L8 16.5M15.8 7.5l-1.5 9M6.5 10.5h11M6 14h11" stroke="#10B981" stroke-width="1.85" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="3" y="3.5" width="18" height="17" rx="3.5" fill="#047857" fill-opacity="0.16" stroke="#047857" stroke-width="1.7"/><path d="M9.5 7.5L8 16.5M15.8 7.5l-1.5 9M6.5 10.5h11M6 14h11" stroke="#047857" stroke-width="1.85" stroke-linecap="round"/></svg>"##
             }
             Self::HideLines => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="4" y="4" width="5.5" height="16" rx="1.4" fill="#2584EA" fill-opacity="0.24" stroke="#2584EA" stroke-width="1.7"/><path d="M13 6.5h7M13 12h7M13 17.5h7" stroke="#2584EA" stroke-width="1.8" stroke-linecap="round"/><path d="M6.7 9.5L8.7 12l-2 2.5" stroke="#2584EA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="4" y="4" width="5.5" height="16" rx="1.4" fill="#1565C0" fill-opacity="0.22" stroke="#1565C0" stroke-width="1.7"/><path d="M13 6.5h7M13 12h7M13 17.5h7" stroke="#1565C0" stroke-width="1.8" stroke-linecap="round"/><path d="M6.7 9.5L8.7 12l-2 2.5" stroke="#1565C0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
             }
             Self::CodeMap => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="3.5" y="4" width="17" height="16" rx="2.5" fill="#DE359B" fill-opacity="0.16" stroke="#DE359B" stroke-width="1.7"/><path d="M14.5 4.5v15" stroke="#DE359B" stroke-width="1.6"/><path d="M6.5 8h5M6.5 11.5h4M6.5 15h5.5M16.8 8h1.5M16.8 11h1.5M16.8 14h1.5" stroke="#DE359B" stroke-width="1.6" stroke-linecap="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="3.5" y="4" width="17" height="16" rx="2.5" fill="#BE185D" fill-opacity="0.16" stroke="#BE185D" stroke-width="1.7"/><path d="M14.5 4.5v15" stroke="#BE185D" stroke-width="1.6"/><path d="M6.5 8h5M6.5 11.5h4M6.5 15h5.5M16.8 8h1.5M16.8 11h1.5M16.8 14h1.5" stroke="#BE185D" stroke-width="1.6" stroke-linecap="round"/></svg>"##
             }
             Self::SpellFix => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><circle cx="12" cy="12" r="8.5" fill="#10B981" fill-opacity="0.20" stroke="#10B981" stroke-width="1.8"/><path d="M8.2 12.2l2.6 2.6 5.2-5.4" stroke="#10B981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"><circle cx="12" cy="12" r="8.5" fill="#047857" fill-opacity="0.18" stroke="#047857" stroke-width="1.8"/><path d="M8.2 12.2l2.6 2.6 5.2-5.4" stroke="#047857" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
             }
         }
     }
 
-    fn data_uri(self) -> &'static str {
-        static URIS: [OnceLock<String>; 14] = [const { OnceLock::new() }; 14];
-        URIS[self.index()]
+    fn svg_markup_for_mode(self, dark_mode: bool, high_contrast: bool) -> String {
+        const PALETTE_SWAPS: [(&str, &str); 9] = [
+            ("#C62828", "#FF7B7B"),
+            ("#3D4B5E", "#B8C4D8"),
+            ("#1565C0", "#6EB5FF"),
+            ("#A64D00", "#FFB347"),
+            ("#4338CA", "#9AA4FF"),
+            ("#0F766E", "#4DE0D6"),
+            ("#6D28D9", "#C49BFF"),
+            ("#047857", "#4ADE80"),
+            ("#BE185D", "#FF7AC6"),
+        ];
+        let base = self.svg_markup();
+        if high_contrast {
+            let mut out = base.to_owned();
+            for (light_hex, _) in PALETTE_SWAPS {
+                out = out.replace(light_hex, "currentColor");
+            }
+            return out;
+        }
+        if !dark_mode {
+            return base.to_owned();
+        }
+        let mut out = base.to_owned();
+        for (light_hex, dark_hex) in PALETTE_SWAPS {
+            out = out.replace(light_hex, dark_hex);
+        }
+        out
+    }
+
+    fn data_uri_for_mode(self, dark_mode: bool, high_contrast: bool) -> &'static str {
+        static URIS: [OnceLock<String>; 14 * 3] = [const { OnceLock::new() }; 14 * 3];
+        let mode_slot = if high_contrast {
+            2
+        } else if dark_mode {
+            1
+        } else {
+            0
+        };
+        let slot = self.index() * 3 + mode_slot;
+        URIS[slot]
             .get_or_init(|| {
-                let encoded = base64_encode(self.svg_markup().as_bytes(), Base64Variant::Standard);
+                let markup = self.svg_markup_for_mode(dark_mode, high_contrast);
+                let encoded = base64_encode(markup.as_bytes(), Base64Variant::Standard);
                 format!("data:image/svg+xml;base64,{encoded}")
             })
             .as_str()
+    }
+
+    #[cfg(test)]
+    fn data_uri(self) -> &'static str {
+        self.data_uri_for_mode(false, false)
     }
 }
 
@@ -551,19 +597,21 @@ pub(crate) fn editor_context_menu_view(
 
     // 1. Core Clipboard & Selection (exact Notepad++ top 6)
     main_list = main_list
-        .child(leaf_row(
+        .child(leaf_row_with_disabled(
             Some(MenuIcon::Cut),
             "Cut",
             "Ctrl+X",
             None,
+            !has_sel,
             clear_sub,
             move || on_action(ContextMenuAction::EditorCmd(EditorCommand::Cut)),
         ))
-        .child(leaf_row(
+        .child(leaf_row_with_disabled(
             Some(MenuIcon::Copy),
             "Copy",
             "Ctrl+C",
             None,
+            !has_sel,
             clear_sub,
             move || on_action(ContextMenuAction::EditorCmd(EditorCommand::Copy)),
         ))
@@ -575,11 +623,12 @@ pub(crate) fn editor_context_menu_view(
             clear_sub,
             move || on_action(ContextMenuAction::EditorCmd(EditorCommand::Paste)),
         ))
-        .child(leaf_row(
+        .child(leaf_row_with_disabled(
             Some(MenuIcon::Delete),
             "Delete",
             "Del",
             None,
+            !has_sel,
             clear_sub,
             move || on_action(ContextMenuAction::EditorCmd(EditorCommand::DeleteForward)),
         ))
@@ -937,7 +986,7 @@ fn build_submenu_body(
                         on_action(ContextMenuAction::CopyWithSyntaxHighlighting);
                     },
                 ))
-                .child(sub_leaf_row("Copy Trimmed", "Zed", move || {
+                .child(sub_leaf_row("Copy Trimmed", "", move || {
                     on_action(ContextMenuAction::CopyTrimmedSelection);
                 }))
                 .child(menu_divider())
@@ -1089,21 +1138,37 @@ fn build_submenu_body(
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),
                             )
-                            .child(compact_chip("( )", move || {
-                                on_action(ContextMenuAction::SurroundWith('('));
-                            }))
-                            .child(compact_chip("\" \"", move || {
-                                on_action(ContextMenuAction::SurroundWith('"'));
-                            }))
-                            .child(compact_chip("` `", move || {
+                            .child(compact_chip(
+                                "( )",
+                                "Surround with parentheses",
+                                move || {
+                                    on_action(ContextMenuAction::SurroundWith('('));
+                                },
+                            ))
+                            .child(compact_chip(
+                                "\" \"",
+                                "Surround with double quotes",
+                                move || {
+                                    on_action(ContextMenuAction::SurroundWith('"'));
+                                },
+                            ))
+                            .child(compact_chip("` `", "Surround with backticks", move || {
                                 on_action(ContextMenuAction::SurroundWith('`'));
                             }))
-                            .child(compact_chip("[ ]", move || {
-                                on_action(ContextMenuAction::SurroundWith('['));
-                            }))
-                            .child(compact_chip("{ }", move || {
-                                on_action(ContextMenuAction::SurroundWith('{'));
-                            })),
+                            .child(compact_chip(
+                                "[ ]",
+                                "Surround with square brackets",
+                                move || {
+                                    on_action(ContextMenuAction::SurroundWith('['));
+                                },
+                            ))
+                            .child(compact_chip(
+                                "{ }",
+                                "Surround with curly braces",
+                                move || {
+                                    on_action(ContextMenuAction::SurroundWith('{'));
+                                },
+                            )),
                     )
                     .child(menu_divider());
             }
@@ -1402,7 +1467,18 @@ fn gutter_icon_slot(icon: Option<MenuIcon>) -> impl IntoElement {
         .items_center()
         .justify_center();
     if let Some(ic) = icon {
-        slot.child(svg(ic.data_uri()).w(px(15.0)).h(px(15.0)).flex_shrink(0.0))
+        slot.child(
+            svg(move || {
+                let _ = theme();
+                let hc = ecclesia_ui::theme::is_high_contrast();
+                let is_dark = dark();
+                SharedString::from(ic.data_uri_for_mode(is_dark, hc))
+            })
+            .w(px(15.0))
+            .h(px(15.0))
+            .flex_shrink(0.0)
+            .text_color(move || theme().popover_foreground),
+        )
     } else {
         slot
     }
@@ -1416,8 +1492,21 @@ fn leaf_row(
     on_hover: impl Fn() + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    leaf_row_with_disabled(icon, label, shortcut, test_id, false, on_hover, on_press)
+}
+
+fn leaf_row_with_disabled(
+    icon: Option<MenuIcon>,
+    label: &'static str,
+    shortcut: &'static str,
+    test_id: Option<&'static str>,
+    disabled: bool,
+    on_hover: impl Fn() + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     let mut btn = button()
         .accessibility_label(label)
+        .disabled(disabled)
         .cursor(Cursor::Pointer)
         .on_mouse_enter(move |_: &MouseEvent| on_hover())
         .on_press(on_press)
@@ -1429,7 +1518,10 @@ fn leaf_row(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .hover(|s| s.bg(move || theme().accent));
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .disabled_style(|s| s.opacity(0.45))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring));
     if let Some(tid) = test_id {
         btn = btn.test_id(tid);
     }
@@ -1476,7 +1568,9 @@ fn leaf_row_dynamic(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .hover(|s| s.bg(move || theme().accent));
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring));
     if let Some(tid) = test_id {
         btn = btn.test_id(tid);
     }
@@ -1522,6 +1616,8 @@ fn submenu_trigger_row(
     button()
         .test_id(test_id)
         .accessibility_label(label)
+        .has_popup(true)
+        .expanded(move || Some(is_open()))
         .cursor(Cursor::Pointer)
         .on_mouse_enter(move |_: &MouseEvent| on_open(kind, y_offset))
         .on_press(move || on_open(kind, y_offset))
@@ -1535,6 +1631,8 @@ fn submenu_trigger_row(
         .gap(px(6.0))
         .style_when(is_open, |s| s.bg(move || theme().accent))
         .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(gutter_icon_slot(None))
         .child(
             text(label)
@@ -1546,11 +1644,13 @@ fn submenu_trigger_row(
                 .text_color(move || theme().popover_foreground),
         )
         .child(
-            text("›")
-                .text_size(px(15.0))
-                .font_weight(FontWeight::MEDIUM)
+            view()
                 .flex_shrink(0.0)
-                .text_color(move || theme().muted_foreground),
+                .items_center()
+                .justify_center()
+                .child(icon_view_tinted(Icon::ChevronRight, 12.0, move || {
+                    theme().muted_foreground
+                })),
         )
 }
 
@@ -1572,6 +1672,8 @@ fn sub_leaf_row(
         .items_center()
         .gap(px(8.0))
         .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
                 .text_size(px(12.5))
@@ -1610,6 +1712,8 @@ fn swatch_row(
         .items_center()
         .gap(px(8.0))
         .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             view()
                 .w(px(11.0))
@@ -1629,18 +1733,25 @@ fn swatch_row(
         )
 }
 
-fn compact_chip(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+fn compact_chip(
+    label: &'static str,
+    a11y_label: &'static str,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     button()
-        .accessibility_label(label)
+        .accessibility_label(a11y_label)
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .px(px(7.0))
         .py(px(3.0))
         .rounded(px(5.0))
+        .border_curve(BorderCurve::Continuous)
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().secondary)
         .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
                 .text_xs()
@@ -1673,23 +1784,33 @@ fn menu_item(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
+        .accessibility_label(label)
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .w_full()
         .px(px(8.0))
         .py(px(5.0))
         .rounded(px(5.0))
+        .border_curve(BorderCurve::Continuous)
         .flex_row()
         .items_center()
         .gap_2()
         .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_left()
                 .text_xs()
                 .text_color(move || theme().popover_foreground),
         )
-        .child(view().flex_1())
-        .child(when(move || !shortcut.is_empty(), move || keycap(shortcut)))
+        .child(when(
+            move || !shortcut.is_empty(),
+            move || view().flex_shrink(0.0).child(keycap(shortcut)),
+        ))
 }
 
 fn menu_item_dynamic(
@@ -1698,24 +1819,34 @@ fn menu_item_dynamic(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
+        .accessibility_label(label.clone())
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .w_full()
         .px(px(8.0))
         .py(px(5.0))
         .rounded(px(5.0))
+        .border_curve(BorderCurve::Continuous)
         .flex_row()
         .items_center()
         .gap_2()
         .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_left()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().popover_foreground),
         )
-        .child(view().flex_1())
-        .child(when(move || !badge.is_empty(), move || keycap(badge)))
+        .child(when(
+            move || !badge.is_empty(),
+            move || view().flex_shrink(0.0).child(pill_badge(badge)),
+        ))
 }
 
 /// Reactive state for the VS Code-style click / `Ctrl+.` Spell Quick-Fix popover.
@@ -1751,6 +1882,24 @@ pub(crate) enum SpellQuickFixAction {
     Close,
 }
 
+/// Clamps the Spell Quick-Fix popover (`304 x 340` max) cleanly inside the active window bounds.
+#[must_use]
+fn compute_spell_popover_anchor(x: f32, y: f32, viewport_w: f32, viewport_h: f32) -> (f32, f32) {
+    let vw = if viewport_w > 100.0 {
+        viewport_w
+    } else {
+        1280.0
+    };
+    let vh = if viewport_h > 100.0 {
+        viewport_h
+    } else {
+        800.0
+    };
+    let left_x = x.clamp(12.0, (vw - 304.0 - 12.0).max(12.0));
+    let top_y = y.clamp(42.0, (vh - 340.0 - 14.0).max(42.0));
+    (left_x, top_y)
+}
+
 /// Renders the compact VS Code-style Spell Quick-Fix popover when the user clicks a misspelled
 /// word or presses `Ctrl+.` on one.
 pub(crate) fn spell_quick_fix_popover_view(
@@ -1761,8 +1910,9 @@ pub(crate) fn spell_quick_fix_popover_view(
     let Some(issue) = snap.issue else {
         return view().w(px(0.0)).h(px(0.0));
     };
-    let left_x = snap.x.clamp(12.0, 1480.0);
-    let top_y = snap.y.clamp(42.0, 560.0);
+    let anchor_x = snap.x;
+    let anchor_y = snap.y;
+    let viewport = signal((1280.0_f32, 800.0_f32));
     let word = issue.word.clone();
     let word_for_add = word.clone();
     let word_for_ignore = word.clone();
@@ -1822,6 +1972,9 @@ pub(crate) fn spell_quick_fix_popover_view(
         .bottom_0()
         .left_0()
         .right_0()
+        .on_layout(move |b: &Bounds<Points>| {
+            viewport.set((b.size.width.0.max(320.0), b.size.height.0.max(240.0)));
+        })
         .child(
             button()
                 .accessibility_label("Dismiss Spell Quick Fix")
@@ -1836,13 +1989,24 @@ pub(crate) fn spell_quick_fix_popover_view(
             view()
                 .test_id("spell-quick-fix-popover")
                 .absolute()
-                .left(px(left_x))
-                .top(px(top_y))
+                .left(move || {
+                    let (vw, vh) = viewport.get();
+                    px(compute_spell_popover_anchor(anchor_x, anchor_y, vw, vh).0)
+                })
+                .top(move || {
+                    let (vw, vh) = viewport.get();
+                    px(compute_spell_popover_anchor(anchor_x, anchor_y, vw, vh).1)
+                })
                 .w(px(304.0))
-                .max_h(px(340.0))
+                .max_h(move || {
+                    let (_, vh) = viewport.get();
+                    px((vh - 56.0).clamp(180.0, 340.0))
+                })
                 .flex_col()
                 .overflow_hidden()
                 .rounded(px(10.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_md()
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -1858,20 +2022,28 @@ pub(crate) fn spell_quick_fix_popover_view(
                         .border_color(move || theme().border)
                         .child(
                             text(format!("Quick Fix: \"{word}\""))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().popover_foreground),
                         )
-                        .child(view().flex_1())
                         .child(
                             button()
                                 .accessibility_label("Close Spell Quick Fix")
                                 .cursor(Cursor::Pointer)
                                 .on_press(move || on_action(SpellQuickFixAction::Close))
+                                .flex_shrink(0.0)
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
+                                .border_curve(BorderCurve::Continuous)
                                 .hover(|s| s.bg(move || theme().accent))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .child(
                                     text("Esc")
                                         .text_xs()
@@ -1964,6 +2136,20 @@ mod tests {
                 "menu icon {icon:?} rendered too few pixels ({visible})"
             );
             assert!(icon.data_uri().starts_with("data:image/svg+xml;base64,"));
+            let dark_svg = icon.svg_markup_for_mode(true, false);
+            assert_ne!(markup, dark_svg);
+            let hc_svg = icon.svg_markup_for_mode(false, true);
+            assert!(hc_svg.contains("currentColor"));
         }
+    }
+
+    #[test]
+    fn compute_spell_popover_anchor_clamps_to_narrow_and_standard_viewports() {
+        let (x, y) = compute_spell_popover_anchor(1200.0, 760.0, 900.0, 600.0);
+        assert!(x + 304.0 <= 900.0 - 11.5);
+        assert!(y + 340.0 <= 600.0 - 13.5);
+        let (dx, dy) = compute_spell_popover_anchor(1200.0, 760.0, 0.0, 0.0);
+        assert!(dx + 304.0 <= 1280.0 - 11.5);
+        assert!(dy + 340.0 <= 800.0 - 13.5);
     }
 }

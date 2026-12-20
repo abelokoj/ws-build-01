@@ -420,6 +420,40 @@ pub fn register_all_pygments_languages() {
     ensure_pygments_highlighter("rust");
 }
 
+/// Tokenizes `code` for `lang` using `pygments-rs` and returns byte ranges mapped onto NSH's
+/// semantic [`EditorToken`] palette (omitting unstyled / whitespace tokens).
+///
+/// Normalizes Typst documentation aliases (`"typ"`, `"typc"`, `"typst"`, `"example"`,
+/// `"examplec"`, `"preview"`, `"previewc"`, case-insensitively) to `"typst"`.
+#[must_use]
+pub fn highlight_code_tokens(lang: &str, code: &str) -> Vec<(Range<usize>, EditorToken)> {
+    let trimmed = lang.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || code.is_empty() {
+        return Vec::new();
+    }
+    let normalized = match trimmed.as_str() {
+        "typ" | "typc" | "typst" | "example" | "examplec" | "preview" | "previewc" => "typst",
+        other => other,
+    };
+    let Some(lexer) = pygments_rs::lexer_by_name(normalized) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut toks = lexer.tokenize(code);
+    while let Some((ty, span)) = toks.next_span() {
+        if span.start >= span.end || span.end > code.len() {
+            continue;
+        }
+        if code[span.clone()].bytes().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if let Some(et) = map_token(ty) {
+            out.push((span, et));
+        }
+    }
+    out
+}
+
 /// Exports `code` using any of `pygments-rs`'s 14 pure-text formatters (`html`, `svg`, `latex`,
 /// `rtf`, `terminal16m`, etc.) and 49 built-in styles (`monokai`, `dracula`, `github-dark`, etc.).
 #[must_use]
@@ -523,5 +557,46 @@ mod tests {
         assert!(hl.line_states[3].is_some());
         assert_eq!(hl.frontier, 2);
         assert_eq!(hl.high_water, 5);
+    }
+
+    #[test]
+    fn highlight_code_tokens_normalizes_typst_aliases_and_emits_semantic_tokens() {
+        let sample = "#set page(width: 3cm, numbering: \"1.\")";
+        let tokens = highlight_code_tokens("typst", sample);
+        assert!(
+            !tokens.is_empty(),
+            "expected non-empty syntax tokens for Typst snippet"
+        );
+        for (range, _) in &tokens {
+            assert!(range.start < range.end && range.end <= sample.len());
+            assert!(
+                !sample[range.clone()].trim().is_empty(),
+                "whitespace tokens should be omitted"
+            );
+        }
+        assert!(
+            tokens.iter().any(|(_, t)| *t == EditorToken::Keyword),
+            "expected Keyword token in Typst snippet, got: {tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|(_, t)| *t == EditorToken::String),
+            "expected String token in Typst snippet, got: {tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|(_, t)| *t == EditorToken::Number),
+            "expected Number token in Typst snippet, got: {tokens:?}"
+        );
+
+        // Verify case-insensitive alias normalization matches `"typst"` output identically.
+        for alias in ["typ", "typc", "TYPST", "example", "EXAMPLEC"] {
+            assert_eq!(
+                highlight_code_tokens(alias, sample),
+                tokens,
+                "alias `{alias}` should normalize to `typst`"
+            );
+        }
+
+        assert!(highlight_code_tokens("nonexistent_lang_xyz", sample).is_empty());
+        assert!(highlight_code_tokens("typst", "").is_empty());
     }
 }

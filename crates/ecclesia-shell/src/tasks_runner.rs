@@ -11,15 +11,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ecclesia_ui::controls::{
-    ButtonVariant, action_button, bar_tooltip, close_action_button, keycap, pill_badge,
-};
+use ecclesia_ui::controls::{bar_tooltip, close_action_button, keycap, pill_badge};
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, input, theme};
-use nsh_core::element::AdaptiveColor;
+use nsh_core::element::{AdaptiveColor, BorderCurve};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
+
+use crate::mini_animate::{MotionMode, modal_enter_motion};
 
 /// Maximum number of `Makefile` targets surfaced during automatic workspace discovery.
 const MAX_MAKEFILE_TARGETS: usize = 8;
@@ -652,6 +652,8 @@ pub(crate) fn tasks_modal_view(
         },
     );
 
+    let modal_motion = modal_enter_motion(MotionMode::resolve(true, false, reduce_motion()));
+
     view()
         .absolute()
         .inset_0()
@@ -667,6 +669,7 @@ pub(crate) fn tasks_modal_view(
         )
         .child(
             view()
+                .bind_motion(&modal_motion)
                 .test_id("tasks-modal")
                 .w(px(760.0))
                 .h(px(520.0))
@@ -674,6 +677,7 @@ pub(crate) fn tasks_modal_view(
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
+                .shadow_lg()
                 .flex_col()
                 .overflow_hidden()
                 // 1. Header Strip
@@ -704,10 +708,13 @@ pub(crate) fn tasks_modal_view(
                             })
                         }))
                         .child(view().flex_1())
-                        .child(
+                        .child({
+                            let refresh_hovered = signal(false);
                             button()
                                 .accessibility_label("Refresh Workspace Tasks")
                                 .tooltip(bar_tooltip("Re-scan workspace and cursor runnables"))
+                                .on_mouse_enter(move |_: &MouseEvent| refresh_hovered.set(true))
+                                .on_mouse_leave(move |_: &MouseEvent| refresh_hovered.set(false))
                                 .on_press(move || on_action(TasksModalAction::RefreshTasks))
                                 .cursor(Cursor::Pointer)
                                 .h(px(28.0))
@@ -717,19 +724,24 @@ pub(crate) fn tasks_modal_view(
                                 .border_color(move || theme().border)
                                 .bg(move || theme().secondary)
                                 .hover(|s| s.bg(move || theme().accent))
-                                .active(|s| s.opacity(0.85))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .flex_row()
                                 .items_center()
                                 .gap(px(5.0))
                                 .child(icon_view(Icon::RefreshCw, 12.0))
-                                .child(
-                                    text("Refresh")
-                                        .text_xs()
-                                        .text_color(move || theme().secondary_foreground),
-                                ),
-                        )
+                                .child(text("Refresh").text_xs().text_color(move || {
+                                    if refresh_hovered.get() {
+                                        theme().accent_foreground
+                                    } else {
+                                        theme().secondary_foreground
+                                    }
+                                }))
+                        })
                         .child(close_action_button(
-                            "Close (Esc)",
+                            "Close",
                             "Close Tasks Runner (Esc)",
                             move || on_action(TasksModalAction::Close),
                         )),
@@ -748,6 +760,7 @@ pub(crate) fn tasks_modal_view(
                         .child(icon_view(Icon::Search, 15.0))
                         .child(
                             input()
+                                .label("Filter workspace tasks")
                                 .value(move || state.with(|s| s.query.clone()))
                                 .on_change(move |next: &str| {
                                     let owned = next.to_owned();
@@ -825,6 +838,19 @@ pub(crate) fn tasks_modal_view(
                                     let source = task.source;
                                     let has_detail = !task.detail.is_empty();
                                     let detail_text = task.detail.clone();
+                                    let row_a11y = format!(
+                                        "Select and run task {} ({})",
+                                        task.label,
+                                        source.badge()
+                                    );
+                                    let run_a11y = format!("Run {}", task.label);
+                                    let is_selected = move || {
+                                        state.with(|s| {
+                                            let count = s.filtered_tasks().len();
+                                            count > 0 && s.selected_idx.min(count - 1) == idx
+                                        })
+                                    };
+                                    let run_hovered = signal(false);
 
                                     view()
                                         .w_full()
@@ -833,20 +859,14 @@ pub(crate) fn tasks_modal_view(
                                         .rounded(px(7.0))
                                         .border_1()
                                         .border_color(move || {
-                                            if state.with(|s| {
-                                                let count = s.filtered_tasks().len();
-                                                count > 0 && s.selected_idx.min(count - 1) == idx
-                                            }) {
+                                            if is_selected() {
                                                 theme().primary
                                             } else {
                                                 theme().border.opacity(0.6)
                                             }
                                         })
                                         .bg(move || {
-                                            if state.with(|s| {
-                                                let count = s.filtered_tasks().len();
-                                                count > 0 && s.selected_idx.min(count - 1) == idx
-                                            }) {
+                                            if is_selected() {
                                                 theme().secondary
                                             } else {
                                                 theme().popover
@@ -857,7 +877,8 @@ pub(crate) fn tasks_modal_view(
                                         .gap_2()
                                         .child(
                                             button()
-                                                .accessibility_label("Select and run workspace task")
+                                                .accessibility_label(row_a11y)
+                                                .selected(is_selected)
                                                 .on_press(move || {
                                                     state.update(|s| s.selected_idx = idx);
                                                     on_action(TasksModalAction::RunTask(
@@ -871,6 +892,11 @@ pub(crate) fn tasks_modal_view(
                                                 .py(px(2.0))
                                                 .rounded(px(5.0))
                                                 .hover(|s| s.bg(move || theme().accent))
+                                                .active(|s| s.opacity(0.84))
+                                                .focus_visible(|s| {
+                                                    s.outline(px(2.0))
+                                                        .outline_color(move || theme().ring)
+                                                })
                                                 .flex_col()
                                                 .items_start()
                                                 .gap(px(3.0))
@@ -910,6 +936,7 @@ pub(crate) fn tasks_modal_view(
                                                                 .child(
                                                                     text(task.label.clone())
                                                                         .text_xs()
+                                                                        .number_of_lines(1)
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
@@ -921,21 +948,32 @@ pub(crate) fn tasks_modal_view(
                                                         .child(when(
                                                             move || has_detail,
                                                             move || {
-                                                                text(detail_text.clone())
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(move || {
-                                                                        theme().muted_foreground
-                                                                    })
+                                                                view()
+                                                                    .min_w(px(0.0))
+                                                                    .max_w(px(180.0))
+                                                                    .flex_shrink(0.0)
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        text(detail_text.clone())
+                                                                            .text_size(px(11.0))
+                                                                            .number_of_lines(1)
+                                                                            .text_color(move || {
+                                                                                theme()
+                                                                                    .muted_foreground
+                                                                            }),
+                                                                    )
                                                             },
                                                         )),
                                                 )
                                                 .child(
                                                     view()
                                                         .w_full()
+                                                        .min_w(px(0.0))
                                                         .overflow_hidden()
                                                         .child(
                                                             text(task.command.clone())
                                                                 .text_size(px(11.0))
+                                                                .number_of_lines(1)
                                                                 .font_family(
                                                                     DEFAULT_CODE_FONT_STACK,
                                                                 )
@@ -945,16 +983,73 @@ pub(crate) fn tasks_modal_view(
                                                         ),
                                                 ),
                                         )
-                                        .child(action_button(
-                                            "Run",
-                                            ButtonVariant::Primary,
-                                            move || {
-                                                state.update(|s| s.selected_idx = idx);
-                                                on_action(TasksModalAction::RunTask(
-                                                    task_for_run.clone(),
-                                                ));
-                                            },
-                                        ))
+                                        .child(
+                                            button()
+                                                .accessibility_label(run_a11y)
+                                                .on_mouse_enter(move |_: &MouseEvent| {
+                                                    run_hovered.set(true);
+                                                })
+                                                .on_mouse_leave(move |_: &MouseEvent| {
+                                                    run_hovered.set(false);
+                                                })
+                                                .on_press(move || {
+                                                    state.update(|s| s.selected_idx = idx);
+                                                    on_action(TasksModalAction::RunTask(
+                                                        task_for_run.clone(),
+                                                    ));
+                                                })
+                                                .cursor(Cursor::Pointer)
+                                                .h(px(28.0))
+                                                .px(px(11.0))
+                                                .flex_shrink(0.0)
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(move || theme().radius * 0.75)
+                                                .border_curve(BorderCurve::Continuous)
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if is_selected() {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().border
+                                                    }
+                                                })
+                                                .bg(move || {
+                                                    if is_selected() {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().secondary
+                                                    }
+                                                })
+                                                .hover(move |s| {
+                                                    s.bg(move || {
+                                                        if is_selected() {
+                                                            theme().primary.opacity(0.88)
+                                                        } else {
+                                                            theme().accent
+                                                        }
+                                                    })
+                                                })
+                                                .active(|s| s.opacity(0.84))
+                                                .focus_visible(|s| {
+                                                    s.outline(px(2.0))
+                                                        .outline_color(move || theme().ring)
+                                                })
+                                                .child(
+                                                    text("Run")
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || {
+                                                            if is_selected() {
+                                                                theme().primary_foreground
+                                                            } else if run_hovered.get() {
+                                                                theme().accent_foreground
+                                                            } else {
+                                                                theme().secondary_foreground
+                                                            }
+                                                        }),
+                                                ),
+                                        )
                                 },
                             )),
                     ),
@@ -980,16 +1075,23 @@ pub(crate) fn tasks_modal_view(
                         .child(footer_label("Close"))
                         .child(view().flex_1())
                         .child(
-                            text(move || {
-                                state.with(|s| {
-                                    s.last_run_label
-                                        .as_deref()
-                                        .map(|lbl| format!("Last run: {lbl}"))
-                                        .unwrap_or_default()
-                                })
-                            })
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
+                            view()
+                                .min_w(px(0.0))
+                                .max_w(px(260.0))
+                                .overflow_hidden()
+                                .child(
+                                    text(move || {
+                                        state.with(|s| {
+                                            s.last_run_label
+                                                .as_deref()
+                                                .map(|lbl| format!("Last run: {lbl}"))
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                    .text_xs()
+                                    .number_of_lines(1)
+                                    .text_color(move || theme().muted_foreground),
+                                ),
                         ),
                 ),
         )

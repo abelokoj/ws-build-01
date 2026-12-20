@@ -590,7 +590,7 @@ impl RailIcon {
         family_idx: usize,
         dark_mode: bool,
     ) -> String {
-        let palette = ThemeIconPalette::for_family_index(family_idx);
+        let palette = ThemeIconPalette::for_family_index_for_mode(family_idx, dark_mode);
         let base = if matches!(pack, RailIconPack::AcrobatModel) {
             PACK_ACROBAT_MODEL_SVGS[self.index()].to_owned()
         } else {
@@ -784,8 +784,162 @@ impl ThemeIconPalette {
         },
     ];
 
-    const fn for_family_index(idx: usize) -> Self {
-        Self::ALL[idx % Self::ALL.len()]
+    /// Luminance-lifted Dark-mode icon palettes paired with each built-in [`crate::theme::FAMILIES`]
+    /// entry so every theme-synced icon maintains >= 3.0:1 WCAG 1.4.11 contrast on dark sidebars and
+    /// toolbars across all 9 theme families.
+    const DARK_ALL: [Self; crate::theme::FAMILIES.len()] = [
+        // 0: Ecclesia Cobalt ("ecclesia-neutral")
+        Self {
+            bright: "#5BA8FF",
+            deep: "#4E8CFF",
+            soft: "#93B4E8",
+            warm: "#FFBC3B",
+            warm_deep: "#F59E2D",
+            mint: "#34D399",
+            mint_deep: "#2CC48D",
+            violet: "#A78BFA",
+            violet_deep: "#9B7AF5",
+            rose: "#FB7185",
+            rose_deep: "#F8667E",
+        },
+        // 1: Dracula ("dracula")
+        Self {
+            bright: "#BD93F9",
+            deep: "#A87BF5",
+            soft: "#F58AD0",
+            warm: "#FFB86C",
+            warm_deep: "#F59E42",
+            mint: "#50FA7B",
+            mint_deep: "#3EE07A",
+            violet: "#FF79C6",
+            violet_deep: "#F26AB6",
+            rose: "#FF85CB",
+            rose_deep: "#F56588",
+        },
+        // 2: Material ("material")
+        Self {
+            bright: "#80CBC4",
+            deep: "#4DB6AC",
+            soft: "#8ED5CF",
+            warm: "#FFCB6B",
+            warm_deep: "#F5A623",
+            mint: "#4DD0E1",
+            mint_deep: "#26C6DA",
+            violet: "#4DB6AC",
+            violet_deep: "#38B2A6",
+            rose: "#FF9E64",
+            rose_deep: "#F58245",
+        },
+        // 3: Tokyo Night ("tokyo-night")
+        Self {
+            bright: "#7AA2F7",
+            deep: "#6A91EC",
+            soft: "#BB9AF7",
+            warm: "#FFA974",
+            warm_deep: "#F28B50",
+            mint: "#4FD6BE",
+            mint_deep: "#2AC3DE",
+            violet: "#B495F5",
+            violet_deep: "#9D7CD8",
+            rose: "#F7768E",
+            rose_deep: "#F06782",
+        },
+        // 4: Catppuccin ("catppuccin")
+        Self {
+            bright: "#CBA6F7",
+            deep: "#B48CF2",
+            soft: "#F5C2E7",
+            warm: "#FAB387",
+            warm_deep: "#F29B5C",
+            mint: "#56D0E0",
+            mint_deep: "#38BDD0",
+            violet: "#E580F5",
+            violet_deep: "#D66BE8",
+            rose: "#F38BA8",
+            rose_deep: "#EC7599",
+        },
+        // 5: Crimson Slate ("crimson-slate")
+        Self {
+            bright: "#FB7185",
+            deep: "#F46078",
+            soft: "#F09CAE",
+            warm: "#FF9E64",
+            warm_deep: "#F58642",
+            mint: "#F472B6",
+            mint_deep: "#EC5CA4",
+            violet: "#FB6F8C",
+            violet_deep: "#F25B78",
+            rose: "#FDA4AF",
+            rose_deep: "#F46B84",
+        },
+        // 6: Paper Typst ("paper-typst")
+        Self {
+            bright: "#38BDF8",
+            deep: "#2EA8E6",
+            soft: "#8CC8E8",
+            warm: "#22D3EE",
+            warm_deep: "#1EC2DE",
+            mint: "#2DD4BF",
+            mint_deep: "#24C2B0",
+            violet: "#56B4F5",
+            violet_deep: "#429EE8",
+            rose: "#6EA8FE",
+            rose_deep: "#5A94F5",
+        },
+        // 7: Forest Pine ("forest-pine")
+        Self {
+            bright: "#34D399",
+            deep: "#2AC089",
+            soft: "#82D1AC",
+            warm: "#FBBF24",
+            warm_deep: "#EEA422",
+            mint: "#2DD4BF",
+            mint_deep: "#26C0AE",
+            violet: "#3ED69E",
+            violet_deep: "#2EC28D",
+            rose: "#A3E635",
+            rose_deep: "#8ED42A",
+        },
+        // 8: Amethyst Dusk ("amethyst-dusk")
+        Self {
+            bright: "#C084FC",
+            deep: "#AC72F5",
+            soft: "#D5B4F5",
+            warm: "#F472B6",
+            warm_deep: "#EB5DA6",
+            mint: "#A78BFA",
+            mint_deep: "#9678F2",
+            violet: "#D09CFF",
+            violet_deep: "#B882FA",
+            rose: "#FB7185",
+            rose_deep: "#F4627B",
+        },
+    ];
+
+    const fn for_family_index_for_mode(idx: usize, dark_mode: bool) -> Self {
+        let table = if dark_mode {
+            &Self::DARK_ALL
+        } else {
+            &Self::ALL
+        };
+        table[idx % table.len()]
+    }
+
+    #[cfg(test)]
+    const fn all_colors(self) -> [(&'static str, &'static str); 11] {
+        [
+            ("bright", self.bright),
+            ("deep", self.deep),
+            ("soft", self.soft),
+            ("warm", self.warm),
+            ("warm_deep", self.warm_deep),
+            ("mint", self.mint),
+            ("mint_deep", self.mint_deep),
+            ("violet", self.violet),
+            ("violet_deep", self.violet_deep),
+            ("rose", self.rose),
+            ("rose_deep", self.rose_deep),
+        ]
     }
 
     fn apply_to_svg(self, base_svg: &str, pack: RailIconPack) -> String {
@@ -960,7 +1114,7 @@ pub(crate) fn apply_acrobat_theme_palette_for_mode(
     family_idx: usize,
     dark_mode: bool,
 ) -> String {
-    let recolored = ThemeIconPalette::for_family_index(family_idx)
+    let recolored = ThemeIconPalette::for_family_index_for_mode(family_idx, dark_mode)
         .apply_to_svg(base_svg, RailIconPack::AcrobatModel);
     let moat = if dark_mode { "#161B22" } else { "#FFFFFF" };
     recolored.replace("#FEFEFE", moat)
@@ -971,11 +1125,11 @@ pub(crate) fn apply_acrobat_theme_palette_for_mode(
 pub fn rail_icon_view(icon: RailIcon, pack: RailIconPack, size_px: f32) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
-        let dark = active_dark_mode();
+        let is_dark = nsh_core::prelude::dark();
         if crate::icons::icons_follow_theme() {
-            icon.themed_data_uri_for_mode(pack, active_theme_family_index(), dark)
+            icon.themed_data_uri_for_mode(pack, active_theme_family_index(), is_dark)
         } else {
-            icon.data_uri_for_mode(pack, dark)
+            icon.data_uri_for_mode(pack, is_dark)
         }
     })
     .w(px(size_px))
@@ -993,12 +1147,12 @@ pub fn rail_icon_view_reactive(
 ) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
-        let dark = active_dark_mode();
+        let is_dark = nsh_core::prelude::dark();
         let p = pack();
         if crate::icons::icons_follow_theme() {
-            icon.themed_data_uri_for_mode(p, active_theme_family_index(), dark)
+            icon.themed_data_uri_for_mode(p, active_theme_family_index(), is_dark)
         } else {
-            icon.data_uri_for_mode(p, dark)
+            icon.data_uri_for_mode(p, is_dark)
         }
     })
     .w(move || px(size_px()))
@@ -1019,12 +1173,12 @@ pub fn rail_icon_view_themed(
 ) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
-        let dark = active_dark_mode();
+        let is_dark = nsh_core::prelude::dark();
         let p = pack();
         if sync_with_theme() {
-            icon.themed_data_uri_for_mode(p, family_idx(), dark)
+            icon.themed_data_uri_for_mode(p, family_idx(), is_dark)
         } else {
-            icon.data_uri_for_mode(p, dark)
+            icon.data_uri_for_mode(p, is_dark)
         }
     })
     .w(move || px(size_px()))
@@ -1243,5 +1397,65 @@ mod tests {
             search_dark.contains("#F2B824") && search_dark.contains("#FDE68A"),
             "Dark-mode Search icon must use luminous gold & warm highlight arc"
         );
+    }
+
+    fn hex_luminance(hex: &str) -> f64 {
+        let hex = hex.strip_prefix('#').expect("hex color");
+        let ch = |range: std::ops::Range<usize>| {
+            let v = f64::from(u8::from_str_radix(&hex[range], 16).expect("hex byte")) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(0..2) + 0.7152 * ch(2..4) + 0.0722 * ch(4..6)
+    }
+
+    fn hex_contrast(a: &str, b: &str) -> f64 {
+        let la = hex_luminance(a);
+        let lb = hex_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn dark_mode_theme_icon_palettes_meet_wcag_non_text_contrast_across_all_families() {
+        let dark_surfaces = ["#21222C", "#1A1A1A", "#16161E", "#181825", "#282A36"];
+        for (fam_idx, family) in crate::theme::FAMILIES.iter().enumerate() {
+            let palette = ThemeIconPalette::for_family_index_for_mode(fam_idx, true);
+            for (slot, color) in palette.all_colors() {
+                for surface in dark_surfaces {
+                    let ratio = hex_contrast(color, surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "Dark ThemeIconPalette {} slot `{slot}` ({color}) on {surface} contrast {ratio:.2}:1 < 3.0:1",
+                        family.id
+                    );
+                }
+            }
+            for icon in [RailIcon::Home, RailIcon::Explorer, RailIcon::Workspaces] {
+                let light_svg =
+                    icon.themed_svg_for_mode(RailIconPack::AcrobatModel, fam_idx, false);
+                let dark_svg = icon.themed_svg_for_mode(RailIconPack::AcrobatModel, fam_idx, true);
+                assert_ne!(
+                    light_svg, dark_svg,
+                    "Dark-mode themed SVG for {icon:?} must lift luminance for {}",
+                    family.id
+                );
+                assert!(
+                    !dark_svg.contains("#FEFEFE") && !dark_svg.contains("__THEME_SLOT_"),
+                    "Dark-mode themed SVG for {icon:?} leaked placeholders for {}",
+                    family.id
+                );
+                let drawing = nsh_core::svg::drawing(&dark_svg).unwrap_or_else(|e| {
+                    panic!(
+                        "Dark-mode themed SVG for {icon:?} failed for {}: {e}",
+                        family.id
+                    )
+                });
+                assert!(!drawing.ops.is_empty());
+            }
+        }
     }
 }

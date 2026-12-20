@@ -192,47 +192,47 @@ impl FileTypeIcon {
     #[must_use]
     const fn palette(self, dark_mode: bool) -> (&'static str, &'static str) {
         match (self, dark_mode) {
-            (Self::Typst, false) => ("#148E88", "0.22"),
+            (Self::Typst, false) => ("#0F7C76", "0.22"),
             (Self::Typst, true) => ("#36D4CB", "0.26"),
-            (Self::Markdown, false) => ("#2276E0", "0.21"),
+            (Self::Markdown, false) => ("#1B66C9", "0.21"),
             (Self::Markdown, true) => ("#5EA8FF", "0.26"),
             (Self::PlainText, false) => ("#4F647E", "0.20"),
             (Self::PlainText, true) => ("#9EB5D1", "0.24"),
-            (Self::Note, false) => ("#854CE6", "0.21"),
+            (Self::Note, false) => ("#7C42DB", "0.21"),
             (Self::Note, true) => ("#B589FF", "0.26"),
-            (Self::Rust, false) => ("#CC5614", "0.22"),
+            (Self::Rust, false) => ("#B84B0E", "0.22"),
             (Self::Rust, true) => ("#FF8C4B", "0.26"),
-            (Self::Python, false) => ("#2972B6", "0.22"),
+            (Self::Python, false) => ("#2468A8", "0.22"),
             (Self::Python, true) => ("#5FB0FA", "0.26"),
-            (Self::JavaScript, false) => ("#C58B00", "0.23"),
+            (Self::JavaScript, false) => ("#9A6B00", "0.23"),
             (Self::JavaScript, true) => ("#F6C544", "0.26"),
-            (Self::TypeScript, false) => ("#246AD4", "0.22"),
+            (Self::TypeScript, false) => ("#1F60C4", "0.22"),
             (Self::TypeScript, true) => ("#5EA2FF", "0.26"),
-            (Self::Html, false) => ("#D84E24", "0.22"),
+            (Self::Html, false) => ("#C2421B", "0.22"),
             (Self::Html, true) => ("#FF7E57", "0.26"),
-            (Self::Css, false) => ("#4C60E6", "0.22"),
+            (Self::Css, false) => ("#4457D9", "0.22"),
             (Self::Css, true) => ("#8294FF", "0.26"),
-            (Self::Json, false) => ("#1C9456", "0.22"),
+            (Self::Json, false) => ("#168049", "0.22"),
             (Self::Json, true) => ("#45D488", "0.26"),
-            (Self::Config, false) => ("#6B5BD2", "0.21"),
+            (Self::Config, false) => ("#6252C7", "0.21"),
             (Self::Config, true) => ("#A395FF", "0.26"),
-            (Self::BibTex, false) => ("#9D4EDD", "0.22"),
+            (Self::BibTex, false) => ("#8B40C9", "0.22"),
             (Self::BibTex, true) => ("#C88BFF", "0.26"),
             (Self::Latex, false) => ("#117E68", "0.22"),
             (Self::Latex, true) => ("#3AD1B2", "0.26"),
-            (Self::Pdf, false) => ("#D6303F", "0.22"),
+            (Self::Pdf, false) => ("#C72837", "0.22"),
             (Self::Pdf, true) => ("#FF6B79", "0.26"),
-            (Self::Spreadsheet, false) => ("#1E8E4E", "0.22"),
+            (Self::Spreadsheet, false) => ("#187E44", "0.22"),
             (Self::Spreadsheet, true) => ("#4AD183", "0.26"),
-            (Self::Shell, false) => ("#1D8A56", "0.22"),
+            (Self::Shell, false) => ("#167B4B", "0.22"),
             (Self::Shell, true) => ("#44CE8B", "0.26"),
-            (Self::Code, false) => ("#525FE0", "0.21"),
+            (Self::Code, false) => ("#4A56D4", "0.21"),
             (Self::Code, true) => ("#8692FF", "0.26"),
-            (Self::Image, false) => ("#C436A8", "0.22"),
+            (Self::Image, false) => ("#B52E9A", "0.22"),
             (Self::Image, true) => ("#F074D7", "0.26"),
-            (Self::Database, false) => ("#0D82B5", "0.22"),
+            (Self::Database, false) => ("#0A73A1", "0.22"),
             (Self::Database, true) => ("#45BFEF", "0.26"),
-            (Self::Generic, false) => ("#2B84E3", "0.20"),
+            (Self::Generic, false) => ("#1F6EC4", "0.20"),
             (Self::Generic, true) => ("#65B0FF", "0.25"),
         }
     }
@@ -241,7 +241,7 @@ impl FileTypeIcon {
     #[must_use]
     pub fn to_svg(self, dark_mode: bool) -> String {
         let (c, op) = self.palette(dark_mode);
-        let accent2 = if dark_mode { "#F6C544" } else { "#D4930A" };
+        let accent2 = if dark_mode { "#F6C544" } else { "#9A6B00" };
 
         // Specialized non-page silhouettes for Image & Database; crisp folded document sheet with
         // distinctive emblem for all file/code/markup types.
@@ -368,8 +368,8 @@ pub fn file_type_icon_view(
 ) -> impl IntoElement {
     svg(move || {
         let _ = nsh_base::theme();
-        let dark = crate::rail_icons::active_dark_mode();
-        kind.data_uri(dark)
+        let is_dark = nsh_core::prelude::dark();
+        kind.data_uri(is_dark)
     })
     .w(move || px(size_px()))
     .h(move || px(size_px()))
@@ -467,6 +467,48 @@ mod tests {
                 assert!(
                     kind.data_uri(dark)
                         .starts_with("data:image/svg+xml;base64,")
+                );
+            }
+        }
+    }
+
+    fn hex_luminance(hex: &str) -> f64 {
+        let hex = hex.strip_prefix('#').expect("hex color");
+        let ch = |range: std::ops::Range<usize>| {
+            let v = f64::from(u8::from_str_radix(&hex[range], 16).expect("hex byte")) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(0..2) + 0.7152 * ch(2..4) + 0.0722 * ch(4..6)
+    }
+
+    fn hex_contrast(a: &str, b: &str) -> f64 {
+        let la = hex_luminance(a);
+        let lb = hex_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_filetype_icon_strokes_meet_wcag_non_text_contrast() {
+        for kind in FileTypeIcon::ALL {
+            let (light_stroke, _) = kind.palette(false);
+            for light_surface in ["#D5D6DB", "#CFD1D8"] {
+                let ratio = hex_contrast(light_stroke, light_surface);
+                assert!(
+                    ratio >= 3.0,
+                    "Light {kind:?} stroke {light_stroke} on {light_surface} contrast {ratio:.2}:1 < 3.0:1"
+                );
+            }
+            let (dark_stroke, _) = kind.palette(true);
+            for dark_surface in ["#282A36", "#1E1F29"] {
+                let ratio = hex_contrast(dark_stroke, dark_surface);
+                assert!(
+                    ratio >= 3.0,
+                    "Dark {kind:?} stroke {dark_stroke} on {dark_surface} contrast {ratio:.2}:1 < 3.0:1"
                 );
             }
         }

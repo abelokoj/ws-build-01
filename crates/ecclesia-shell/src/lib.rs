@@ -103,23 +103,24 @@ use ecclesia_text::{Rope, decode_bytes};
 use ecclesia_typst::{
     DocumentSnapshot, EditPlan, EditPosition, EditRange, ExportOptions, InProcessJump,
     InlineFormatKind, LspCodeAction, LspFoldingRange, LspHoverInfo, LspInlayHint, LspSemanticToken,
-    MathConcealConfig, MathConcealMode, MathSpanStyle, OwnedTypstSnippet, PreviewBackgroundTheme,
-    ReviewComment, TypstCursorContext, adjust_heading_level, apply_lsp_text_edits,
+    MathConcealConfig, MathConcealMode, MathConcealSpan, MathLimitBase, MathScriptLevel,
+    MathSpanStyle, MathSymCategory, OwnedTypstSnippet, PreviewBackgroundTheme, ReviewComment,
+    TypstCursorContext, adjust_heading_level, apply_lsp_text_edits,
     build_rich_typst_hover_markdown, complete_typst_prefix, compute_math_conceals,
     cycle_typst_list, detect_package_import_context, detect_typst_context,
     extract_identifier_at_end, extract_snippet_trigger_at_cursor, extract_tidy_doc_comment,
     extract_typst_color_swatches, extract_typst_labels, extract_typst_pdf_text_layers,
     filter_conceals_for_active_lines, find_exact_typst_snippet, format_package_hover_markdown,
     handle_smart_backspace, handle_smart_ctrl_enter, handle_smart_enter, handle_smart_tab,
-    inspect_package_spec_at_cursor, lookup_typst_doc, match_typst_snippets, renumber_ordered_lists,
-    search_symbols, search_typst_packages, sync_typst_universe_index_online, toggle_inline_wrap,
-    wrap_inline_math,
+    inspect_package_spec_at_cursor, lookup_typst_doc, lookup_typst_doc_target,
+    match_typst_snippets, renumber_ordered_lists, search_symbols, search_typst_packages,
+    sync_typst_universe_index_online, toggle_inline_wrap, wrap_inline_math,
 };
 use ecclesia_ui::app_icons::{AppIconStyle, apply_os_app_icon, refresh_open_window_icons};
 use ecclesia_ui::controls::{
     ButtonVariant, action_button, action_button_with_tooltip, bar_tooltip, close_action_button,
     close_x_button, keycap, pill_badge, right_tooltip, search_input_with_focus, status_pill,
-    vertical_resize_handle,
+    top_tooltip, vertical_resize_handle,
 };
 use ecclesia_ui::file_icons::{FileTypeIcon, file_type_icon_view};
 use ecclesia_ui::icons::{
@@ -194,6 +195,7 @@ use nsh_base::{
 };
 use nsh_core::desktop::WindowKind;
 use nsh_core::element::desktop::{OpenChange, WindowRef, open_window, window as desktop_window};
+use nsh_core::element::{Style, StyleRefinement};
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 use panels::{
@@ -246,12 +248,13 @@ use typst_modals::{
     rename_symbol_modal_view, review_comment_composer_modal, signature_help_tooltip_view,
 };
 use typst_preview::{
-    PresentationState, PreviewJumpFlash, PreviewLayoutSplit, PreviewSearchState,
-    PreviewSelectionState, TypstLiveState, TypstPreviewSignals, compute_fit_page_zoom,
-    compute_fit_width_zoom, compute_page_scroll_y_f32, prebuild_themed_pages,
-    target_preview_pixel_per_pt, typst_bottom_status_strip, typst_live_preview_pane,
+    PREVIEW_BAND_THRESHOLD_SCALE, PresentationState, PreviewJumpFlash, PreviewLayoutSplit,
+    PreviewRasterRequest, PreviewSearchState, PreviewSelectionState, TypstLiveState,
+    TypstPreviewSignals, compute_fit_page_zoom, compute_fit_width_zoom, compute_page_scroll_y_f32,
+    effective_preview_dpr, exact_preview_pixel_per_pt, prebuild_themed_band, prebuild_themed_pages,
+    preview_base_scale_for, typst_bottom_status_strip, typst_live_preview_pane,
     typst_popout_window_view, typst_presentation_overlay, typst_speaker_window_view,
-    typst_top_toolbar_controls,
+    typst_top_toolbar_controls, visible_page_bands_pt, visible_page_window_f32,
 };
 use typst_studio::{TypstExportAction, TypstStudioAction, TypstStudioContext, TypstStudioTab};
 use workbench::{
@@ -800,7 +803,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let inproc_hidpi_kick = signal(Option::<(workbench::TabId, u64)>::None);
     let inproc_hidpi_seq = signal(0_u64);
     let inproc_kick_rev = signal(0_u64);
-    let inproc_zoom_pending = signal(Option::<(workbench::TabId, usize, usize, f32)>::None);
+    let inproc_zoom_pending = signal(Option::<(workbench::TabId, PreviewRasterRequest)>::None);
     let inproc_zoom_running = signal(false);
     let inproc_zoom_kick_rev = signal(0_u64);
 
@@ -1628,10 +1631,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
-    // Root-owned single-flight coalescing worker for on-demand lazy page rasterization & zoom-exact
-    // sharpening. Because it runs in a root `effect` triggered ONLY when `inproc_zoom_running`
-    // transitions `false -> true`, child effect re-runs (scroll, Fit-Width, compile updates) can
-    // NEVER cancel an in-flight rasterization and leave a page stuck on `"Rendering page N..."`!
+    // Root-owned single-flight coalescing worker for on-demand lazy page rasterization, exact-1:1
+    // HiDPI viewport-band sharpening (up to 432 PPI), and off-screen RGBA buffer eviction.
+    // Because it runs in a root `effect` triggered ONLY when `inproc_zoom_running` transitions
+    // `false -> true`, child effect re-runs (scroll, Fit-Width, compile updates) can NEVER cancel
+    // an in-flight rasterization and leave a page stuck on `"Rendering page N..."`!
     effect(move || {
         let rev = inproc_zoom_kick_rev.get();
         if rev == 0 {
@@ -1643,7 +1647,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 inproc_zoom_pending.update(|slot| {
                     next_req = slot.take();
                 });
-                let Some((tid, lo, hi, pixel_per_pt)) = next_req else {
+                let Some((tid, req)) = next_req else {
                     inproc_zoom_running.set(false);
                     break;
                 };
@@ -1653,97 +1657,237 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 let Some(session) = services.with(|s| s.get_in_process_typst_for_tab(tid.0)) else {
                     continue;
                 };
-                let target_ppi = (pixel_per_pt * 72.0).round() as u32;
-                let pages_to_render: Vec<usize> = preview_area.with_untracked(|p| {
-                    let entry = p.typst_state_for(tid);
-                    if entry.pages.is_empty() {
-                        return Vec::new();
-                    }
-                    let end = hi.min(entry.pages.len().saturating_sub(1));
-                    (lo..=end)
-                        .filter(|&idx| {
-                            entry.pages.get(idx).is_some_and(|pg| {
-                                !pg.is_rendered()
-                                    || (pg.width_px as f32 / pg.width_pt().max(1.0) * 72.0
-                                        - target_ppi as f32)
-                                        .abs()
-                                        > 20.0
+                let base_target_ppi = (req.base_scale * 72.0).round() as u32;
+                let exact_bucket = (req.exact_scale * 100.0).round() as u32;
+                let use_bands = req.exact_scale > PREVIEW_BAND_THRESHOLD_SCALE;
+                let keep_lo = req.lo.saturating_sub(1);
+                let keep_hi = req.hi.saturating_add(1);
+
+                let (pages_to_render, bands_to_render, clear_stale_bands, has_offscreen_rgba) =
+                    preview_area.with_untracked(|p| {
+                        let entry = p.typst_state_for(tid);
+                        if entry.pages.is_empty() {
+                            return (
+                                Vec::<usize>::new(),
+                                Vec::<(usize, f32, f32)>::new(),
+                                false,
+                                false,
+                            );
+                        }
+                        let end = req.hi.min(entry.pages.len().saturating_sub(1));
+                        let pages_needed: Vec<usize> = (req.lo..=end)
+                            .filter(|&idx| {
+                                entry.pages.get(idx).is_some_and(|pg| {
+                                    !pg.is_rendered()
+                                        || (pg.width_px as f32 / pg.width_pt().max(1.0) * 72.0
+                                            - base_target_ppi as f32)
+                                            .abs()
+                                            > 16.0
+                                })
                             })
-                        })
-                        .collect()
-                });
-                if pages_to_render.is_empty() {
-                    continue;
-                }
-                let bg_theme_now = typst_preview_bg_theme.get_untracked();
-                let dark_now = typst_preview_dark.get_untracked();
-                let keep_img_now = preserve_images_in_dark.get_untracked();
-                let updated_pages = blocking(move || {
-                    let mut out =
-                        session.render_pages_at_scale(&pages_to_render, pixel_per_pt, false);
-                    if !out.is_empty() {
-                        prebuild_themed_pages(&mut out, bg_theme_now, dark_now, keep_img_now);
-                    }
-                    out
-                })
-                .await
-                .unwrap_or_default();
-                if updated_pages.is_empty()
-                    || !wb.with_untracked(|w| w.is_tab_in_active_workspace(tid))
+                            .collect();
+                        let bands_needed: Vec<(usize, f32, f32)> = if use_bands {
+                            req.bands
+                                .iter()
+                                .copied()
+                                .filter(|&(pg_idx, y0, y1)| {
+                                    entry.pages.get(pg_idx).is_some_and(|pg| {
+                                        !pg.crisp_band.as_ref().is_some_and(|b| {
+                                            b.render_rev == pg.render_rev
+                                                && b.covers(y0, y1, exact_bucket)
+                                        })
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let clear_bands =
+                            !use_bands && entry.pages.iter().any(|pg| pg.crisp_band.is_some());
+                        let offscreen = entry.pages.iter().enumerate().any(|(idx, pg)| {
+                            (idx < keep_lo || idx > keep_hi)
+                                && (pg.rgba_buffer.is_some()
+                                    || pg.themed_rgba_buffer.is_some()
+                                    || pg.crisp_band.is_some())
+                        });
+                        (pages_needed, bands_needed, clear_bands, offscreen)
+                    });
+
+                if pages_to_render.is_empty()
+                    && bands_to_render.is_empty()
+                    && !clear_stale_bands
+                    && !has_offscreen_rgba
                 {
                     continue;
                 }
-                preview_area.update(|p| {
-                    if let Some(entry) = p.typst_states.get_mut(&tid) {
-                        for up in &updated_pages {
-                            if let Some(slot) = entry.pages.get_mut(up.page_index)
-                                && (!slot.is_rendered() || up.render_rev >= slot.render_rev)
+
+                let bg_theme_now = typst_preview_bg_theme.get_untracked();
+                let dark_now = typst_preview_dark.get_untracked();
+                let keep_img_now = preserve_images_in_dark.get_untracked();
+                let base_scale = req.base_scale;
+                let exact_scale = req.exact_scale;
+
+                let (updated_pages, updated_bands) = if pages_to_render.is_empty()
+                    && bands_to_render.is_empty()
+                {
+                    (Vec::new(), Vec::new())
+                } else {
+                    blocking(move || {
+                        let mut out_pages = if pages_to_render.is_empty() {
+                            Vec::new()
+                        } else {
+                            let mut rendered =
+                                session.render_pages_at_scale(&pages_to_render, base_scale, false);
+                            if !rendered.is_empty() {
+                                prebuild_themed_pages(
+                                    &mut rendered,
+                                    bg_theme_now,
+                                    dark_now,
+                                    keep_img_now,
+                                );
+                            }
+                            rendered
+                        };
+                        let mut out_bands = Vec::with_capacity(bands_to_render.len());
+                        for (pg_idx, y0_pt, y1_pt) in bands_to_render {
+                            if let Some(mut band) =
+                                session.render_page_band(pg_idx, y0_pt, y1_pt, exact_scale, false)
                             {
-                                *slot = up.clone();
+                                prebuild_themed_band(
+                                    &mut band,
+                                    bg_theme_now,
+                                    dark_now,
+                                    keep_img_now,
+                                );
+                                out_bands.push(band);
                             }
                         }
+                        // Ensure base pages stay deterministic if empty.
+                        let _ = &mut out_pages;
+                        (out_pages, out_bands)
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
+
+                if !wb.with_untracked(|w| w.is_tab_in_active_workspace(tid)) {
+                    continue;
+                }
+
+                let apply_to_pages = |pages: &mut [ecclesia_typst::RenderedTypstPage]| {
+                    for up in &updated_pages {
+                        if let Some(slot) = pages.get_mut(up.page_index)
+                            && (!slot.is_rendered() || up.render_rev >= slot.render_rev)
+                        {
+                            let preserved_band = if use_bands {
+                                slot.crisp_band
+                                    .take()
+                                    .filter(|b| b.render_rev == up.render_rev)
+                            } else {
+                                None
+                            };
+                            *slot = up.clone();
+                            slot.crisp_band = preserved_band;
+                        }
+                    }
+                    if clear_stale_bands {
+                        for slot in pages.iter_mut() {
+                            slot.crisp_band = None;
+                        }
+                    } else if use_bands {
+                        for (idx, slot) in pages.iter_mut().enumerate() {
+                            if !req.bands.iter().any(|(bi, _, _)| *bi == idx) {
+                                slot.crisp_band = None;
+                            }
+                        }
+                    }
+                    for band in &updated_bands {
+                        if let Some(slot) = pages.get_mut(band.page_index)
+                            && band.render_rev >= slot.render_rev
+                        {
+                            slot.crisp_band = Some(band.clone());
+                        }
+                    }
+                    if has_offscreen_rgba {
+                        for (idx, slot) in pages.iter_mut().enumerate() {
+                            if idx < keep_lo || idx > keep_hi {
+                                slot.evict_rgba_buffers();
+                            }
+                        }
+                    }
+                };
+
+                preview_area.update(|p| {
+                    if let Some(entry) = p.typst_states.get_mut(&tid) {
+                        apply_to_pages(&mut entry.pages);
                     }
                 });
                 if preview_area.with_untracked(|p| p.active_source_id == Some(tid)) {
                     typst_live.update(|st| {
-                        for up in updated_pages {
-                            if let Some(slot) = st.pages.get_mut(up.page_index)
-                                && (!slot.is_rendered() || up.render_rev >= slot.render_rev)
-                            {
-                                *slot = up;
-                            }
-                        }
+                        apply_to_pages(&mut st.pages);
                     });
                 }
             }
         });
     });
 
-    // O(1) non-spawning enqueue handle for lazy off-screen page rendering and zoom-exact sharpening.
-    let on_zoom_settled_preview = move |lo: usize, hi: usize, pixel_per_pt: f32| {
+    // O(1) non-spawning enqueue handle for lazy off-screen page rendering, exact-1:1 HiDPI band
+    // sharpening, and off-screen RGBA eviction.
+    let on_zoom_settled_preview = move |req: PreviewRasterRequest| {
         let target_tab = preview_area
             .with_untracked(|p| p.active_source_id)
             .or_else(|| active_tab_id.get_untracked());
         let Some(tid) = target_tab else {
             return;
         };
-        inproc_zoom_pending.set(Some((tid, lo, hi, pixel_per_pt)));
+        inproc_zoom_pending.set(Some((tid, req)));
         if !inproc_zoom_running.get_untracked() {
             inproc_zoom_running.set(true);
             inproc_zoom_kick_rev.update(|r| *r = r.wrapping_add(1));
         }
     };
 
-    // Root-owned debounced idle HiDPI sharpen pass (220 ms after live typing settles):
-    // re-rasterizes the active visible pages straight from the cached `PagedDocument` with zero
-    // Typst recompilation. Because it lives in its own root `effect`, any newer edit automatically
-    // supersedes an older 220 ms timer cleanly.
+    let build_raster_req_for_tab = move |tab_id: workbench::TabId| -> PreviewRasterRequest {
+        let z = typst_zoom_f32.get_untracked();
+        let sm = typst_slide_mode.get_untracked();
+        let dpr = effective_preview_dpr();
+        let sy = preview_scroll_y.get_untracked();
+        let (_, vh) = preview_viewport_size.get_untracked();
+        preview_area.with_untracked(|p| {
+            let entry = p.typst_state_for(tab_id);
+            let (lo, hi) = visible_page_window_f32(&entry.pages, sy, vh, z, sm);
+            let w_pt = entry
+                .pages
+                .get(lo)
+                .or_else(|| entry.pages.first())
+                .map_or(595.28, ecclesia_typst::RenderedTypstPage::width_pt);
+            let exact_scale = exact_preview_pixel_per_pt(z, w_pt, sm, dpr);
+            let base_scale = preview_base_scale_for(exact_scale);
+            let bands = if exact_scale > PREVIEW_BAND_THRESHOLD_SCALE {
+                visible_page_bands_pt(&entry.pages, sy, vh, z, sm)
+            } else {
+                Vec::new()
+            };
+            PreviewRasterRequest {
+                lo,
+                hi,
+                base_scale,
+                exact_scale,
+                bands,
+            }
+        })
+    };
+
+    // Root-owned debounced idle HiDPI sharpen pass (200 ms after live typing settles):
+    // re-rasterizes the active visible pages & exact-1:1 HiDPI viewport band straight from the
+    // cached `PagedDocument` with zero Typst recompilation. Because it lives in its own root
+    // `effect`, any newer edit automatically supersedes an older timer cleanly.
     effect(move || {
         let Some((tab_id, expected_seq)) = inproc_hidpi_kick.get() else {
             return;
         };
         spawn(async move {
-            timer(Duration::from_millis(220)).await;
+            timer(Duration::from_millis(200)).await;
             if inproc_hidpi_seq.get_untracked() != expected_seq
                 || inproc_worker_running.get_untracked()
             {
@@ -1752,14 +1896,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             if wb.with_untracked(|w| w.is_tab_in_active_workspace(tab_id))
                 && preview_area.with_untracked(|p| p.active_source_id == Some(tab_id))
             {
-                let z = typst_zoom_f32.get_untracked();
-                let exact_scale = target_preview_pixel_per_pt(z);
-                let center = preview_current_page.get_untracked();
-                on_zoom_settled_preview(
-                    center.saturating_sub(1),
-                    center.saturating_add(1),
-                    exact_scale,
-                );
+                on_zoom_settled_preview(build_raster_req_for_tab(tab_id));
             }
         });
     });
@@ -1834,11 +1971,23 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 });
 
                 let zoom_now = typst_zoom_f32.get_untracked();
-                let target_scale = target_preview_pixel_per_pt(zoom_now);
+                let slide_now = typst_slide_mode.get_untracked();
+                let dpr_now = effective_preview_dpr();
+                let scroll_y_now = preview_scroll_y.get_untracked();
+                let (_, vh_now) = preview_viewport_size.get_untracked();
+                let existing_w_pt = preview_area.with_untracked(|p| {
+                    p.typst_state_for(tab_id)
+                        .pages
+                        .first()
+                        .map_or(595.28, ecclesia_typst::RenderedTypstPage::width_pt)
+                });
+                let exact_scale =
+                    exact_preview_pixel_per_pt(zoom_now, existing_w_pt, slide_now, dpr_now);
+                let base_scale = preview_base_scale_for(exact_scale);
                 let compile_scale = if cur_fast {
-                    target_scale.min(1.35)
+                    base_scale.min(1.35)
                 } else {
-                    target_scale
+                    base_scale
                 };
                 let priority_page = preview_current_page.get_untracked();
                 let html_mode_now = preview_area
@@ -1854,30 +2003,47 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 let src_clone = cur_source;
                 let fast_flag = cur_fast;
                 let outcome = blocking(move || {
-                    // Always rasterize clean Light Mode RGBA buffers in RAM; pre-build any active
-                    // reading-theme buffers right here on the worker thread so the UI thread NEVER
-                    // blocks recoloring pixels!
-                    let mut paged = if fast_flag {
-                        sess_clone.compile_paged_with_options(
-                            &root_clone,
-                            &entry_clone,
-                            &src_clone,
-                            compile_scale,
-                            false,
-                            priority_page,
-                            3,
-                        )
-                    } else {
-                        sess_clone.compile_paged_with_priority(
-                            &root_clone,
-                            &entry_clone,
-                            &src_clone,
-                            compile_scale,
-                            false,
-                            priority_page,
-                        )
-                    };
+                    // Always rasterize at most 2 lightweight base pages around the visible viewport
+                    // in RAM, and on non-fast compiles at high zoom/HiDPI immediately attach the
+                    // exact-1:1 physical-pixel viewport band (up to 432 PPI) so the first frame is
+                    // native-PDF sharp with minimal RAM & CPU!
+                    let mut paged = sess_clone.compile_paged_with_options(
+                        &root_clone,
+                        &entry_clone,
+                        &src_clone,
+                        compile_scale,
+                        false,
+                        priority_page,
+                        2,
+                    );
                     if paged.succeeded && !paged.pages.is_empty() {
+                        if !fast_flag {
+                            let bands = visible_page_bands_pt(
+                                &paged.pages,
+                                scroll_y_now,
+                                vh_now,
+                                zoom_now,
+                                slide_now,
+                            );
+                            for (pg_idx, y0_pt, y1_pt) in bands {
+                                let Some(pg) = paged.pages.get(pg_idx) else {
+                                    continue;
+                                };
+                                let real_exact = exact_preview_pixel_per_pt(
+                                    zoom_now,
+                                    pg.width_pt(),
+                                    slide_now,
+                                    dpr_now,
+                                );
+                                if real_exact > PREVIEW_BAND_THRESHOLD_SCALE
+                                    && let Some(band) = sess_clone
+                                        .render_page_band(pg_idx, y0_pt, y1_pt, real_exact, false)
+                                    && let Some(slot) = paged.pages.get_mut(pg_idx)
+                                {
+                                    slot.crisp_band = Some(band);
+                                }
+                            }
+                        }
                         prebuild_themed_pages(
                             &mut paged.pages,
                             bg_theme_now,
@@ -1954,10 +2120,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     0
                 };
 
-                // Schedule idle HiDPI sharpen pass when the queue is empty after a fast pass.
+                // Schedule idle HiDPI sharpen pass (base page + exact-1:1 viewport band) when the
+                // compile queue settles after a fast live-typing pass.
                 if cur_fast
                     && last_ok_count > 0
-                    && target_scale > 1.45
+                    && (exact_scale > 1.40 || exact_scale > PREVIEW_BAND_THRESHOLD_SCALE)
                     && inproc_pending.with_untracked(HashMap::is_empty)
                 {
                     let seq = inproc_hidpi_seq.get_untracked().wrapping_add(1);
@@ -2114,15 +2281,27 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         });
     };
 
+    let clamp_editor_popover = move |x: f32, y: f32, w: f32, h: f32| -> (f32, f32) {
+        let (vw, vh) = root_viewport_size.get_untracked();
+        let rail_w = (f32::from(typst_icon_size_px.get_untracked()) + 20.0).clamp(44.0, 58.0);
+        let left_chrome = if active_panel.get_untracked().is_some() {
+            rail_w + sidebar_width_px.get_untracked() + 8.0
+        } else {
+            rail_w + 8.0
+        };
+        clamp_popover_anchor(x, y, w, h, left_chrome, vw, vh)
+    };
+
     // Opens the `EcclesiaPDF` Full NSH Color Picker Popover for any color literal (`rgb(...)`,
     // `rgba(...)`, `#hex`, `hsl(...)`, `oklch(...)`, `luma(...)`) covering `byte_offset`.
     let open_color_picker_at_byte = move |byte_offset: usize, x: f32, y: f32| -> bool {
+        let (clamped_x, clamped_y) = clamp_editor_popover(x, y, 332.0, 420.0);
         let src = buffer_text.get_untracked();
         if let Some(m) = find_color_match_at_byte(&src, byte_offset) {
             let mut st = ColorPickerState {
                 open: true,
-                x,
-                y,
+                x: clamped_x,
+                y: clamped_y,
                 byte_start: m.byte_start,
                 byte_end: m.byte_end,
                 original_literal: m.raw,
@@ -2154,8 +2333,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             .to_owned();
         let mut st = ColorPickerState {
             open: true,
-            x,
-            y,
+            x: clamped_x,
+            y: clamped_y,
             byte_start: sw.byte_start,
             byte_end: sw.byte_end,
             original_literal: orig_lit,
@@ -2187,6 +2366,19 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 let cur_y = preview_scroll_y.get_untracked();
                 preview_tab_scroll_y.update(|m| {
                     m.insert(prev_id, cur_y);
+                });
+                // Release high-DPI bands and off-screen RGBA buffers on the tab we just left so
+                // switching between multiple Typst previews keeps RAM strictly bounded.
+                let keep_pg = preview_current_page.get_untracked();
+                preview_area.update(|p| {
+                    if let Some(entry) = p.typst_states.get_mut(&prev_id) {
+                        for (idx, pg) in entry.pages.iter_mut().enumerate() {
+                            pg.crisp_band = None;
+                            if idx != keep_pg {
+                                pg.evict_rgba_buffers();
+                            }
+                        }
+                    }
                 });
             }
             preview_selection.set(PreviewSelectionState::default());
@@ -2312,6 +2504,17 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         let cur_y = preview_scroll_y.get_untracked();
                         preview_tab_scroll_y.update(|m| {
                             m.insert(prev_id, cur_y);
+                        });
+                        let keep_pg = preview_current_page.get_untracked();
+                        preview_area.update(|p| {
+                            if let Some(entry) = p.typst_states.get_mut(&prev_id) {
+                                for (idx, pg) in entry.pages.iter_mut().enumerate() {
+                                    pg.crisp_band = None;
+                                    if idx != keep_pg {
+                                        pg.evict_rgba_buffers();
+                                    }
+                                }
+                            }
                         });
                     }
                     preview_selection.set(PreviewSelectionState::default());
@@ -4111,10 +4314,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             if actions.is_empty() {
                 toast_status.set(SharedString::from("No code actions available here"));
             } else {
+                let (clamped_x, clamped_y) = clamp_editor_popover(x, y, 360.0, 300.0);
                 code_actions_state.set(CodeActionsState {
                     open: true,
-                    x,
-                    y,
+                    x: clamped_x,
+                    y: clamped_y,
                     actions,
                     selected_index: 0,
                 });
@@ -4155,32 +4359,24 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 let pkg_symbol = format!("@{}/{}", pkg_info.namespace, pkg_info.name);
                 let md = format_package_hover_markdown(&pkg_info);
                 hover_card.update(|h| {
-                    let was_expanded = h.expanded;
-                    let was_pinned = h.pinned;
-                    let next_seq = h.dismiss_seq.wrapping_add(1);
-                    *h = TypstHoverState {
-                        open: true,
-                        pinned: was_pinned,
-                        expanded: was_expanded,
-                        pointer_inside: false,
-                        dismiss_seq: next_seq,
+                    h.open_for_symbol(
                         x,
                         y,
-                        anchor_line_height: line_h.max(16.0),
-                        symbol_name: pkg_symbol.clone(),
-                        symbol_kind: "Package".to_owned(),
-                        info: LspHoverInfo {
+                        line_h,
+                        pkg_symbol.clone(),
+                        "Package".to_owned(),
+                        LspHoverInfo {
                             contents: md.clone(),
                             markdown: md,
                             periscope_svg_uri: None,
                             range_start_line: Some(line),
                             range_end_line: Some(line),
                         },
-                        color_swatch: None,
-                        package_info: Some(pkg_info),
-                        source_line: line,
-                        source_col: col,
-                    };
+                        None,
+                        Some(pkg_info),
+                        line,
+                        col,
+                    );
                 });
                 if force_show {
                     toast_status.set(SharedString::from(format!("Package: {pkg_symbol}")));
@@ -4196,6 +4392,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 )
             });
             let word = extract_word_around_byte(&src, byte_off);
+            let reflected_doc = if word.is_empty() {
+                None
+            } else {
+                lookup_typst_doc_target(&word)
+            };
             let doc_entry = if word.is_empty() {
                 None
             } else {
@@ -4208,7 +4409,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             };
             let symbol_kind = doc_entry.map_or_else(
                 || {
-                    if tidy_md.is_some() {
+                    if tidy_md.is_some() || reflected_doc.is_some() {
                         "Function".to_owned()
                     } else if word.starts_with('@') {
                         "Reference".to_owned()
@@ -4220,13 +4421,29 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 },
                 |d| d.kind.to_owned(),
             );
-            let symbol_name = doc_entry
-                .map(|d| d.name.to_owned())
-                .unwrap_or_else(|| word.clone());
+            let symbol_name = if tidy_md.is_some() {
+                word.clone()
+            } else if let Some((ref reflected_title, _)) = reflected_doc {
+                reflected_title.clone()
+            } else {
+                doc_entry
+                    .map(|d| d.name.to_owned())
+                    .unwrap_or_else(|| word.clone())
+            };
 
-            // Instant zero-latency offline hover (tidy `///` comments or built-in catalog docs)
-            // so hover opens in <1ms without waiting for background compiles or LSP roundtrips!
+            // Instant zero-latency offline hover: prefer user tidy `///` comments, then live
+            // Typst 0.15.1 reflection (`lookup_typst_doc_target`), then static catalog fallback
+            // so hovering `page`, `text`, `table`, `figure`, `heading`, etc. shows full
+            // Tinymist-grade docs in <1ms before async LSP/AST queries return!
             let instant_info: Option<LspHoverInfo> = if let Some(md) = &tidy_md {
+                Some(LspHoverInfo {
+                    contents: md.clone(),
+                    markdown: md.clone(),
+                    periscope_svg_uri: None,
+                    range_start_line: Some(line),
+                    range_end_line: Some(line),
+                })
+            } else if let Some((_, ref md)) = reflected_doc {
                 Some(LspHoverInfo {
                     contents: md.clone(),
                     markdown: md.clone(),
@@ -4250,27 +4467,18 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             let mut request_seq = 0_u64;
             let had_instant = if let Some(info) = instant_info {
                 hover_card.update(|h| {
-                    let was_expanded = h.expanded;
-                    let was_pinned = h.pinned;
-                    let next_seq = h.dismiss_seq.wrapping_add(1);
-                    request_seq = next_seq;
-                    *h = TypstHoverState {
-                        open: true,
-                        pinned: was_pinned,
-                        expanded: was_expanded,
-                        pointer_inside: false,
-                        dismiss_seq: next_seq,
+                    request_seq = h.open_for_symbol(
                         x,
                         y,
-                        anchor_line_height: line_h.max(16.0),
-                        symbol_name: symbol_name.clone(),
-                        symbol_kind: symbol_kind.clone(),
+                        line_h,
+                        symbol_name.clone(),
+                        symbol_kind.clone(),
                         info,
                         color_swatch,
-                        package_info: None,
-                        source_line: line,
-                        source_col: col,
-                    };
+                        None,
+                        line,
+                        col,
+                    );
                 });
                 if force_show {
                     let label = if symbol_name.is_empty() {
@@ -4330,28 +4538,22 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .flatten();
 
                 if let Some(info) = resolved {
-                    if hover_card.with_untracked(|h| h.dismiss_seq == request_seq) {
+                    if hover_card.with_untracked(|h| {
+                        h.dismiss_seq == request_seq && h.history_back.is_empty()
+                    }) {
                         hover_card.update(|h| {
-                            let was_expanded = h.expanded;
-                            let was_pinned = h.pinned;
-                            let was_inside = h.pointer_inside;
-                            *h = TypstHoverState {
-                                open: true,
-                                pinned: was_pinned,
-                                expanded: was_expanded,
-                                pointer_inside: was_inside,
-                                dismiss_seq: request_seq,
-                                x,
-                                y,
-                                anchor_line_height: line_h.max(16.0),
-                                symbol_name,
-                                symbol_kind,
-                                info,
-                                color_swatch,
-                                package_info: None,
-                                source_line: line,
-                                source_col: col,
-                            };
+                            h.open = true;
+                            h.dismiss_seq = request_seq;
+                            h.x = x;
+                            h.y = y;
+                            h.anchor_line_height = line_h.max(16.0);
+                            h.symbol_name = symbol_name;
+                            h.symbol_kind = symbol_kind;
+                            h.info = info;
+                            h.color_swatch = color_swatch;
+                            h.package_info = None;
+                            h.source_line = line;
+                            h.source_col = col;
                         });
                         if force_show && !had_instant {
                             toast_status.set(SharedString::from("Hover ready"));
@@ -6797,10 +6999,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             .cloned()
                     });
                     if let Some(issue) = spell_at_caret {
+                        let (clamped_x, clamped_y) = clamp_editor_popover(x, y, 304.0, 340.0);
                         spell_quick_fix.set(SpellQuickFixState {
                             open: true,
-                            x,
-                            y,
+                            x: clamped_x,
+                            y: clamped_y,
                             issue: Some(issue),
                         });
                         return;
@@ -7878,6 +8081,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     h.open = false;
                     h.pinned = false;
                     h.pointer_inside = false;
+                    h.resizing = false;
+                    h.selecting_text = false;
                     h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
                 });
                 return true;
@@ -8864,6 +9069,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             h.open = false;
             h.pinned = false;
             h.pointer_inside = false;
+            h.resizing = false;
+            h.selecting_text = false;
             h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
         });
         signature_help_state.update(|s| s.open = false);
@@ -8947,6 +9154,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 h.open = false;
                 h.pinned = false;
                 h.pointer_inside = false;
+                h.resizing = false;
+                h.selecting_text = false;
                 h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
             });
             code_actions_state.update(|c| c.open = false);
@@ -9613,7 +9822,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         .title_bar_height
                         .max(f32::from(tab_icon_size_px.get()) + 14.0))
                 })
-                .bg(move || theme().sidebar)
+                .bg(move || theme().color("tab-bar").unwrap_or_else(|| theme().sidebar))
                 .border_b_1()
                 .border_color(move || theme().border)
                 .child(
@@ -9641,6 +9850,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(move || theme().accent))
+                                    .active(|s| s.opacity(0.82))
+                                    .focus_visible(|s| {
+                                        s.outline(px(2.0)).outline_color(move || theme().ring)
+                                    })
                                     .child(
                                         image(move || app_icon_style.get().data_uri())
                                             .w(px(20.0))
@@ -9656,6 +9869,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 button()
                                     .accessibility_label("Start Page")
                                     .tooltip(bar_tooltip("Toggle Start Page"))
+                                    .selected(move || home_open.get())
                                     .on_press(move || dispatch(CommandId::ToggleStartPage))
                                     .cursor(Cursor::Pointer)
                                     .w(move || {
@@ -9673,10 +9887,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                         if home_open.get() {
                                             theme().background
                                         } else {
-                                            theme().sidebar
+                                            theme()
+                                                .color("tab-bar")
+                                                .unwrap_or_else(|| theme().sidebar)
                                         }
                                     })
                                     .hover(|s| s.bg(move || theme().accent))
+                                    .active(|s| s.opacity(0.82))
+                                    .focus_visible(|s| {
+                                        s.outline(px(2.0)).outline_color(move || theme().ring)
+                                    })
                                     .child(rail_icon_view_themed(
                                         RailIcon::Home,
                                         move || rail_icon_pack.get(),
@@ -9761,6 +9981,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                             })
                                             .flex_row()
                                             .items_center()
+                                            .overflow_hidden()
                                             .rounded(move || {
                                                 if wb.with(|w| {
                                                     w.tab_style == TabVisualStyle::Vivaldi
@@ -9770,11 +9991,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                     px(4.0)
                                                 }
                                             })
+                                            .border_curve(nsh_core::element::BorderCurve::Continuous)
                                             .bg(move || {
                                                 if is_active() {
                                                     theme().background
                                                 } else {
-                                                    theme().sidebar
+                                                    theme()
+                                                        .color("tab-bar")
+                                                        .unwrap_or_else(|| theme().sidebar)
                                                 }
                                             })
                                             .border_1()
@@ -9784,11 +10008,18 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                 } else if is_active() {
                                                     theme().border
                                                 } else {
-                                                    theme().sidebar
+                                                    AdaptiveColor::TRANSPARENT
                                                 }
                                             })
                                             .child(
                                                 button()
+                                                    .accessibility_label(move || {
+                                                        Some(SharedString::from(tab_sig.with(
+                                                            |t| format!("Switch to tab {}", t.title),
+                                                        )))
+                                                    })
+                                                    .selected(is_active)
+                                                    .cursor(Cursor::Pointer)
                                                     .on_press(move || {
                                                         home_open.set(false);
                                                         hex_mode.set(false);
@@ -9805,6 +10036,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                     .items_center()
                                                     .gap(px(6.0))
                                                     .hover(|s| s.bg(move || theme().accent))
+                                                    .active(|s| s.opacity(0.84))
+                                                    .focus_visible(|s| {
+                                                        s.outline(px(2.0))
+                                                            .outline_color(move || theme().ring)
+                                                    })
                                                     .child(when(
                                                         move || tab_sig.get().tab_color.is_some(),
                                                         move || {
@@ -9851,18 +10087,35 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         move || tab_sig.get().pinned,
                                                         move || icon_view(Icon::Pin, 14.5),
                                                     ))
+                                                    .child(when(
+                                                        move || tab_sig.get().dirty,
+                                                        move || {
+                                                            view()
+                                                                .test_id("tab-dirty-dot")
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded_full()
+                                                                .flex_shrink(0.0)
+                                                                .bg(move || theme().primary)
+                                                        },
+                                                    ))
                                                     .child(
-                                                        text(move || {
-                                                            let t = tab_sig.get();
-                                                            if t.dirty {
-                                                                format!("● {}", t.title)
-                                                            } else {
-                                                                t.title
-                                                            }
-                                                        })
-                                                        .text_size(px(13.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || theme().foreground),
+                                                        text(move || tab_sig.get().title)
+                                                            .text_size(px(13.0))
+                                                            .max_w(px(220.0))
+                                                            .min_w(px(0.0))
+                                                            .truncate()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .style_when(is_active, |s| {
+                                                                s.font_weight(FontWeight::SEMIBOLD)
+                                                            })
+                                                            .text_color(move || {
+                                                                if is_active() {
+                                                                    theme().foreground
+                                                                } else {
+                                                                    theme().muted_foreground
+                                                                }
+                                                            }),
                                                     ),
                                             )
                                             .child(when(
@@ -9902,6 +10155,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 button()
                                     .accessibility_label("New Buffer Note")
                                     .tooltip(bar_tooltip("New Buffer Note (Ctrl+N)"))
+                                    .cursor(Cursor::Pointer)
                                     .on_press(move || dispatch(CommandId::NewBufferNote))
                                     .w(move || {
                                         px((f32::from(typst_icon_size_px.get()) + 8.0)
@@ -9915,6 +10169,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(move || theme().accent))
+                                    .active(|s| s.opacity(0.82))
+                                    .focus_visible(|s| {
+                                        s.outline(px(2.0)).outline_color(move || theme().ring)
+                                    })
                                     .child(icon_view_sized(Icon::Plus, move || {
                                         f32::from(typst_icon_size_px.get()).clamp(16.0, 26.0)
                                     })),
@@ -10002,14 +10260,33 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             move || {
                 let cx_sub = cx_for_subrow;
                 view()
-                    .h(px(28.0))
+                    .h(px(metrics.stack_subbar_height))
                     .px(px(12.0))
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .overflow_hidden()
                     .bg(move || theme().background)
                     .border_b_1()
                     .border_color(move || theme().border)
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .flex_shrink(0.0)
+                            .bg(move || {
+                                wb.with(|w| {
+                                    w.active_tab()
+                                        .and_then(|t| t.stack_id)
+                                        .and_then(|sid| w.stacks.iter().find(|s| s.id == sid))
+                                        .map_or_else(
+                                            || theme().primary,
+                                            |s| tab_context_menu::stack_color_hsla(s.color).into(),
+                                        )
+                                })
+                            }),
+                    )
                     .child(pill_badge(move || {
                         wb.with(|w| {
                             let sid = w.active_tab().and_then(|t| t.stack_id);
@@ -10034,7 +10311,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                         move |sub_sig, _idx| {
                             let tid = sub_sig.get_untracked().id;
                             let cx_c = cx_sub;
+                            let sub_active =
+                                move || wb.with(|w| w.active_tab().map(|t| t.id) == Some(tid));
                             let sub_btn = button()
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(sub_sig.with(|t| {
+                                        format!("Switch to stacked tab {}", t.title)
+                                    })))
+                                })
+                                .selected(sub_active)
+                                .cursor(Cursor::Pointer)
                                 .on_press(move || {
                                     home_open.set(false);
                                     activate_tab_in_context(&cx_c, tid);
@@ -10043,16 +10329,34 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 .py(px(2.0))
                                 .rounded(px(5.0))
                                 .bg(move || {
-                                    if wb.with(|w| w.active_tab().map(|t| t.id) == Some(tid)) {
+                                    if sub_active() {
                                         theme().accent
                                     } else {
                                         theme().sidebar
                                     }
                                 })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .child(
                                     text(move || sub_sig.get().title)
                                         .text_xs()
-                                        .text_color(move || theme().foreground),
+                                        .max_w(px(200.0))
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .style_when(sub_active, |s| {
+                                            s.font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .text_color(move || {
+                                            if sub_active() {
+                                                theme().foreground
+                                            } else {
+                                                theme().muted_foreground
+                                            }
+                                        }),
                                 );
                             tab_context_menu::attach_file_tab_context_menu(
                                 wb,
@@ -10066,6 +10370,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     .child(
                         text("Two-Level Stack")
                             .text_xs()
+                            .flex_shrink(0.0)
                             .text_color(move || theme().muted_foreground),
                     )
             },
@@ -10288,7 +10593,22 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     .flex_1()
                                     .flex_col()
                                     // Unified Row (3): Breadcrumbs + Preview Tabs (2) + Far-Right Preview Controls (8) & (9)
-                                    .child(
+                                    .child({
+                                        let active_breadcrumb_symbol = computed(move || {
+                                            let outline = extract_outline(
+                                                &analysis_text.get(),
+                                                active_lang.get().as_str(),
+                                            );
+                                            let cursor_line_0 =
+                                                current_cursor_line.get().saturating_sub(1)
+                                                    as usize;
+                                            let crumbs =
+                                                compute_breadcrumbs(&outline, cursor_line_0);
+                                            crumbs
+                                                .last()
+                                                .map(|c| c.label.clone())
+                                                .unwrap_or_default()
+                                        });
                                         view()
                                             .test_id("unified-breadcrumbs-row")
                                             .h(move || {
@@ -10299,32 +10619,91 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
+                                            .overflow_hidden()
                                             .bg(move || theme().background)
                                             .border_b_1()
                                             .border_color(move || theme().border)
                                             .child(
-                                                text(move || {
-                                                    let ws = wb.with(|w| {
-                                                        w.current_workspace()
-                                                            .map_or_else(|| "Workspace".to_owned(), |x| x.name.clone())
-                                                    });
-                                                    let title = wb.with(|w| {
-                                                        w.active_tab()
-                                                            .map_or_else(|| "Untitled".to_owned(), |t| t.title.clone())
-                                                    });
-                                                    let outline = extract_outline(
-                                                        &analysis_text.get(),
-                                                        active_lang.get().as_str(),
-                                                    );
-                                                    let crumbs = compute_breadcrumbs(&outline, 0);
-                                                    if let Some(first) = crumbs.first() {
-                                                        format!("{ws}  ›  {title}  ›  {}", first.label)
-                                                    } else {
-                                                        format!("{ws}  ›  {title}")
-                                                    }
-                                                })
-                                                .text_xs()
-                                                .text_color(move || theme().muted_foreground),
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(64.0))
+                                                    .overflow_hidden()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        text(move || {
+                                                            wb.with(|w| {
+                                                                w.current_workspace().map_or_else(
+                                                                    || "Workspace".to_owned(),
+                                                                    |x| x.name.clone(),
+                                                                )
+                                                            })
+                                                        })
+                                                        .text_xs()
+                                                        .min_w(px(0.0))
+                                                        .number_of_lines(1u32)
+                                                        .truncate()
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                    )
+                                                    .child(icon_view_tinted(
+                                                        Icon::ChevronRight,
+                                                        11.0,
+                                                        move || theme().muted_foreground,
+                                                    ))
+                                                    .child(
+                                                        text(move || {
+                                                            wb.with(|w| {
+                                                                w.active_tab().map_or_else(
+                                                                    || "Untitled".to_owned(),
+                                                                    |t| t.title.clone(),
+                                                                )
+                                                            })
+                                                        })
+                                                        .text_xs()
+                                                        .min_w(px(0.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .number_of_lines(1u32)
+                                                        .truncate()
+                                                        .text_color(move || theme().foreground),
+                                                    )
+                                                    .child(when(
+                                                        move || {
+                                                            active_breadcrumb_symbol
+                                                                .with(|s| !s.is_empty())
+                                                        },
+                                                        move || {
+                                                            view()
+                                                                .min_w(px(0.0))
+                                                                .flex_shrink(1.0)
+                                                                .overflow_hidden()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(5.0))
+                                                                .child(icon_view_tinted(
+                                                                    Icon::ChevronRight,
+                                                                    11.0,
+                                                                    move || {
+                                                                        theme().muted_foreground
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    text(move || {
+                                                                        active_breadcrumb_symbol
+                                                                            .get()
+                                                                    })
+                                                                    .text_xs()
+                                                                    .min_w(px(0.0))
+                                                                    .number_of_lines(1u32)
+                                                                    .truncate()
+                                                                    .text_color(move || {
+                                                                        theme().muted_foreground
+                                                                    }),
+                                                                )
+                                                        },
+                                                    )),
                                             )
                                             .child(when(
                                                 move || hex_mode.get(),
@@ -10332,7 +10711,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                             ))
                                             .child(when(
                                                 move || {
-                                                    input_profile.get() != InputProfile::StandardVsCode
+                                                    input_profile.get()
+                                                        != InputProfile::StandardVsCode
                                                 },
                                                 move || {
                                                     let leader_count = svc_wk.with(|s| {
@@ -10345,10 +10725,13 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                     ))
                                                 },
                                             ))
-                                            .child(view().flex_1().min_w(px(8.0)))
                                             // Preview Tabs (2) placed inside the right half of Row (3)
                                             .child(when(
-                                                move || !hex_mode.get() && preview_area.with(PreviewAreaState::is_open),
+                                                move || {
+                                                    !hex_mode.get()
+                                                        && preview_area
+                                                            .with(PreviewAreaState::is_open)
+                                                },
                                                 move || {
                                                     preview_tab_bar_view(
                                                         preview_area,
@@ -10413,8 +10796,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         trigger_typst_compile,
                                                     )
                                                 },
-                                            )),
-                                    )
+                                            ))
+                                    })
                                     // Tiled Editor + Draggable Splitter + Native NSH Markdown Preview + Typst Live Preview
                                     .child({
                                         let editor_pane_visible = move || {
@@ -10972,6 +11355,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 focus_dim_enabled: focus_dim,
                                                                                                 big_file,
                                                                                                 cursor_line0,
+                                                                                                editor_font_pt: font_pt,
+                                                                                                ui_font_scale: nsh_core::prelude::font_scale().max(0.25),
+                                                                                                is_dark: is_dark_now,
                                                                                             },
                                                                                         );
                                                                                         if !big_file {
@@ -11065,10 +11451,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 .cloned()
                                                                                         });
                                                                                         if let Some(issue) = hit {
+                                                                                            let (clamped_x, clamped_y) = clamp_editor_popover(
+                                                                                                ev.page_position.x.0,
+                                                                                                ev.page_position.y.0 + 18.0,
+                                                                                                304.0,
+                                                                                                340.0,
+                                                                                            );
                                                                                             spell_quick_fix.set(SpellQuickFixState {
                                                                                                 open: true,
-                                                                                                x: ev.page_position.x.0,
-                                                                                                y: ev.page_position.y.0 + 18.0,
+                                                                                                x: clamped_x,
+                                                                                                y: clamped_y,
                                                                                                 issue: Some(issue),
                                                                                             });
                                                                                             return;
@@ -12280,7 +12672,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         .border_color(move || theme().border)
                                                         .child(icon_view(Icon::Terminal, 15.5))
                                                         .child(
-                                                            text("INTEGRATED TERMINAL (VT100 | OSC 133)")
+                                                            text("INTEGRATED TERMINAL")
                                                                 .text_xs()
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(move || {
@@ -12354,6 +12746,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .overflow_hidden()
                 .bg(move || theme().sidebar)
                 .border_t_1()
                 .border_color(move || theme().border)
@@ -12362,9 +12755,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     button()
                         .test_id("lualine-mode-pill")
                         .accessibility_label("Switch Input Mode (VS Code / Vim-LazyVim / Hybrid)")
+                        .tooltip(top_tooltip("Switch Input Mode (VS Code / Vim-LazyVim / Hybrid)"))
+                        .cursor(Cursor::Pointer)
                         .on_press(move || dispatch(CommandId::CycleInputProfile))
                         .px(px(7.0))
                         .py(px(1.5))
+                        .flex_shrink(0.0)
                         .rounded(px(4.0))
                         .bg(move || {
                             let t = theme();
@@ -12375,6 +12771,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             }
                         })
                         .hover(|s| s.opacity(0.9))
+                        .active(|s| s.opacity(0.82))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                         .child(
                             text(move || match input_profile.get() {
                                 InputProfile::StandardVsCode => "VS Code",
@@ -12480,10 +12878,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             .accessibility_label(
                                 "Privacy Shield Active: Screenshots & Screen Recording Blocked (Click to Disable)",
                             )
+                            .tooltip(top_tooltip(
+                                "Privacy Shield Active: Click to Disable Screenshot Protection",
+                            ))
                             .cursor(Cursor::Pointer)
                             .on_press(move || dispatch(CommandId::ToggleScreenCaptureProtection))
                             .h(px(20.0))
                             .px(px(7.0))
+                            .flex_shrink(0.0)
                             .rounded(px(4.0))
                             .flex_row()
                             .items_center()
@@ -12491,6 +12893,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             .bg(move || theme().primary)
                             .hover(|s| s.opacity(0.9))
                             .active(|s| s.opacity(0.8))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(icon_view_tinted(Icon::Shield, 14.0, move || {
                                 theme().primary_foreground
                             }))
@@ -12528,7 +12933,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 .child(
                     view()
                         .flex_1()
-                        .min_w(px(24.0))
+                        .min_w(px(0.0))
                         .overflow_hidden()
                         .child(
                             text(move || {
@@ -12561,6 +12966,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 status
                             })
                             .text_xs()
+                            .min_w(px(0.0))
+                            .truncate()
                             .text_color(move || theme().muted_foreground),
                         ),
                 )
@@ -12783,120 +13190,157 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             move || {
                 view()
                     .absolute()
-                    .right(px(12.0))
-                    .bottom(px(metrics.status_bar_height + 8.0))
-                    .w(px(300.0))
-                    .p_3()
-                    .gap_1()
-                    .rounded(px(12.0))
-                    .bg(move || theme().popover)
-                    .border_1()
-                    .border_color(move || theme().border)
+                    .inset_0()
                     .child(
-                        text("Word Count, Selection & Prose Summary")
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().popover_foreground),
+                        button()
+                            .accessibility_label("Dismiss Word Count Summary")
+                            .on_press(move || summary_open.set(false))
+                            .absolute()
+                            .inset_0(),
                     )
-                    .child(when(
-                        move || selection_stats.with(|s| s.chars > 0),
-                        move || {
-                            view()
-                                .flex_col()
-                                .gap_1()
-                                .pb(px(4.0))
-                                .mb(px(4.0))
-                                .border_b_1()
-                                .border_color(move || theme().border)
-                                .child(summary_row("Selected Words", move || {
-                                    selection_stats.get().words.to_string()
-                                }))
-                                .child(summary_row("Selected Characters", move || {
-                                    selection_stats.get().chars.to_string()
-                                }))
-                                .child(summary_row("Selected Lines", move || {
-                                    selection_stats.get().lines.to_string()
-                                }))
-                        },
-                    ))
-                    .child(summary_row("Words", move || {
-                        doc_text_stats.get().words.to_string()
-                    }))
-                    .child(summary_row("Prose Words (Syntax-Aware)", move || {
-                        prose_metrics.get().prose_words.to_string()
-                    }))
-                    .child(summary_row("Unique Words", move || {
-                        doc_text_stats.get().unique_words.to_string()
-                    }))
-                    .child(summary_row("Characters", move || {
-                        doc_metrics.get().chars.to_string()
-                    }))
-                    .child(summary_row("No Spaces", move || {
-                        doc_metrics.get().chars_no_ws.to_string()
-                    }))
-                    .child(summary_row("Lines", move || {
-                        doc_metrics.get().lines.to_string()
-                    }))
-                    .child(summary_row("Sentences", move || {
-                        doc_text_stats.get().sentences.to_string()
-                    }))
-                    .child(summary_row("Paragraphs", move || {
-                        doc_metrics.get().paragraphs.to_string()
-                    }))
-                    .child(summary_row("Reading Time (~238 wpm)", move || {
-                        doc_metrics.get().reading_time_label()
-                    }))
-                    .child(summary_row("Speaking Time (~150 wpm)", move || {
-                        let secs = doc_text_stats.get().speaking_seconds;
-                        if secs < 60 {
-                            format!("{secs}s")
-                        } else {
-                            format!("{}m {}s", secs / 60, secs % 60)
-                        }
-                    }))
-                    .child(summary_row("Flesch Readability", move || {
-                        prose_metrics
-                            .get()
-                            .flesch_reading_ease
-                            .map_or_else(|| "N/A".to_owned(), |s| format!("{s:.1}"))
-                    }))
-                    .child(summary_row("Spelling Issues (F7)", move || {
-                        if spell_check_enabled.get() {
-                            live_spell_issues.with(Vec::len).to_string()
-                        } else {
-                            "Off".to_owned()
-                        }
-                    }))
-                    .child(summary_row("Top Words", move || {
-                        let top = doc_text_stats.get().top_words;
-                        if top.is_empty() {
-                            "None".to_owned()
-                        } else {
-                            top.into_iter()
-                                .take(3)
-                                .map(|(w, c)| format!("{w} ({c})"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        }
-                    }))
+                    .child(
+                        view()
+                            .absolute()
+                            .right(px(12.0))
+                            .bottom(px(metrics.status_bar_height + 8.0))
+                            .w(px(300.0))
+                            .p_3()
+                            .gap_1()
+                            .rounded(px(12.0))
+                            .border_curve(nsh_core::element::BorderCurve::Continuous)
+                            .shadow_lg()
+                            .bg(move || theme().popover)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .pb(px(2.0))
+                                    .child(
+                                        text("Word Count, Selection & Prose Summary")
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().popover_foreground)
+                                            .flex_1(),
+                                    )
+                                    .child(close_x_button(
+                                        "Close Word Count Summary (Esc)",
+                                        20.0,
+                                        11.0,
+                                        4.0,
+                                        move || summary_open.set(false),
+                                    )),
+                            )
+                            .child(when(
+                                move || selection_stats.with(|s| s.chars > 0),
+                                move || {
+                                    view()
+                                        .flex_col()
+                                        .gap_1()
+                                        .pb(px(4.0))
+                                        .mb(px(4.0))
+                                        .border_b_1()
+                                        .border_color(move || theme().border)
+                                        .child(summary_row("Selected Words", move || {
+                                            selection_stats.get().words.to_string()
+                                        }))
+                                        .child(summary_row("Selected Characters", move || {
+                                            selection_stats.get().chars.to_string()
+                                        }))
+                                        .child(summary_row("Selected Lines", move || {
+                                            selection_stats.get().lines.to_string()
+                                        }))
+                                },
+                            ))
+                            .child(summary_row("Words", move || {
+                                doc_text_stats.get().words.to_string()
+                            }))
+                            .child(summary_row("Prose Words (Syntax-Aware)", move || {
+                                prose_metrics.get().prose_words.to_string()
+                            }))
+                            .child(summary_row("Unique Words", move || {
+                                doc_text_stats.get().unique_words.to_string()
+                            }))
+                            .child(summary_row("Characters", move || {
+                                doc_metrics.get().chars.to_string()
+                            }))
+                            .child(summary_row("No Spaces", move || {
+                                doc_metrics.get().chars_no_ws.to_string()
+                            }))
+                            .child(summary_row("Lines", move || {
+                                doc_metrics.get().lines.to_string()
+                            }))
+                            .child(summary_row("Sentences", move || {
+                                doc_text_stats.get().sentences.to_string()
+                            }))
+                            .child(summary_row("Paragraphs", move || {
+                                doc_metrics.get().paragraphs.to_string()
+                            }))
+                            .child(summary_row("Reading Time (~238 wpm)", move || {
+                                doc_metrics.get().reading_time_label()
+                            }))
+                            .child(summary_row("Speaking Time (~150 wpm)", move || {
+                                let secs = doc_text_stats.get().speaking_seconds;
+                                if secs < 60 {
+                                    format!("{secs}s")
+                                } else {
+                                    format!("{}m {}s", secs / 60, secs % 60)
+                                }
+                            }))
+                            .child(summary_row("Flesch Readability", move || {
+                                prose_metrics
+                                    .get()
+                                    .flesch_reading_ease
+                                    .map_or_else(|| "N/A".to_owned(), |s| format!("{s:.1}"))
+                            }))
+                            .child(summary_row("Spelling Issues (F7)", move || {
+                                if spell_check_enabled.get() {
+                                    live_spell_issues.with(Vec::len).to_string()
+                                } else {
+                                    "Off".to_owned()
+                                }
+                            }))
+                            .child(summary_row("Top Words", move || {
+                                let top = doc_text_stats.get().top_words;
+                                if top.is_empty() {
+                                    "None".to_owned()
+                                } else {
+                                    top.into_iter()
+                                        .take(3)
+                                        .map(|(w, c)| format!("{w} ({c})"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                }
+                            })),
+                    )
             },
         ))
-        // 6. Centered 560px No-Scrim Quick Commands Modal (`F2` / `Ctrl+Shift+P`)
+        // 6. Centered 560px Quick Commands Modal (`F2` / `Ctrl+Shift+P`)
         .child(when(
             move || quick_open.get(),
             move || {
                 let quick_motion = modal_enter_motion(resolve_motion_mode());
                 view()
                     .absolute()
-                    .top(px(72.0))
-                    .left_0()
-                    .right_0()
+                    .inset_0()
+                    .pt(px(72.0))
                     .items_center()
+                    .child(
+                        button()
+                            .accessibility_label("Dismiss Quick Commands")
+                            .on_press(move || quick_open.set(false))
+                            .absolute()
+                            .inset_0(),
+                    )
                     .child(
                         view()
                             .bind_motion(&quick_motion)
                             .w(px(560.0))
                             .rounded(px(12.0))
+                            .border_curve(nsh_core::element::BorderCurve::Continuous)
+                            .shadow_lg()
                             .bg(move || theme().popover)
                             .border_1()
                             .border_color(move || theme().border)
@@ -12912,7 +13356,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                     .border_color(move || theme().border)
                                     .child(icon_view(Icon::Zap, 16.0))
                                     .child(search_input_with_focus(
-                                        "Command, `:42` line jump, `= 1920*9/16`, `emmet: ul>li*3`, or `sym: alpha`...",
+                                        "Command, :42 line jump, = 1920*9/16, emmet: ul>li*3, or sym: alpha...",
                                         quick_query,
                                         true,
                                         move |q| {
@@ -12985,6 +13429,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                             move |cmd, _idx| {
                                                 let cmd_id = cmd.get_untracked().id;
                                                 button()
+                                                    .accessibility_label(move || {
+                                                        Some(SharedString::from(cmd.with(|c| {
+                                                            format!("{}: {}", c.category, c.title)
+                                                        })))
+                                                    })
+                                                    .cursor(Cursor::Pointer)
                                                     .on_press(move || {
                                                         quick_open.set(false);
                                                         dispatch(cmd_id);
@@ -12996,6 +13446,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                     .items_center()
                                                     .gap_2()
                                                     .hover(|s| s.bg(move || theme().accent))
+                                                    .active(|s| s.opacity(0.84))
+                                                    .focus_visible(|s| {
+                                                        s.outline(px(2.0))
+                                                            .outline_color(move || theme().ring)
+                                                    })
                                                     .child(
                                                         text(move || cmd.get().category)
                                                             .text_xs()
@@ -13029,16 +13484,24 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 view()
                     .test_id("go-to-line-modal")
                     .absolute()
-                    .top(px(72.0))
-                    .left_0()
-                    .right_0()
+                    .inset_0()
+                    .pt(px(72.0))
                     .items_center()
+                    .child(
+                        button()
+                            .accessibility_label("Dismiss Go to Line")
+                            .on_press(move || go_to_line_open.set(false))
+                            .absolute()
+                            .inset_0(),
+                    )
                     .child(
                         view()
                             .w(px(420.0))
                             .p_3()
                             .gap_2()
                             .rounded(px(12.0))
+                            .border_curve(nsh_core::element::BorderCurve::Continuous)
+                            .shadow_lg()
                             .bg(move || theme().popover)
                             .border_1()
                             .border_color(move || theme().border)
@@ -13064,7 +13527,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                         })
                                         .text_xs()
                                         .text_color(move || theme().muted_foreground),
-                                    ),
+                                    )
+                                    .child(close_x_button(
+                                        "Close Go to Line (Esc)",
+                                        20.0,
+                                        11.0,
+                                        4.0,
+                                        move || go_to_line_open.set(false),
+                                    )),
                             )
                             .child(
                                 view()
@@ -13269,6 +13739,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             h.open = false;
                             h.pinned = false;
                             h.pointer_inside = false;
+                            h.resizing = false;
+                            h.selecting_text = false;
                         });
                         run_go_to_definition_at(line, col);
                     }
@@ -13277,6 +13749,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             h.open = false;
                             h.pinned = false;
                             h.pointer_inside = false;
+                            h.resizing = false;
+                            h.selecting_text = false;
                         });
                         if let Some(api) = editor_ref.api::<EditorApi>() {
                             api.set_selections(vec![EditorSelection::caret(EditorPosition::new(
@@ -13290,6 +13764,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             h.open = false;
                             h.pinned = false;
                             h.pointer_inside = false;
+                            h.resizing = false;
+                            h.selecting_text = false;
                         });
                         if let Some(api) = editor_ref.api::<EditorApi>() {
                             api.set_selections(vec![EditorSelection::caret(EditorPosition::new(
@@ -13309,6 +13785,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             hover_card.update(|h| {
                                 h.open = false;
                                 h.pointer_inside = false;
+                                h.resizing = false;
+                                h.selecting_text = false;
                             });
                         }
                         insert_snippet_at_caret(example, "Inserted Typst hover example");
@@ -13376,6 +13854,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                             h.open = false;
                             h.pinned = false;
                             h.pointer_inside = false;
+                            h.resizing = false;
+                            h.selecting_text = false;
                             h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
                         });
                     }
@@ -14446,20 +14926,7 @@ fn rail_privacy_shield_button(
                 .hover(|s| s.bg(move || theme().sidebar_accent))
                 .active(|s| s.opacity(0.82))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                .child(icon_view_sized(Icon::Shield, icon_size_px))
-                .child(when(active, move || {
-                    view()
-                        .absolute()
-                        .pointer_events(PointerEvents::None)
-                        .right(px(2.0))
-                        .bottom(px(2.0))
-                        .w(px(10.0))
-                        .h(px(10.0))
-                        .rounded_full()
-                        .border(px(1.5))
-                        .border_color(move || theme().sidebar)
-                        .bg(move || theme().primary)
-                })),
+                .child(icon_view_sized(Icon::Shield, icon_size_px)),
         )
 }
 
@@ -15028,6 +15495,206 @@ struct EditorDecorationContext<'a> {
     focus_dim_enabled: bool,
     big_file: bool,
     cursor_line0: u32,
+    editor_font_pt: f32,
+    ui_font_scale: f32,
+    is_dark: bool,
+}
+
+/// Theme-harmonized WCAG-AAA color for concealed inline Typst math symbols, big operators, and
+/// scripts (since NSH's `label_box` renders concealed text through `label_style` rather than
+/// `EditorToken`).
+fn math_conceal_color(style: MathSpanStyle, category: MathSymCategory, is_dark: bool) -> Hsla {
+    match style {
+        MathSpanStyle::BigOperator => {
+            if is_dark {
+                hsla(0.56, 0.90, 0.74, 1.0) // Luminous sky blue for tall ∫ / ∑ / ∏
+            } else {
+                hsla(0.58, 0.86, 0.34, 1.0) // Deep sapphire for tall ∫ / ∑ / ∏
+            }
+        }
+        MathSpanStyle::Differential => {
+            if is_dark {
+                hsla(0.59, 0.24, 0.80, 1.0) // Crisp upright differential d
+            } else {
+                hsla(0.60, 0.22, 0.28, 1.0)
+            }
+        }
+        MathSpanStyle::Superscript | MathSpanStyle::Subscript => {
+            if is_dark {
+                hsla(0.11, 0.76, 0.78, 1.0) // Warm amber-ivory harmonizing with math identifiers
+            } else {
+                hsla(0.62, 0.52, 0.26, 1.0) // Crisp deep slate-indigo
+            }
+        }
+        MathSpanStyle::SpacePill => {
+            if is_dark {
+                hsla(0.58, 0.20, 0.56, 0.75)
+            } else {
+                hsla(0.60, 0.16, 0.48, 0.75)
+            }
+        }
+        MathSpanStyle::Hidden => hsla(0.0, 0.0, 0.5, 0.0),
+        MathSpanStyle::Normal => match category {
+            MathSymCategory::Set => {
+                if is_dark {
+                    hsla(0.45, 0.72, 0.70, 1.0)
+                } else {
+                    hsla(0.45, 0.78, 0.28, 1.0)
+                }
+            }
+            MathSymCategory::Operator | MathSymCategory::Comparison => {
+                if is_dark {
+                    hsla(0.56, 0.82, 0.76, 1.0)
+                } else {
+                    hsla(0.58, 0.80, 0.34, 1.0)
+                }
+            }
+            MathSymCategory::Number => {
+                if is_dark {
+                    hsla(0.10, 0.82, 0.74, 1.0)
+                } else {
+                    hsla(0.06, 0.78, 0.36, 1.0)
+                }
+            }
+            _ => {
+                if is_dark {
+                    hsla(0.58, 0.25, 0.90, 1.0)
+                } else {
+                    hsla(0.61, 0.30, 0.16, 1.0)
+                }
+            }
+        },
+    }
+}
+
+/// Converts a single [`MathConcealSpan`] into a typographically positioned NSH [`EditorDecoration`]
+/// with true GPU script scaling, vertical elevation (including Level-2 nested scripts like
+/// `e^(-x^2)` and `exp^(x^2)`), tall big operators, and paired vertical limit stacking
+/// (`integral_0^infinity`, `sum_(i=1)^n`, `x_i^2`).
+fn build_math_conceal_decoration(
+    span: MathConcealSpan,
+    editor_font_pt: f32,
+    ui_font_scale: f32,
+    is_dark: bool,
+) -> EditorDecoration {
+    let base_pt = if editor_font_pt.is_finite() && editor_font_pt > 4.0 {
+        editor_font_pt
+    } else {
+        14.0
+    };
+    let font_scale = if ui_font_scale.is_finite() && ui_font_scale > 0.25 {
+        ui_font_scale
+    } else {
+        1.0
+    };
+    let compensated_pt = |mult: f32| px((base_pt * mult / font_scale).max(4.0));
+
+    let mut dec = EditorDecoration::default();
+    dec.range = EditorRange::new(
+        EditorPosition::new(span.line, span.start_col_utf16),
+        EditorPosition::new(span.line, span.end_col_utf16),
+    );
+    dec.label = Some(SharedString::from(span.replacement));
+    dec.font_family = Some(SharedString::from(DEFAULT_MATH_FONT_STACK));
+    dec.token = Some(match span.style {
+        MathSpanStyle::Normal | MathSpanStyle::BigOperator | MathSpanStyle::Differential => {
+            EditorToken::Keyword
+        }
+        MathSpanStyle::Superscript | MathSpanStyle::Subscript => EditorToken::Number,
+        MathSpanStyle::SpacePill => EditorToken::Attr,
+        MathSpanStyle::Hidden => EditorToken::Comment,
+    });
+
+    if span.style == MathSpanStyle::Hidden {
+        dec.label_style = Some(Style::from(StyleRefinement::default().w(px(0.0))));
+        return dec;
+    }
+
+    let color = math_conceal_color(span.style, span.category, is_dark);
+    let mut style_ref = StyleRefinement::default().text_color(color);
+
+    match span.style {
+        MathSpanStyle::BigOperator => {
+            // Tall stately n-ary operator (`∫`, `∑`, `∏`): NSH expands only this row's line height
+            // in proportion so upper and lower limits have generous collision-free headroom.
+            dec.font_size = Some(compensated_pt(1.48));
+            style_ref = style_ref.translate_y(px(base_pt * 0.03));
+        }
+        MathSpanStyle::Differential => {
+            // Upright `d` tucked slightly closer to the following variable (`dif x` -> `dx`).
+            style_ref = style_ref.mr(px(-base_pt * 0.16));
+        }
+        MathSpanStyle::Superscript | MathSpanStyle::Subscript => {
+            let layout = span.script;
+            let (size_mult, dy_em) = match (layout.level, layout.base) {
+                (MathScriptLevel::Sup1, MathLimitBase::SlantedIntegral) => (0.66, -0.52),
+                (MathScriptLevel::Sub1, MathLimitBase::SlantedIntegral) => (0.66, 0.50),
+                (MathScriptLevel::Sup1, MathLimitBase::UprightBigOp) => (0.66, -0.52),
+                (MathScriptLevel::Sub1, MathLimitBase::UprightBigOp) => (0.66, 0.48),
+                (MathScriptLevel::Sup1, MathLimitBase::Normal) => (0.70, -0.34),
+                (MathScriptLevel::Sub1, MathLimitBase::Normal) => (0.70, 0.34),
+                (MathScriptLevel::SupSup, _) => (0.54, -0.60),
+                (MathScriptLevel::SupSub, _) => (0.54, -0.14),
+                (MathScriptLevel::SubSup, _) => (0.54, 0.14),
+                (MathScriptLevel::SubSub, _) => (0.54, 0.58),
+                (MathScriptLevel::Baseline, _) => {
+                    if span.style == MathSpanStyle::Superscript {
+                        (0.70, -0.34)
+                    } else {
+                        (0.70, 0.34)
+                    }
+                }
+            };
+            dec.font_size = Some(compensated_pt(size_mult));
+            style_ref = style_ref.translate_y(px(base_pt * dy_em));
+
+            // Optical kerning & paired vertical limit stacking (`integral_0^infinity`,
+            // `sum_(i=1)^n`, `x_i^2`).
+            if layout.paired_stack_start || layout.paired_stack_end {
+                let peer_w = (f32::from(layout.peer_width_milli_em) / 1000.0) * base_pt;
+                let own_w = (f32::from(layout.own_width_milli_em) / 1000.0) * base_pt;
+                let x_start = match layout.base {
+                    MathLimitBase::SlantedIntegral => {
+                        if layout.level.is_superscript() {
+                            base_pt * 0.14
+                        } else {
+                            -base_pt * 0.14
+                        }
+                    }
+                    MathLimitBase::UprightBigOp => {
+                        if peer_w > own_w {
+                            (peer_w - own_w) * 0.5
+                        } else {
+                            0.0
+                        }
+                    }
+                    MathLimitBase::Normal => 0.0,
+                };
+                if layout.paired_stack_start {
+                    style_ref = style_ref.ml(px(x_start - peer_w));
+                }
+                if layout.paired_stack_end {
+                    let overhang = (x_start + own_w) - peer_w;
+                    let min_advance = 1.5_f32;
+                    if overhang < min_advance {
+                        style_ref = style_ref.mr(px(min_advance - overhang));
+                    }
+                }
+            } else if layout.base == MathLimitBase::SlantedIntegral {
+                // First (or sole) limit on a slanted integral: tuck lower limit snugly into the
+                // lower-left curve of `∫`, keep upper limit cleanly beside the upper-right hook.
+                if layout.level == MathScriptLevel::Sub1 {
+                    style_ref = style_ref.ml(px(-base_pt * 0.14));
+                } else if layout.level == MathScriptLevel::Sup1 {
+                    style_ref = style_ref.ml(px(base_pt * 0.02));
+                }
+            }
+        }
+        MathSpanStyle::Normal | MathSpanStyle::SpacePill | MathSpanStyle::Hidden => {}
+    }
+
+    dec.label_style = Some(Style::from(style_ref));
+    dec
 }
 
 fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDecoration> {
@@ -15059,20 +15726,12 @@ fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDeco
             let caret_ranges: Vec<(u32, u32)> = caret_lines.iter().map(|&l| (l, l)).collect();
             let visible_spans = filter_conceals_for_active_lines(&all_spans, &caret_ranges, 0);
             for span in visible_spans.into_iter().take(600) {
-                let mut dec = EditorDecoration::default();
-                dec.range = EditorRange::new(
-                    EditorPosition::new(span.line, span.start_col_utf16),
-                    EditorPosition::new(span.line, span.end_col_utf16),
-                );
-                dec.label = Some(SharedString::from(span.replacement));
-                dec.font_family = Some(SharedString::from(DEFAULT_MATH_FONT_STACK));
-                dec.token = Some(match span.style {
-                    MathSpanStyle::Normal => EditorToken::Keyword,
-                    MathSpanStyle::Superscript | MathSpanStyle::Subscript => EditorToken::Number,
-                    MathSpanStyle::SpacePill => EditorToken::Attr,
-                    MathSpanStyle::Hidden => EditorToken::Comment,
-                });
-                out.push(dec);
+                out.push(build_math_conceal_decoration(
+                    span,
+                    ctx.editor_font_pt,
+                    ctx.ui_font_scale,
+                    ctx.is_dark,
+                ));
             }
         }
 
@@ -15430,9 +16089,16 @@ fn render_editor_inline_block(
             .items_center()
             .gap_2()
             .bg(move || theme().popover)
-            .border_l_1()
-            .border_color(move || theme().primary)
             .border_b_1()
+            .border_color(move || theme().border)
+            .child(
+                view()
+                    .w(px(2.0))
+                    .h_full()
+                    .rounded_full()
+                    .flex_shrink(0.0)
+                    .bg(move || theme().primary),
+            )
             .child(pill_badge(format!("Comment | {author}{reply_badge}")))
             .child(
                 view().flex_1().overflow_hidden().child(
@@ -15458,6 +16124,38 @@ fn render_editor_inline_block(
     }
 
     view().size_full().into_element()
+}
+
+/// Clamps a floating editor popover's `(x, y)` anchor cleanly inside the visible viewport while
+/// avoiding the left activity rail/sidebar (`min_left`), top chrome (`48px`), right margin
+/// (`12px`), and bottom status bar (`36px`).
+#[must_use]
+fn clamp_popover_anchor(
+    x: f32,
+    y: f32,
+    popover_w: f32,
+    popover_h: f32,
+    min_left: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let vw = if viewport_w.is_finite() && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        1280.0
+    };
+    let vh = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h
+    } else {
+        800.0
+    };
+    let max_x = (vw - popover_w - 12.0).max(16.0);
+    let safe_min_x = min_left.clamp(16.0, max_x);
+    let min_y = 48.0_f32;
+    let max_y = (vh - popover_h - 36.0).max(min_y);
+    let ax = if x.is_finite() { x } else { safe_min_x };
+    let ay = if y.is_finite() { y } else { min_y };
+    (ax.clamp(safe_min_x, max_x), ay.clamp(min_y, max_y))
 }
 
 #[cfg(test)]
@@ -15573,6 +16271,9 @@ mod tests {
             focus_dim_enabled: false,
             big_file: false,
             cursor_line0: 1,
+            editor_font_pt: 14.0,
+            ui_font_scale: 1.0,
+            is_dark: true,
         });
         assert!(
             decs.iter()
@@ -15652,6 +16353,9 @@ mod tests {
             focus_dim_enabled: true,
             big_file: false,
             cursor_line0: 1,
+            editor_font_pt: 14.0,
+            ui_font_scale: 1.0,
+            is_dark: true,
         });
         assert!(
             decs.iter().any(|d| {
@@ -15701,6 +16405,9 @@ mod tests {
             focus_dim_enabled: true,
             big_file: true,
             cursor_line0: 1,
+            editor_font_pt: 14.0,
+            ui_font_scale: 1.0,
+            is_dark: true,
         });
         assert!(
             !big_decs
@@ -15788,5 +16495,136 @@ mod tests {
         );
         let step0 = session.next_tabstop_ranges();
         assert_eq!(step0, vec![(24, 24)]);
+    }
+
+    #[test]
+    fn inline_typst_math_decorations_stack_integral_limits_and_elevate_nested_exponents() {
+        let src = "$ integral_0^infinity e^(-x^2) dif x = sqrt(pi) / 2 $\n$ exp^(x^2) $\n\n";
+        let decs = build_editor_decorations(&EditorDecorationContext {
+            source: src,
+            active_lang: "typst",
+            conceal_enabled: true,
+            conceal_mode_str: "complex",
+            caret_lines: &[2],
+            review_comments: &[],
+            inlay_hints: &[],
+            semantic_tokens: &[],
+            git_hunks: &[],
+            flash_matches: &[],
+            focus_dim_enabled: false,
+            big_file: false,
+            cursor_line0: 2,
+            editor_font_pt: 14.0,
+            ui_font_scale: 1.0,
+            is_dark: true,
+        });
+
+        // 1. Integral symbol is enlarged (> 14pt) with explicit style.
+        let int_dec = decs
+            .iter()
+            .find(|d| d.range.start.line == 0 && d.label.as_deref() == Some("∫"))
+            .expect("expected enlarged integral decoration");
+        assert!(
+            int_dec.font_size.is_some_and(|fs| fs.0 > 18.0),
+            "expected BigOperator integral font_size > 18pt, got {:?}",
+            int_dec.font_size
+        );
+        assert!(int_dec.label_style.is_some());
+
+        // 2. Integral lower `0` and upper `∞` limits are styled small scripts (never flat baseline!).
+        let lim_zero = decs
+            .iter()
+            .find(|d| d.range.start.line == 0 && d.label.as_deref() == Some("0"))
+            .expect("expected integral lower limit '0'");
+        let lim_inf = decs
+            .iter()
+            .find(|d| d.range.start.line == 0 && d.label.as_deref() == Some("∞"))
+            .expect("expected integral upper limit '∞'");
+        assert!(
+            lim_zero
+                .font_size
+                .is_some_and(|fs| (8.0..=11.0).contains(&fs.0)),
+            "expected small lower limit font_size, got {:?}",
+            lim_zero.font_size
+        );
+        assert!(
+            lim_inf
+                .font_size
+                .is_some_and(|fs| (8.0..=11.0).contains(&fs.0)),
+            "expected small upper limit font_size, got {:?}",
+            lim_inf.font_size
+        );
+        assert!(lim_zero.label_style.is_some());
+        assert!(lim_inf.label_style.is_some());
+
+        // 3. Nested Gaussian exponent `e^(-x^2)` emits Level-1 `−x` and strictly smaller Level-2 `2`.
+        let sup1_neg_x = decs
+            .iter()
+            .find(|d| d.range.start.line == 0 && d.label.as_deref() == Some("−x"))
+            .expect("expected Level-1 superscript '−x'");
+        let sup2_sq = decs
+            .iter()
+            .find(|d| d.range.start.line == 0 && d.label.as_deref() == Some("2"))
+            .expect("expected Level-2 nested superscript '2'");
+        let fs1 = sup1_neg_x.font_size.expect("Sup1 font_size").0;
+        let fs2 = sup2_sq.font_size.expect("SupSup font_size").0;
+        assert!(
+            fs2 < fs1 && fs1 < 14.0,
+            "nested exponent hierarchy must strictly step down: fs2={fs2}, fs1={fs1}"
+        );
+        assert!(sup1_neg_x.label_style.is_some());
+        assert!(sup2_sq.label_style.is_some());
+
+        // 4. `exp^(x^2)` on line 1 also preserves two-level exponent hierarchy (`x` > `2`).
+        let exp_x = decs
+            .iter()
+            .find(|d| d.range.start.line == 1 && d.label.as_deref() == Some("x"))
+            .expect("expected exp^(x^2) Level-1 'x'");
+        let exp_2 = decs
+            .iter()
+            .find(|d| d.range.start.line == 1 && d.label.as_deref() == Some("2"))
+            .expect("expected exp^(x^2) Level-2 '2'");
+        assert!(
+            exp_2.font_size.map_or(99.0, |p| p.0) < exp_x.font_size.map_or(0.0, |p| p.0),
+            "expected nested exponent 2 smaller than x in exp^(x^2)"
+        );
+
+        // 5. Differential `dif` renders tight `d` with custom spacing style.
+        let dif_dec = decs
+            .iter()
+            .find(|d| d.range.start.line == 0 && d.label.as_deref() == Some("d"))
+            .expect("expected differential 'd'");
+        assert!(dif_dec.label_style.is_some());
+
+        // 6. UI font_scale compensation prevents NSH from double-scaling math font sizes.
+        let scaled_decs = build_editor_decorations(&EditorDecorationContext {
+            source: src,
+            active_lang: "typst",
+            conceal_enabled: true,
+            conceal_mode_str: "complex",
+            caret_lines: &[2],
+            review_comments: &[],
+            inlay_hints: &[],
+            semantic_tokens: &[],
+            git_hunks: &[],
+            flash_matches: &[],
+            focus_dim_enabled: false,
+            big_file: false,
+            cursor_line0: 2,
+            editor_font_pt: 14.0,
+            ui_font_scale: 1.25,
+            is_dark: false,
+        });
+        let scaled_int = scaled_decs
+            .iter()
+            .find(|d| d.range.start.line == 0 && d.label.as_deref() == Some("∫"))
+            .expect("scaled integral");
+        assert!(
+            (scaled_int.font_size.map_or(0.0, |p| p.0) * 1.25
+                - int_dec.font_size.map_or(0.0, |p| p.0))
+            .abs()
+                < 0.05,
+            "ui_font_scale must be compensated so NSH font_scale() doesn't double-scale"
+        );
     }
 }

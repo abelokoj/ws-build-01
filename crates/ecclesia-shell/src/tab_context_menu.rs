@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `EcclesiaPDF`-style File Tab right-click context menu (`nsh_base::context_menu()` + cascading
 //! `submenu()`s) attached to every open tab in the primary tab strip and Two-Level stack sub-row.
 //!
@@ -13,6 +14,7 @@
 //!   Close All Tabs
 //! - **Tab Group & Trash:** Save Tab Group Snapshot, Restore Closed Tab
 
+use ecclesia_ui::icons::{Icon, icon_view_tinted};
 use nsh_base::{
     MenuItemElement, SubmenuElement, context_menu, menu_item, menu_separator, submenu, theme,
 };
@@ -155,12 +157,13 @@ pub(crate) fn attach_file_tab_context_menu(
                 .child(tab_menu_item("Save As...", "Ctrl+Shift+S", move || {
                     on_action(FileTabMenuAction::SaveAs(tab_id));
                 }))
-                .child(
-                    tab_menu_item("Discard Unsaved Changes", "", move || {
+                .child(tab_menu_item_destructive(
+                    "Discard Unsaved Changes",
+                    "",
+                    move || {
                         on_action(FileTabMenuAction::DiscardChanges(tab_id));
-                    })
-                    .destructive(true),
-                )
+                    },
+                ))
                 .child(tab_menu_separator())
         }))
         // 2. Properties, Show in Folder & Copy Path (EcclesiaPDF parity)
@@ -228,9 +231,19 @@ pub(crate) fn attach_file_tab_context_menu(
             })
             .disabled(move || !wb.with(|w| w.can_close_left(tab_id))),
         )
-        .child(tab_menu_item("Close All Tabs", "Ctrl+Shift+W", move || {
-            on_action(FileTabMenuAction::CloseAll(tab_id));
-        }))
+        .child(
+            tab_menu_item("Close All Tabs", "Ctrl+Shift+W", move || {
+                on_action(FileTabMenuAction::CloseAll(tab_id));
+            })
+            .disabled(move || {
+                wb.with(|w| {
+                    let Some(ws_id) = w.tab_by_id(tab_id).map(|t| t.workspace_id) else {
+                        return true;
+                    };
+                    !w.tabs.iter().any(|t| t.workspace_id == ws_id && !t.pinned)
+                })
+            }),
+        )
         .child(tab_menu_separator())
         // 6. Save & Restore Tab Group
         .child(tab_menu_item(
@@ -260,9 +273,27 @@ fn tab_menu_item(
     shortcut: &'static str,
     select: impl Fn() + 'static,
 ) -> MenuItemElement {
+    tab_menu_item_styled(label, shortcut, false, select)
+}
+
+fn tab_menu_item_destructive(
+    label: &'static str,
+    shortcut: &'static str,
+    select: impl Fn() + 'static,
+) -> MenuItemElement {
+    tab_menu_item_styled(label, shortcut, true, select).destructive(true)
+}
+
+fn tab_menu_item_styled(
+    label: &'static str,
+    shortcut: &'static str,
+    is_destructive: bool,
+    select: impl Fn() + 'static,
+) -> MenuItemElement {
     menu_item()
         .on_select(select)
         .accessibility_label(label)
+        .cursor(Cursor::Pointer)
         .flex_row()
         .items_center()
         .gap_3()
@@ -277,13 +308,21 @@ fn tab_menu_item(
             text(label)
                 .flex_auto()
                 .min_w(px(0.0))
+                .truncate()
                 .text_size(px(12.5))
-                .text_color(move || theme().popover_foreground),
+                .text_color(move || {
+                    if is_destructive {
+                        theme().destructive
+                    } else {
+                        theme().popover_foreground
+                    }
+                }),
         )
         .child(when(
             move || !shortcut.is_empty(),
             move || {
                 text(shortcut)
+                    .flex_shrink(0.0)
                     .text_size(px(11.0))
                     .text_color(move || theme().muted_foreground)
             },
@@ -297,6 +336,7 @@ fn tab_menu_item_reactive(
     menu_item()
         .on_select(select)
         .accessibility_label(move || Some(SharedString::from(label())))
+        .cursor(Cursor::Pointer)
         .flex_row()
         .items_center()
         .gap_3()
@@ -311,6 +351,7 @@ fn tab_menu_item_reactive(
             text(label)
                 .flex_auto()
                 .min_w(px(0.0))
+                .truncate()
                 .text_size(px(12.5))
                 .text_color(move || theme().popover_foreground),
         )
@@ -323,32 +364,46 @@ enum SubmenuArrow {
 }
 
 fn submenu_row(label: &'static str, arrow: SubmenuArrow) -> impl IntoElement {
-    let glyph = match arrow {
-        SubmenuArrow::Right => "▸",
-        SubmenuArrow::Left => "◂",
-    };
-    view()
+    let base = view()
+        .cursor(Cursor::Pointer)
         .flex_row()
         .items_center()
-        .gap_3()
+        .gap_2()
         .min_h(px(30.0))
         .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
-        .focus(|s| s.bg(move || theme().accent))
-        .child(
-            text(label)
-                .flex_auto()
-                .min_w(px(0.0))
-                .text_size(px(12.5))
-                .text_color(move || theme().popover_foreground),
-        )
-        .child(
-            text(glyph)
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
-        )
+        .focus(|s| s.bg(move || theme().accent));
+    let label_el = text(label)
+        .flex_auto()
+        .min_w(px(0.0))
+        .truncate()
+        .text_size(px(12.5))
+        .text_color(move || theme().popover_foreground);
+
+    match arrow {
+        SubmenuArrow::Left => base
+            .child(
+                view()
+                    .flex_shrink(0.0)
+                    .items_center()
+                    .justify_center()
+                    .child(icon_view_tinted(Icon::ChevronLeft, 13.0, move || {
+                        theme().muted_foreground
+                    })),
+            )
+            .child(label_el),
+        SubmenuArrow::Right => base.child(label_el).child(
+            view()
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .child(icon_view_tinted(Icon::ChevronRight, 13.0, move || {
+                    theme().muted_foreground
+                })),
+        ),
+    }
 }
 
 fn open_in_split_submenu(
@@ -438,6 +493,7 @@ fn move_to_workspace_submenu(
                     .accessibility_label(move || {
                         Some(SharedString::from(ws_sig.with(|w| w.name.clone())))
                     })
+                    .cursor(Cursor::Pointer)
                     .flex_row()
                     .items_center()
                     .gap_2()
@@ -511,6 +567,8 @@ fn tab_color_submenu(
                 menu_item()
                     .on_select(move || on_action(FileTabMenuAction::SetTabColor(tab_id, choice)))
                     .accessibility_label(label)
+                    .checked(move || Some(current() == choice))
+                    .cursor(Cursor::Pointer)
                     .flex_row()
                     .items_center()
                     .gap_3()
@@ -525,14 +583,23 @@ fn tab_color_submenu(
                         text(label)
                             .flex_auto()
                             .min_w(px(0.0))
+                            .truncate()
                             .text_size(px(12.5))
                             .text_color(move || theme().popover_foreground),
                     )
                     .child(
-                        text(move || if current() == choice { "✓" } else { "" })
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(move || theme().primary),
+                        view()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .child(when(
+                                move || current() == choice,
+                                move || {
+                                    icon_view_tinted(Icon::Check, 13.0, move || theme().primary)
+                                },
+                            )),
                     ),
             )
         })

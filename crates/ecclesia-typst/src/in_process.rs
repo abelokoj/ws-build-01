@@ -27,12 +27,15 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use typst::diag::{FileError, FileResult, Severity, SourceDiagnostic};
-use typst::foundations::{Bytes, Datetime, Duration};
+use typst::foundations::{Bytes, Datetime, Duration, Func, Value};
 use typst::introspection::PagedPosition;
-use typst::layout::{Abs, Frame, FrameItem, Point, Size, Transform};
+use typst::layout::{Abs, Frame, FrameItem, Point, Sides, Size, Transform};
 use typst::model::Destination;
+use typst::syntax::ast::{self, AstNode as _};
 use typst::syntax::package::PackageSpec as TypstPackageSpec;
-use typst::syntax::{DiagSpan, FileId, RootedPath, Side, Source, VirtualPath, VirtualRoot};
+use typst::syntax::{
+    DiagSpan, FileId, LinkedNode, RootedPath, Side, Source, SyntaxKind, VirtualPath, VirtualRoot,
+};
 use typst::text::{Font, FontBook};
 use typst::utils::{LazyHash, Scalar};
 use typst::{Feature, Library, LibraryExt as _, World, WorldExt as _};
@@ -46,8 +49,8 @@ use typst_render::RenderOptions;
 use typst_svg::SvgOptions;
 
 use crate::backend::{
-    BackendError, CompileOutput, CompiledPageMeta, DiagnosticSeverity, RenderedTypstPage,
-    RgbaPageBuffer, TypstCompilerBackend, TypstDiagnostic,
+    BackendError, CompileOutput, CompiledPageMeta, DiagnosticSeverity, RenderedPageBand,
+    RenderedTypstPage, RgbaPageBuffer, TypstCompilerBackend, TypstDiagnostic,
 };
 use crate::completions::{
     build_rich_typst_hover_markdown, extract_tidy_doc_comment, lookup_typst_doc,
@@ -56,6 +59,11 @@ use crate::config::TinymistConfig;
 use crate::dark_mode::{
     PreviewBackgroundTheme, recolor_rgba_for_theme, themed_rgba_content_hash,
     unpremultiply_tiny_skia_rgba_in_place,
+};
+use crate::docs_reflect::{
+    format_func_hover_markdown, format_module_hover_markdown, format_param_hover_markdown,
+    format_param_value_hover_markdown, format_symbol_hover_markdown, format_type_hover_markdown,
+    lookup_typst_doc_target,
 };
 use crate::export::{ExportFormat, PdfStandard};
 use crate::lsp_client::{LspCompletionItem, LspHoverInfo, LspLocation, TinymistLspClient};
@@ -72,6 +80,11 @@ pub const MIN_RENDER_PIXEL_PER_PT: f32 = 1.0;
 
 /// Maximum allowed zoom-exact rasterization scale (`432 PPI = 6.0 px/pt`, razor sharp at 300%+).
 pub const MAX_RENDER_PIXEL_PER_PT: f32 = 6.0;
+
+/// Strict per-session LRU RGBA pixel memory budget (`28 MiB`). Off-screen pages beyond this
+/// budget release their resident `RgbaPageBuffer` while retaining lightweight `PageTextLayer`,
+/// `PreviewLinkHotspot`, and exact Typst point dimensions for instant lazy re-rasterization.
+pub const MAX_CACHED_RGBA_BYTES: usize = 28 * 1024 * 1024;
 
 /// Maximum number of pages rasterized eagerly during initial compilation before returning.
 /// Remaining pages are returned as exact-dimension lazy placeholders and rasterized on demand
@@ -422,6 +435,7 @@ struct CachedPageEntry {
     frame_hash: u128,
     scale_bucket: u32,
     dark_mode: bool,
+    last_used_seq: u64,
     page: RenderedTypstPage,
     text_layer: PageTextLayer,
     links: Vec<PreviewLinkHotspot>,
@@ -434,7 +448,54 @@ struct CachedSessionState {
     document: Option<Arc<PagedDocument>>,
     render_rev: u64,
     last_scale_bucket: u32,
+    access_seq: u64,
     page_cache: HashMap<usize, CachedPageEntry>,
+}
+
+impl CachedSessionState {
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.saturating_add(1);
+        self.access_seq
+    }
+
+    fn total_rgba_bytes(&self) -> usize {
+        self.page_cache
+            .values()
+            .map(|e| e.page.rgba_memory_bytes())
+            .sum()
+    }
+
+    /// Enforces [`MAX_CACHED_RGBA_BYTES`] by evicting resident RGBA pixel buffers from the
+    /// least-recently-used pages outside `protected_pages` while preserving lightweight text
+    /// layers, links, and exact point dimensions.
+    fn evict_rgba_over_budget(&mut self, protected_pages: &[usize]) {
+        let mut total = self.total_rgba_bytes();
+        if total <= MAX_CACHED_RGBA_BYTES {
+            return;
+        }
+        let mut candidates: Vec<(u64, usize, usize)> = self
+            .page_cache
+            .iter()
+            .filter_map(|(&idx, entry)| {
+                let bytes = entry.page.rgba_memory_bytes();
+                if bytes > 0 && !protected_pages.contains(&idx) {
+                    Some((entry.last_used_seq, idx, bytes))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_by_key(|&(seq, idx, _)| (seq, idx));
+        for (_, idx, bytes) in candidates {
+            if total <= MAX_CACHED_RGBA_BYTES {
+                break;
+            }
+            if let Some(entry) = self.page_cache.get_mut(&idx) {
+                entry.page.evict_rgba_buffers();
+                total = total.saturating_sub(bytes);
+            }
+        }
+    }
 }
 
 /// Per-document stateful in-process Typst engine session.
@@ -460,6 +521,7 @@ impl InProcessTypstSession {
                 document: None,
                 render_rev: 0,
                 last_scale_bucket: 200,
+                access_seq: 0,
                 page_cache: HashMap::new(),
             }),
         }
@@ -671,6 +733,7 @@ impl InProcessTypstSession {
                                 frame_hash,
                                 scale_bucket: placeholder_scale,
                                 dark_mode,
+                                last_used_seq: rev,
                                 page: placeholder,
                                 text_layer,
                                 links: page_links,
@@ -711,6 +774,7 @@ impl InProcessTypstSession {
                             frame_hash,
                             scale_bucket,
                             dark_mode,
+                            last_used_seq: rev,
                             page: placeholder,
                             text_layer,
                             links: page_links,
@@ -745,13 +809,22 @@ impl InProcessTypstSession {
                     }
                 }
 
-                // Store updated page cache (previous unused `Arc<[u8]>` buffers drop immediately!).
+                // Store updated page cache and immediately enforce the strict LRU RGBA budget so
+                // long multi-page documents never retain unbounded off-screen pixel buffers.
                 {
                     let mut guard = self
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let seq = guard.next_seq();
+                    for idx in eager_lo..=eager_hi {
+                        if let Some(entry) = next_page_cache.get_mut(&idx) {
+                            entry.last_used_seq = seq;
+                        }
+                    }
                     guard.page_cache = next_page_cache;
+                    let protected: Vec<usize> = (eager_lo..=eager_hi).collect();
+                    guard.evict_rgba_over_budget(&protected);
                 }
 
                 InProcessCompileOutput {
@@ -836,15 +909,126 @@ impl InProcessTypstSession {
             rev,
             &opts,
         )?;
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(entry) = guard.page_cache.get_mut(&page_index)
-            && entry.frame_hash == frame_hash
-        {
-            entry.scale_bucket = scale_bucket;
-            entry.dark_mode = dark_mode;
-            entry.page = rendered.clone();
+        if let Ok(mut guard) = self.state.lock() {
+            let seq = guard.next_seq();
+            if let Some(entry) = guard.page_cache.get_mut(&page_index)
+                && entry.frame_hash == frame_hash
+            {
+                entry.scale_bucket = scale_bucket;
+                entry.dark_mode = dark_mode;
+                entry.last_used_seq = seq;
+                entry.page = rendered.clone();
+            }
+            guard.evict_rgba_over_budget(&[page_index]);
         }
         Some(rendered)
+    }
+
+    /// Rasterizes ONLY the horizontal band `[y0_pt..y1_pt]` of `page_index` at exact physical
+    /// `pixel_per_pt` (up to `6.0 px/pt` = `432 PPI`), snapping band edges to whole physical pixels
+    /// so the overlaid bitmap aligns 1:1 with the screen pixel grid while using a fraction of the
+    /// RAM and CPU of a full-page high-DPI raster.
+    #[must_use]
+    pub fn render_page_band(
+        &self,
+        page_index: usize,
+        y0_pt: f32,
+        y1_pt: f32,
+        pixel_per_pt: f32,
+        dark_mode: bool,
+    ) -> Option<RenderedPageBand> {
+        let scale = sanitize_pixel_per_pt(pixel_per_pt);
+        let scale_bucket = (scale * 100.0).round() as u32;
+        let (doc, rev) = {
+            let guard = self.state.lock().ok()?;
+            (guard.document.as_ref().map(Arc::clone)?, guard.render_rev)
+        };
+        let page = doc.pages().get(page_index)?;
+        let w_pt = (page.frame.width().to_pt() as f32).max(1.0);
+        let h_pt = (page.frame.height().to_pt() as f32).max(1.0);
+        let raw_y0 = if y0_pt.is_finite() {
+            y0_pt.clamp(0.0, h_pt)
+        } else {
+            0.0
+        };
+        let raw_y1 = if y1_pt.is_finite() {
+            y1_pt.clamp(raw_y0, h_pt)
+        } else {
+            h_pt
+        };
+        if raw_y1 - raw_y0 < 1.0 {
+            return None;
+        }
+        // Snap band boundaries onto whole physical pixels at `scale` for exact 1:1 sharpness.
+        let max_h_px = (h_pt * scale).round().max(1.0);
+        let y0_px = (raw_y0 * scale)
+            .floor()
+            .clamp(0.0, (max_h_px - 1.0).max(0.0));
+        let y1_px = (raw_y1 * scale).ceil().clamp(y0_px + 1.0, max_h_px);
+        let snapped_y0_pt = y0_px / scale;
+        let snapped_y1_pt = y1_px / scale;
+        let band_h_pt = (snapped_y1_pt - snapped_y0_pt).max(1.0 / scale);
+
+        let mut cropped = Frame::soft(Size::new(
+            Abs::pt(f64::from(w_pt)),
+            Abs::pt(f64::from(band_h_pt)),
+        ));
+        cropped.push_frame(
+            Point::new(Abs::zero(), Abs::pt(-f64::from(snapped_y0_pt))),
+            page.frame.clone(),
+        );
+        let tile_page = typst_layout::Page {
+            frame: cropped,
+            fill: page.fill.clone(),
+            numbering: page.numbering.clone(),
+            bleed: Sides::default(),
+            supplement: page.supplement.clone(),
+            number: page.number,
+        };
+        let opts = RenderOptions {
+            pixel_per_pt: Scalar::new(f64::from(scale)),
+            render_bleed: false,
+        };
+        let pixmap = typst_render::render(&tile_page, &opts);
+        let width = pixmap.width();
+        let height = pixmap.height();
+        let mut raw = pixmap.take();
+        unpremultiply_tiny_skia_rgba_in_place(&mut raw);
+
+        let y0_pt_x100 = (snapped_y0_pt * 100.0).round().max(0.0) as u32;
+        let y1_pt_x100 = (snapped_y1_pt * 100.0).round().max(1.0) as u32;
+        let frame_hash = typst::utils::hash128(&page.frame);
+        let base_hash = frame_hash
+            ^ (u128::from(scale_bucket).wrapping_mul(0x517C_C1B7_2722_0A95_2545_F491_4F6C_DD1D))
+            ^ (u128::from(y0_pt_x100).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C834))
+            ^ (u128::from(y1_pt_x100).wrapping_mul(0xBF58_476D_1CE4_E5B9_94D0_49BB_1331_11EB))
+            ^ (if dark_mode { 1 } else { 0 });
+        let (pixels, content_hash) = if dark_mode {
+            (
+                recolor_rgba_for_theme(&raw, PreviewBackgroundTheme::Dark, true),
+                themed_rgba_content_hash(base_hash, PreviewBackgroundTheme::Dark, true),
+            )
+        } else {
+            (Arc::from(raw), base_hash)
+        };
+        let rgba_buffer = RgbaPageBuffer::new(width, height, content_hash, pixels)?;
+        Some(RenderedPageBand {
+            page_index,
+            y0_pt_x100,
+            y1_pt_x100,
+            scale_bucket,
+            render_rev: rev,
+            rgba_buffer,
+            themed_rgba_buffer: None,
+        })
+    }
+
+    /// Total resident RGBA pixel bytes currently retained in this session's page cache.
+    #[must_use]
+    pub fn cached_rgba_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |guard| guard.total_rgba_bytes())
     }
 
     /// Re-rasterizes a batch of cached pages in parallel across CPU cores directly from
@@ -912,6 +1096,7 @@ impl InProcessTypstSession {
         let rendered =
             rasterize_pages_parallel(doc.pages(), &jobs, scale_bucket, dark_mode, rev, &opts);
         if let Ok(mut guard) = self.state.lock() {
+            let seq = guard.next_seq();
             for ((idx, _, _, frame_hash), page) in jobs.iter().zip(rendered.iter()) {
                 if page.page_index == *idx
                     && let Some(entry) = guard.page_cache.get_mut(idx)
@@ -919,9 +1104,11 @@ impl InProcessTypstSession {
                 {
                     entry.scale_bucket = scale_bucket;
                     entry.dark_mode = dark_mode;
+                    entry.last_used_seq = seq;
                     entry.page = page.clone();
                 }
             }
+            guard.evict_rgba_over_budget(page_indices);
         }
         cached_hits.extend(rendered);
         cached_hits
@@ -979,9 +1166,9 @@ impl InProcessTypstSession {
     }
 
     /// Computes a live rich `typst-ide` hover tooltip at 0-based `(line, utf16_col)` combining
-    /// live evaluated expression values (`#let x = 2 + 2; #x` -> `4`), user `#let` `///` tidy
-    /// documentation comments, and rich built-in Typst command docs with parameter breakdowns
-    /// and runnable examples.
+    /// full Typst 0.15.1 reflection (built-in functions, parameters, enum string values, types,
+    /// modules, and symbols), live evaluated expression values (`#let x = 2 + 2; #x` -> `4`), and
+    /// user `#let` `///` tidy documentation comments.
     #[must_use]
     pub fn ide_hover_tooltip(&self, line: u32, utf16_col: u32) -> Option<LspHoverInfo> {
         let guard = self.state.try_lock().ok()?;
@@ -991,6 +1178,14 @@ impl InProcessTypstSession {
         let byte_offset = utf16_line_col_to_byte(&source, line, utf16_col);
         let doc = guard.document.as_deref();
 
+        // 1. AST-aware Typst 0.15.1 reflection: named parameter keys, string enum values,
+        //    built-in functions, types, modules, and symbols.
+        if let Some(markdown) =
+            reflect_hover_markdown_at_offset(world, doc, &source, source_text, byte_offset)
+        {
+            return Some(build_lsp_hover_info(markdown, line));
+        }
+
         let tip = typst_ide::tooltip(world, doc, &source, byte_offset, Side::After)
             .or_else(|| typst_ide::tooltip(world, doc, &source, byte_offset, Side::Before));
 
@@ -998,6 +1193,12 @@ impl InProcessTypstSession {
             Some(Tooltip::Code(code)) => Some(code.as_str()),
             _ => None,
         };
+
+        let is_user_defined = matches!(
+            typst_ide::definition(world, doc, &source, byte_offset, Side::After)
+                .or_else(|| typst_ide::definition(world, doc, &source, byte_offset, Side::Before)),
+            Some(Definition::Span(_))
+        );
 
         let cursor_ctx = detect_typst_context(source_text, byte_offset);
         if let Some(tok) = extract_hovered_typst_token(source_text, byte_offset) {
@@ -1012,7 +1213,7 @@ impl InProcessTypstSession {
                 );
 
             if in_typst_syntax && !tok.is_named_arg_label {
-                // 1. User-defined `#let` / `let` symbols with `///` tidy documentation comments.
+                // 2. User-defined `#let` / `let` symbols with `///` tidy documentation comments.
                 if let Some(tidy_md) = extract_tidy_doc_comment(source_text, &tok.bare_name) {
                     let markdown = if let Some(val) = evaluated_code
                         .map(str::trim)
@@ -1022,39 +1223,38 @@ impl InProcessTypstSession {
                     } else {
                         tidy_md
                     };
-                    let contents = hover_markdown_to_plain_text(&markdown);
-                    return Some(LspHoverInfo {
-                        contents,
-                        markdown,
-                        periscope_svg_uri: None,
-                        range_start_line: Some(line),
-                        range_end_line: Some(line),
-                    });
+                    return Some(build_lsp_hover_info(markdown, line));
                 }
 
-                // 2. Built-in Typst commands, rules, and math operators enriched with signature,
-                //    parameter breakdown, live evaluated value, and runnable example.
-                let doc_entry = tok
-                    .rule_token
-                    .as_deref()
-                    .and_then(lookup_typst_doc)
-                    .or_else(|| lookup_typst_doc(&tok.symbol_token))
-                    .or_else(|| lookup_typst_doc(&tok.bare_name));
-                if let Some(entry) = doc_entry {
-                    let markdown = build_rich_typst_hover_markdown(entry, evaluated_code);
-                    let contents = hover_markdown_to_plain_text(&markdown);
-                    return Some(LspHoverInfo {
-                        contents,
-                        markdown,
-                        periscope_svg_uri: None,
-                        range_start_line: Some(line),
-                        range_end_line: Some(line),
-                    });
+                // 3. Fallback reflection against Typst 0.15.1 stdlib (dead code, `#set <elem>`,
+                //    or uncompiled dotted paths) when not shadowed by a user definition.
+                if !is_user_defined {
+                    if let Some((_, md)) = tok
+                        .rule_token
+                        .as_deref()
+                        .and_then(lookup_typst_doc_target)
+                        .or_else(|| lookup_typst_doc_target(&tok.symbol_token))
+                        .or_else(|| lookup_typst_doc_target(&tok.bare_name))
+                    {
+                        return Some(build_lsp_hover_info(md, line));
+                    }
+
+                    // 4. Static offline command catalog fallback (syntax keywords, etc.).
+                    let doc_entry = tok
+                        .rule_token
+                        .as_deref()
+                        .and_then(lookup_typst_doc)
+                        .or_else(|| lookup_typst_doc(&tok.symbol_token))
+                        .or_else(|| lookup_typst_doc(&tok.bare_name));
+                    if let Some(entry) = doc_entry {
+                        let markdown = build_rich_typst_hover_markdown(entry, evaluated_code);
+                        return Some(build_lsp_hover_info(markdown, line));
+                    }
                 }
             }
         }
 
-        // 3. Fallback to raw `typst-ide` tooltip (live values, named parameters, lengths, labels).
+        // 5. Fallback to raw `typst-ide` tooltip (live values, lengths, fonts, labels).
         let tip = tip?;
         let (contents, markdown) = match tip {
             Tooltip::Text(t) => {
@@ -2023,6 +2223,265 @@ fn extract_hovered_typst_token(text: &str, byte_offset: usize) -> Option<Hovered
     })
 }
 
+fn build_lsp_hover_info(markdown: String, line: u32) -> LspHoverInfo {
+    let contents = hover_markdown_to_plain_text(&markdown);
+    LspHoverInfo {
+        contents,
+        markdown,
+        periscope_svg_uri: None,
+        range_start_line: Some(line),
+        range_end_line: Some(line),
+    }
+}
+
+fn find_hover_leaf<'a>(root: &'a LinkedNode<'a>, byte_offset: usize) -> Option<LinkedNode<'a>> {
+    let leaf = root
+        .leaf_at(byte_offset, Side::After)
+        .filter(|n| !n.kind().is_trivia())
+        .or_else(|| {
+            root.leaf_at(byte_offset, Side::Before)
+                .filter(|n| !n.kind().is_trivia())
+        })?;
+    if leaf.kind() == SyntaxKind::Hash
+        && let Some(next) = root
+            .leaf_at(leaf.range().end, Side::After)
+            .filter(|n| !n.kind().is_trivia())
+    {
+        return Some(next);
+    }
+    Some(leaf)
+}
+
+fn is_in_math_context(node: &LinkedNode<'_>) -> bool {
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if n.kind() == SyntaxKind::Equation {
+            return true;
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+fn resolve_expr_value_with_fallback(
+    world: &EcclesiaTypstWorld,
+    node: &LinkedNode<'_>,
+) -> Option<Value> {
+    let traced = typst_ide::analyze_expr(world, node);
+    if let [(first, _), rest @ ..] = traced.as_slice()
+        && rest.iter().all(|(v, _)| v == first)
+    {
+        return Some(first.clone());
+    }
+    if let Some((first, _)) = traced.first() {
+        return Some(first.clone());
+    }
+
+    let expr_node = if let Some(parent) = node.parent()
+        && matches!(
+            parent.kind(),
+            SyntaxKind::FieldAccess | SyntaxKind::MathFieldAccess
+        )
+        && node.index() > 0
+    {
+        parent
+    } else {
+        node
+    };
+
+    let lib = world.library();
+    let primary_scope = if is_in_math_context(expr_node) {
+        lib.math.scope()
+    } else {
+        lib.global.scope()
+    };
+
+    match expr_node.cast::<ast::Expr>()? {
+        ast::Expr::Ident(ident) => primary_scope
+            .get(&ident)
+            .or_else(|| lib.global.scope().get(&ident))
+            .map(|b| b.read().clone()),
+        ast::Expr::MathIdent(ident) => lib
+            .math
+            .scope()
+            .get(&ident)
+            .or_else(|| lib.global.scope().get(&ident))
+            .map(|b| b.read().clone()),
+        ast::Expr::FieldAccess(access) => {
+            let target_node = expr_node.find(access.target().span())?;
+            let target_val = resolve_expr_value_with_fallback(world, &target_node)?;
+            let field = access.field();
+            target_val
+                .scope()
+                .and_then(|s| s.get(&field))
+                .map(|b| b.read().clone())
+                .or_else(|| {
+                    target_val
+                        .ty()
+                        .scope()
+                        .get(&field)
+                        .map(|b| b.read().clone())
+                })
+                .or_else(|| target_val.field(&field, ()).ok())
+        }
+        ast::Expr::MathFieldAccess(access) => {
+            let target_node = expr_node.find(access.target().span())?;
+            let target_val = resolve_expr_value_with_fallback(world, &target_node)?;
+            let field = access.field();
+            target_val
+                .scope()
+                .and_then(|s| s.get(&field))
+                .map(|b| b.read().clone())
+                .or_else(|| {
+                    target_val
+                        .ty()
+                        .scope()
+                        .get(&field)
+                        .map(|b| b.read().clone())
+                })
+                .or_else(|| target_val.field(&field, ()).ok())
+        }
+        _ => None,
+    }
+}
+
+fn callee_func_from_args_node(
+    world: &EcclesiaTypstWorld,
+    args_node: &LinkedNode<'_>,
+) -> Option<Func> {
+    if !matches!(args_node.kind(), SyntaxKind::Args | SyntaxKind::MathArgs) {
+        return None;
+    }
+    let call_node = args_node.parent()?;
+    let callee_span = match call_node.cast::<ast::Expr>()? {
+        ast::Expr::FuncCall(call) => call.callee().span(),
+        ast::Expr::MathCall(call) => call.callee().span(),
+        ast::Expr::SetRule(set) => set.target().span(),
+        _ => return None,
+    };
+    let callee = call_node.find(callee_span)?;
+    resolve_expr_value_with_fallback(world, &callee)?
+        .cast::<Func>()
+        .ok()
+}
+
+fn reflect_hover_markdown_at_offset(
+    world: &EcclesiaTypstWorld,
+    doc: Option<&PagedDocument>,
+    source: &Source,
+    source_text: &str,
+    byte_offset: usize,
+) -> Option<String> {
+    let root = LinkedNode::new(source.root());
+    let leaf = find_hover_leaf(&root, byte_offset)?;
+
+    // 1. Named argument key (`paper: "a4"`) or named string enum value (`"a4"`).
+    if let Some(parent) = leaf.parent()
+        && let Some(named) = parent.cast::<ast::Named>()
+        && let Some(grand) = parent.parent()
+        && let Some(func) = callee_func_from_args_node(world, grand)
+    {
+        if leaf.index() == 0
+            && let Some(ident) = leaf.cast::<ast::Ident>()
+            && let Some(md) = format_param_hover_markdown(&func, &ident)
+        {
+            return Some(md);
+        }
+        if let Some(string) = leaf.cast::<ast::Str>()
+            && let Some(md) = format_param_value_hover_markdown(&func, &named.name(), &string.get())
+        {
+            return Some(md);
+        }
+    }
+
+    // 1b. Positional string enum argument (e.g. `#set page("us-letter")`).
+    if let Some(string) = leaf.cast::<ast::Str>()
+        && let Some(parent) = leaf.parent()
+        && let Some(func) = callee_func_from_args_node(world, parent)
+    {
+        let raw_val = string.get();
+        for param in func.params() {
+            if let Some(native) = param.to_native()
+                && let Some(md) = format_param_value_hover_markdown(&func, native.name, &raw_val)
+            {
+                return Some(md);
+            }
+        }
+    }
+
+    // 2. General expression / symbol reflection via `typst_ide::analyze_expr` + `definition`.
+    let mut ancestor = &leaf;
+    while !ancestor.is::<ast::Expr>() {
+        ancestor = ancestor.parent()?;
+    }
+    let expr = ancestor.cast::<ast::Expr>()?;
+    let analyzable = expr.hash()
+        || matches!(
+            expr,
+            ast::Expr::MathIdent(_) | ast::Expr::MathFieldAccess(_) | ast::Expr::MathCall(_)
+        );
+    if !analyzable || expr.is_literal() {
+        return None;
+    }
+
+    // Determine whether this identifier refers to a user-defined binding with tidy docs.
+    let def = typst_ide::definition(world, doc, source, leaf.offset(), Side::After)
+        .or_else(|| typst_ide::definition(world, doc, source, leaf.offset(), Side::Before));
+    if matches!(def, Some(Definition::Span(_)))
+        && let Some(ident) = leaf.cast::<ast::Ident>()
+        && extract_tidy_doc_comment(source_text, &ident).is_some()
+    {
+        return None;
+    }
+
+    // Resolve value via `analyze_expr`, then `Definition::Std`, then static scope fallback
+    // (skipping global scope fallback if shadowed by a user definition).
+    let traced = typst_ide::analyze_expr(world, ancestor);
+    let value = if let [(first, _), rest @ ..] = traced.as_slice()
+        && rest.iter().all(|(v, _)| v == first)
+    {
+        Some(first.clone())
+    } else if let Some((first, _)) = traced.first() {
+        Some(first.clone())
+    } else if let Some(Definition::Std(std_val)) = def {
+        Some(std_val)
+    } else if !matches!(def, Some(Definition::Span(_))) {
+        resolve_expr_value_with_fallback(world, ancestor)
+    } else {
+        None
+    }?;
+
+    // Compute qualified display name for symbols (`sym.alpha`, `pi.alt`, etc.).
+    let display_range = if let Some(parent) = ancestor.parent()
+        && matches!(
+            parent.kind(),
+            SyntaxKind::FieldAccess | SyntaxKind::MathFieldAccess
+        )
+        && ancestor.index() > 0
+    {
+        parent.range()
+    } else {
+        ancestor.range()
+    };
+    let display_name = source_text
+        .get(display_range)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+
+    match value {
+        Value::Func(func)
+            if func.docs().is_some() || func.params().any(|p| p.to_native().is_some()) =>
+        {
+            Some(format_func_hover_markdown(&func))
+        }
+        Value::Type(ty) => Some(format_type_hover_markdown(ty)),
+        Value::Module(module) => Some(format_module_hover_markdown(&module)),
+        Value::Symbol(sym) => Some(format_symbol_hover_markdown(&sym, &display_name)),
+        _ => None,
+    }
+}
+
 fn hover_markdown_to_plain_text(markdown: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for raw in markdown.lines() {
@@ -2713,7 +3172,8 @@ mod tests {
             out.diagnostics
         );
 
-        // 1. Built-in `#figure` produces rich signature, parameters, details, and runnable example.
+        // 1. Built-in `#figure` produces full Typst 0.15.1 reflected signature, description,
+        //    per-parameter sections, type unions, links, and runnable examples.
         let fig_hover = session
             .ide_hover_tooltip(5, 3)
             .expect("expected rich hover for #figure");
@@ -2723,41 +3183,78 @@ mod tests {
             fig_hover.markdown
         );
         assert!(
-            fig_hover.markdown.contains("**Parameters**"),
-            "expected Parameters section for #figure, got:\n{}",
+            fig_hover.markdown.contains("## caption (named)"),
+            "expected caption parameter section for #figure, got:\n{}",
             fig_hover.markdown
         );
         assert!(
-            fig_hover.markdown.contains("- `caption`: content"),
-            "expected caption parameter row for #figure, got:\n{}",
+            fig_hover.markdown.contains("**type:**"),
+            "expected typed parameter breakdown for #figure, got:\n{}",
             fig_hover.markdown
         );
         assert!(
-            fig_hover.markdown.contains("**Example**"),
-            "expected runnable Example section for #figure, got:\n{}",
+            fig_hover.markdown.contains("typst-doc://figure.caption"),
+            "expected clickable typst-doc:// scope link for #figure, got:\n{}",
             fig_hover.markdown
         );
+        assert!(!fig_hover.markdown.contains('\u{2014}'));
+        assert!(!fig_hover.markdown.contains('\u{00b7}'));
 
-        // 2. Built-in `#set page` / `#page` produces rich `#set page` documentation & example.
+        // 2. Built-in `#set page` / `#page` produces full reflected `page` documentation with
+        //    all parameters (`paper`, `margin`, `bleed`, etc.) and runnable examples.
         let set_page_hover = session
             .ide_hover_tooltip(0, 6)
             .expect("expected rich hover for #set page");
         assert!(
-            set_page_hover.markdown.contains("#set page("),
-            "expected #set page signature, got:\n{}",
+            set_page_hover.markdown.contains("```typst\n#page("),
+            "expected #page signature, got:\n{}",
             set_page_hover.markdown
         );
-        assert!(set_page_hover.markdown.contains("**Parameters**"));
-        assert!(set_page_hover.markdown.contains("**Example**"));
+        assert!(set_page_hover.markdown.contains("## paper (named)"));
+        assert!(set_page_hover.markdown.contains("\"a4\""));
+        assert!(set_page_hover.markdown.contains("## margin (named)"));
 
         let page_hover = session
             .ide_hover_tooltip(7, 2)
             .expect("expected rich hover for #page");
         assert!(
-            page_hover.markdown.contains("#set page("),
-            "expected #page to resolve to #set page docs, got:\n{}",
+            page_hover.markdown.contains("```typst\n#page("),
+            "expected #page to resolve to reflected page docs, got:\n{}",
             page_hover.markdown
         );
+
+        // 2b. Named parameter key (`paper:`) and string enum value (`"a4"`) hover directly!
+        let col_paper = "#set page(paper: \"a4\", margin: 2cm)"
+            .find("paper")
+            .unwrap() as u32
+            + 1;
+        let paper_param_hover = session
+            .ide_hover_tooltip(0, col_paper)
+            .expect("expected hover on `paper` named parameter");
+        assert!(
+            paper_param_hover.markdown.contains("## paper (named)"),
+            "expected paper param heading, got:\n{}",
+            paper_param_hover.markdown
+        );
+        assert!(
+            paper_param_hover
+                .markdown
+                .contains("Parameter of [`page`](typst-doc://page)")
+        );
+
+        let col_a4 = "#set page(paper: \"a4\", margin: 2cm)"
+            .find("\"a4\"")
+            .unwrap() as u32
+            + 1;
+        let a4_val_hover = session
+            .ide_hover_tooltip(0, col_a4)
+            .expect("expected hover on `\"a4\"` string enum value");
+        assert!(
+            a4_val_hover.markdown.contains("210.0"),
+            "expected A4 paper dimensions in hover, got:\n{}",
+            a4_val_hover.markdown
+        );
+        assert!(a4_val_hover.markdown.contains("typst-doc://page.paper"));
 
         // 3. User `#let` function with `///` tidy comments returns signature + tidy docs on call site.
         let tidy_hover = session
@@ -2784,6 +3281,198 @@ mod tests {
             "expected tidy doc parameter line, got:\n{}",
             tidy_hover.markdown
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ide_hover_reflects_types_modules_symbols_methods_and_positional_enums() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_inproc_reflect_kinds_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let entry = dir.join("reflect_kinds.typ");
+
+        let source = concat!(
+            "#set page(\"us-letter\")\n",
+            "#let _t = int\n",
+            "#let _m = calc.sin(0)\n",
+            "#let _s = sym.alpha\n",
+            "$pi + pi.alt$\n",
+            "#table(columns: 2, table.cell[A], [B])\n",
+        );
+        fs::write(&entry, source).expect("write reflect_kinds.typ");
+
+        let session = InProcessTypstSession::new();
+        let out = session.compile_paged(&dir, &entry, source, 2.0, false);
+        assert!(
+            out.succeeded,
+            "expected clean compile: {:?}",
+            out.diagnostics
+        );
+
+        // Positional paper size enum string in `#set page("us-letter")`.
+        let col_letter = "#set page(\"us-letter\")".find("us-letter").unwrap() as u32 + 1;
+        let letter_hover = session
+            .ide_hover_tooltip(0, col_letter)
+            .expect("expected hover for positional \"us-letter\"");
+        assert!(
+            letter_hover.markdown.contains("typst-doc://page.paper"),
+            "expected page.paper reference, got:\n{}",
+            letter_hover.markdown
+        );
+
+        // Built-in Type (`int`).
+        let col_int = "#let _t = int".find("int").unwrap() as u32 + 1;
+        let int_hover = session
+            .ide_hover_tooltip(1, col_int)
+            .expect("expected hover for Type `int`");
+        assert!(
+            int_hover.markdown.contains("type int"),
+            "expected type int header, got:\n{}",
+            int_hover.markdown
+        );
+
+        // Built-in Module (`calc`) and module function (`calc.sin`).
+        let col_calc = "#let _m = calc.sin(0)".find("calc").unwrap() as u32 + 1;
+        let calc_hover = session
+            .ide_hover_tooltip(2, col_calc)
+            .expect("expected hover for Module `calc`");
+        assert!(
+            calc_hover.markdown.contains("module calc"),
+            "expected module calc header, got:\n{}",
+            calc_hover.markdown
+        );
+
+        let col_sin = "#let _m = calc.sin(0)".find("sin").unwrap() as u32 + 1;
+        let sin_hover = session
+            .ide_hover_tooltip(2, col_sin)
+            .expect("expected hover for Func `calc.sin`");
+        assert!(
+            sin_hover.markdown.contains("#sin("),
+            "expected #sin signature, got:\n{}",
+            sin_hover.markdown
+        );
+
+        // Built-in Symbol (`sym.alpha` and math `$pi.alt$`).
+        let col_alpha = "#let _s = sym.alpha".find("alpha").unwrap() as u32 + 1;
+        let alpha_hover = session
+            .ide_hover_tooltip(3, col_alpha)
+            .expect("expected hover for Symbol `sym.alpha`");
+        assert!(
+            alpha_hover.markdown.contains("U+03B1"),
+            "expected U+03B1 for sym.alpha, got:\n{}",
+            alpha_hover.markdown
+        );
+
+        let col_alt = "$pi + pi.alt$".find("alt").unwrap() as u32 + 1;
+        let pi_alt_hover = session
+            .ide_hover_tooltip(4, col_alt)
+            .expect("expected hover for math symbol `pi.alt`");
+        assert!(
+            pi_alt_hover.markdown.contains("U+03D6"),
+            "expected U+03D6 for pi.alt, got:\n{}",
+            pi_alt_hover.markdown
+        );
+
+        // Nested element function (`table.cell`).
+        let col_cell = "#table(columns: 2, table.cell[A], [B])"
+            .find("cell")
+            .unwrap() as u32
+            + 1;
+        let cell_hover = session
+            .ide_hover_tooltip(5, col_cell)
+            .expect("expected hover for `table.cell`");
+        assert!(
+            cell_hover.markdown.contains("#cell("),
+            "expected #cell signature, got:\n{}",
+            cell_hover.markdown
+        );
+        assert!(cell_hover.markdown.contains("## colspan (named)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_page_band_crops_to_exact_physical_pixels_and_bounds_session_rgba_ram() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia_inproc_band_and_lru_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let entry = dir.join("multi.typ");
+
+        let mut source = String::from("#set page(paper: \"a4\", margin: 1.5cm)\n");
+        for i in 1..=6 {
+            source.push_str(&format!(
+                "= Chapter {i}: High-DPI Sharpness Verification\n\n\
+                 Paragraph text on page {i} verifying exact 1:1 physical-pixel band rendering.\n"
+            ));
+            if i < 6 {
+                source.push_str("#pagebreak()\n");
+            }
+        }
+        fs::write(&entry, &source).expect("write multi.typ");
+
+        let session = InProcessTypstSession::new();
+        let out = session.compile_paged_with_options(&dir, &entry, &source, 1.5, false, 0, 2);
+        assert!(
+            out.succeeded,
+            "expected clean compile: {:?}",
+            out.diagnostics
+        );
+        assert_eq!(out.pages.len(), 6);
+
+        // 1. Render a cropped viewport band `[0..220pt]` at 3.2 px/pt (230 PPI).
+        let band = session
+            .render_page_band(0, 0.0, 220.0, 3.2, false)
+            .expect("expected cropped HiDPI band for page 0");
+        assert_eq!(band.page_index, 0);
+        assert!(band.y0_pt() <= 0.1);
+        assert!((band.y1_pt() - 220.0).abs() <= 1.0);
+        assert!(
+            (band.rgba_buffer.width as f32 - 595.28 * 3.2).abs() <= 2.5,
+            "expected exact 1:1 physical width (~1905 px), got {}",
+            band.rgba_buffer.width
+        );
+        assert!(
+            band.rgba_buffer.height >= 690 && band.rgba_buffer.height <= 720,
+            "expected cropped band height (~704 px, << full 2694 px page), got {}",
+            band.rgba_buffer.height
+        );
+        // Verify non-white text ink is actually rasterized inside the cropped band!
+        let dark_pixels = band
+            .rgba_buffer
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 120 && px[1] < 120 && px[2] < 120 && px[3] > 200)
+            .count();
+        assert!(
+            dark_pixels > 500,
+            "expected rendered typography ink inside cropped band, found only {dark_pixels} dark pixels"
+        );
+        assert!(band.covers(10.0, 200.0, 320));
+        assert!(!band.covers(10.0, 320.0, 320));
+        assert!(!band.covers(10.0, 200.0, 400));
+
+        // 2. Rasterize all 6 pages sequentially at 2.2 px/pt (~10 MiB/page = ~60 MiB unbounded)
+        //    and assert the session's resident RGBA cache stays strictly <= MAX_CACHED_RGBA_BYTES!
+        for idx in 0..6 {
+            let rendered = session.render_pages_at_scale(&[idx], 2.2, false);
+            assert_eq!(rendered.len(), 1);
+            assert!(rendered[0].is_rgba());
+            assert!(
+                session.cached_rgba_bytes() <= MAX_CACHED_RGBA_BYTES,
+                "resident session RGBA cache ({} bytes) exceeded MAX_CACHED_RGBA_BYTES ({} bytes) after page {idx}",
+                session.cached_rgba_bytes(),
+                MAX_CACHED_RGBA_BYTES
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

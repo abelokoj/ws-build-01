@@ -17,23 +17,35 @@
 
 use std::time::Duration;
 
-use ecclesia_typst::{LspColorInfo, LspHoverInfo, PackageHoverInfo, PackageVersionStatus};
+use ecclesia_editor::highlight_code_tokens;
+use ecclesia_typst::{
+    LspColorInfo, LspHoverInfo, PackageHoverInfo, PackageVersionStatus, lookup_typst_doc_target,
+};
 use ecclesia_ui::controls::{bar_tooltip, close_x_button, pill_badge};
 use ecclesia_ui::icons::{Icon, icon_view_tinted};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
-use nsh_base::{button, theme};
+use nsh_base::text_view::CodeBlock;
+use nsh_base::{
+    CodeHighlighter, EditorToken, MarkdownOptions, TextViewCodeAction, TextViewCodeActionEvent,
+    TextViewLinkPressEvent, TextViewLinks, TextViewMenuItem, TextViewPart, TextViewParts,
+    TextViewSelectionEvent, button, text_view, theme,
+};
 use nsh_core::color::Rgba;
-use nsh_core::element::{AdaptiveColor, BorderCurve, View};
+use nsh_core::element::{AdaptiveColor, BorderCurve, StyleRefinement};
 use nsh_core::prelude::*;
 
 /// Compact hover card width in logical points.
-const COMPACT_CARD_WIDTH: f32 = 460.0;
-/// Compact hover card maximum height in logical points.
-const COMPACT_CARD_MAX_HEIGHT: f32 = 380.0;
+const COMPACT_CARD_WIDTH: f32 = 580.0;
+/// Compact hover card default height in logical points.
+const COMPACT_CARD_MAX_HEIGHT: f32 = 440.0;
 /// Expanded hover card width in logical points.
-const EXPANDED_CARD_WIDTH: f32 = 580.0;
-/// Expanded hover card maximum height in logical points.
-const EXPANDED_CARD_MAX_HEIGHT: f32 = 520.0;
+const EXPANDED_CARD_WIDTH: f32 = 760.0;
+/// Expanded hover card default height in logical points.
+const EXPANDED_CARD_MAX_HEIGHT: f32 = 580.0;
+/// Minimum resizable hover card width in logical points.
+const MIN_CARD_WIDTH: f32 = 320.0;
+/// Minimum resizable hover card height in logical points.
+const MIN_CARD_HEIGHT: f32 = 200.0;
 /// Outer invisible pointer-bridge padding around the card so diagonal mouse movement across the
 /// gap between the hovered code token and the hover card never drops focus.
 const POINTER_BRIDGE_PAD_PX: f32 = 6.0;
@@ -47,9 +59,6 @@ const VIEWPORT_TOP_MARGIN: f32 = 12.0;
 const VIEWPORT_BOTTOM_MARGIN: f32 = 24.0;
 /// Sticky hover dismiss delay in milliseconds after the pointer leaves the hover card.
 const HOVER_DISMISS_DELAY_MS: u64 = 220;
-/// Combined vertical chrome height (header + action footer) subtracted from card max height for
-/// the inner scrollable documentation body.
-const CARD_CHROME_VERTICAL_PX: f32 = 78.0;
 
 // =============================================================================
 // State & Sticky Dismiss Scheduling
@@ -62,7 +71,7 @@ pub struct TypstHoverState {
     pub open: bool,
     /// Whether the hover card is pinned so it stays open while editing or scrolling.
     pub pinned: bool,
-    /// Whether the hover card is expanded to the wider/taller reading layout (`580 x 520`).
+    /// Whether the hover card is expanded to the wider/taller reading layout (`760 x 580`).
     pub expanded: bool,
     /// Whether the mouse pointer is currently inside the hover card or its pointer bridge.
     pub pointer_inside: bool,
@@ -89,6 +98,22 @@ pub struct TypstHoverState {
     pub source_line: u32,
     /// 0-based UTF-16 source column of the hovered token for navigation actions.
     pub source_col: u32,
+    /// User-dragged custom hover card width in logical points (sticky until Expand/Compact toggled).
+    pub custom_width: Option<f32>,
+    /// User-dragged custom hover card height in logical points (sticky until Expand/Compact toggled).
+    pub custom_height: Option<f32>,
+    /// User-dragged custom horizontal hover card left coordinate (reset on new symbol hover).
+    pub custom_left: Option<f32>,
+    /// User-dragged custom vertical hover card top coordinate (reset on new symbol hover).
+    pub custom_top: Option<f32>,
+    /// True while dragging any of the 8 edge or corner resize handles.
+    pub resizing: bool,
+    /// True while actively drag-selecting text inside the hover `TextView`.
+    pub selecting_text: bool,
+    /// In-popup documentation Back history stack of `(symbol_name, markdown)` entries.
+    pub history_back: Vec<(String, String)>,
+    /// In-popup documentation Forward history stack of `(symbol_name, markdown)` entries.
+    pub history_forward: Vec<(String, String)>,
 }
 
 impl TypstHoverState {
@@ -96,20 +121,126 @@ impl TypstHoverState {
     pub fn set_lsp_color(&mut self, color_info: Option<LspColorInfo>) {
         self.color_swatch = color_info.map(|c| (c.red, c.green, c.blue, c.alpha));
     }
+
+    /// Opens the hover card for a newly hovered symbol, preserving sticky pin/expand/custom-size
+    /// preferences while resetting transient drag, selection, custom position, and doc history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_symbol(
+        &mut self,
+        x: f32,
+        y: f32,
+        anchor_line_height: f32,
+        symbol_name: String,
+        symbol_kind: String,
+        info: LspHoverInfo,
+        color_swatch: Option<(f32, f32, f32, f32)>,
+        package_info: Option<PackageHoverInfo>,
+        source_line: u32,
+        source_col: u32,
+    ) -> u64 {
+        let next_seq = self.dismiss_seq.wrapping_add(1);
+        self.open = true;
+        self.pointer_inside = false;
+        self.dismiss_seq = next_seq;
+        self.x = x;
+        self.y = y;
+        self.anchor_line_height = anchor_line_height.max(16.0);
+        self.symbol_name = symbol_name;
+        self.symbol_kind = symbol_kind;
+        self.info = info;
+        self.color_swatch = color_swatch;
+        self.package_info = package_info;
+        self.source_line = source_line;
+        self.source_col = source_col;
+        self.custom_left = None;
+        self.custom_top = None;
+        self.resizing = false;
+        self.selecting_text = false;
+        self.history_back.clear();
+        self.history_forward.clear();
+        next_seq
+    }
+
+    /// Navigates in-place to a linked Typst documentation page (`typst-doc://...`), pushing the
+    /// current `(symbol_name, markdown)` onto [`Self::history_back`] and clearing forward history.
+    pub fn navigate_to_doc(&mut self, next_title: String, next_markdown: String) {
+        let current_md = if !self.info.markdown.trim().is_empty() {
+            self.info.markdown.clone()
+        } else {
+            self.info.contents.clone()
+        };
+        let current_title = if self.symbol_name.trim().is_empty() {
+            "Typst".to_owned()
+        } else {
+            self.symbol_name.clone()
+        };
+        self.history_back.push((current_title, current_md));
+        self.history_forward.clear();
+        self.symbol_name = next_title;
+        self.symbol_kind = "Typst".to_owned();
+        self.package_info = None;
+        self.color_swatch = None;
+        self.info.contents = next_markdown.clone();
+        self.info.markdown = next_markdown;
+        self.info.periscope_svg_uri = None;
+    }
+
+    /// Steps backward in the in-popup documentation history stack. Returns `true` if navigation
+    /// occurred.
+    pub fn navigate_back(&mut self) -> bool {
+        let Some((prev_title, prev_md)) = self.history_back.pop() else {
+            return false;
+        };
+        let current_md = if !self.info.markdown.trim().is_empty() {
+            self.info.markdown.clone()
+        } else {
+            self.info.contents.clone()
+        };
+        self.history_forward
+            .push((self.symbol_name.clone(), current_md));
+        self.symbol_name = prev_title;
+        self.package_info = None;
+        self.info.contents = prev_md.clone();
+        self.info.markdown = prev_md;
+        self.info.periscope_svg_uri = None;
+        true
+    }
+
+    /// Steps forward in the in-popup documentation history stack. Returns `true` if navigation
+    /// occurred.
+    pub fn navigate_forward(&mut self) -> bool {
+        let Some((next_title, next_md)) = self.history_forward.pop() else {
+            return false;
+        };
+        let current_md = if !self.info.markdown.trim().is_empty() {
+            self.info.markdown.clone()
+        } else {
+            self.info.contents.clone()
+        };
+        self.history_back
+            .push((self.symbol_name.clone(), current_md));
+        self.symbol_name = next_title;
+        self.package_info = None;
+        self.info.contents = next_md.clone();
+        self.info.markdown = next_md;
+        self.info.periscope_svg_uri = None;
+        true
+    }
 }
 
 /// Schedules a VS Code-style sticky auto-dismiss (`editor.hover.sticky = true`) after `delay_ms`.
 ///
 /// Bumps `dismiss_seq` and spawns a task on the NSH async runtime that sleeps for `delay_ms`
 /// using `nsh_core::prelude::timer`, closing `open = false` only if `dismiss_seq` still matches
-/// and neither `pointer_inside` nor `pinned` is true.
+/// and none of `pointer_inside`, `pinned`, `resizing`, or `selecting_text` is true.
 pub fn schedule_hover_dismiss(state: Signal<TypstHoverState>, delay_ms: u64) {
     let mut expected_seq = 0u64;
     let mut should_schedule = false;
     state.update(|h| {
         h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
         expected_seq = h.dismiss_seq;
-        should_schedule = h.open && !h.pinned && !h.pointer_inside;
+        should_schedule =
+            h.open && !h.pinned && !h.pointer_inside && !h.resizing && !h.selecting_text;
     });
     if !should_schedule {
         return;
@@ -117,7 +248,12 @@ pub fn schedule_hover_dismiss(state: Signal<TypstHoverState>, delay_ms: u64) {
     spawn(async move {
         timer(Duration::from_millis(delay_ms)).await;
         state.update(|h| {
-            if h.dismiss_seq == expected_seq && !h.pointer_inside && !h.pinned {
+            if h.dismiss_seq == expected_seq
+                && !h.pointer_inside
+                && !h.pinned
+                && !h.resizing
+                && !h.selecting_text
+            {
                 h.open = false;
             }
         });
@@ -203,6 +339,142 @@ pub fn compute_hover_card_rect(
     let top = raw_top.clamp(VIEWPORT_TOP_MARGIN, max_top);
 
     (left, top, placed_above)
+}
+
+/// Resolves the live `(left, top, width, height, placed_above)` geometry of a hover card from its
+/// state (including sticky user-resized dimensions and custom position) clamped cleanly inside the
+/// current viewport `(viewport_w - 24, viewport_h - 48)` with minimum `(320, 200)`.
+#[must_use]
+pub fn resolve_hover_card_rect(
+    state: &TypstHoverState,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32, f32, f32, bool) {
+    let vw = if viewport_w.is_finite() && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        1280.0
+    };
+    let vh = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h
+    } else {
+        800.0
+    };
+    let max_w = (vw - 24.0).max(MIN_CARD_WIDTH);
+    let max_h = (vh - 48.0).max(MIN_CARD_HEIGHT);
+    let (default_w, default_h) = if state.expanded {
+        (EXPANDED_CARD_WIDTH, EXPANDED_CARD_MAX_HEIGHT)
+    } else {
+        (COMPACT_CARD_WIDTH, COMPACT_CARD_MAX_HEIGHT)
+    };
+    let card_w = state
+        .custom_width
+        .filter(|v| v.is_finite())
+        .unwrap_or(default_w)
+        .clamp(MIN_CARD_WIDTH, max_w);
+    let card_h = state
+        .custom_height
+        .filter(|v| v.is_finite())
+        .unwrap_or(default_h)
+        .clamp(MIN_CARD_HEIGHT, max_h);
+
+    let (auto_left, auto_top, placed_above) = compute_hover_card_rect(
+        state.x,
+        state.y,
+        state.anchor_line_height,
+        card_w,
+        card_h,
+        vw,
+        vh,
+    );
+    let max_left = (vw - card_w - VIEWPORT_EDGE_MARGIN_X).max(VIEWPORT_EDGE_MARGIN_X);
+    let max_top = (vh - card_h - VIEWPORT_BOTTOM_MARGIN).max(VIEWPORT_TOP_MARGIN);
+    let left = state
+        .custom_left
+        .filter(|v| v.is_finite())
+        .map_or(auto_left, |l| l.clamp(VIEWPORT_EDGE_MARGIN_X, max_left));
+    let top = state
+        .custom_top
+        .filter(|v| v.is_finite())
+        .map_or(auto_top, |t| t.clamp(VIEWPORT_TOP_MARGIN, max_top));
+
+    (left, top, card_w, card_h, placed_above)
+}
+
+/// Computes the clamped `(left, top, width, height)` geometry after dragging an 8-direction edge or
+/// corner resize handle by `(dx, dy)` from the drag-start card rectangle.
+///
+/// Opposite edges stay pinned when dragging left (`x_dir < 0`) or top (`y_dir < 0`) handles, and
+/// dimensions stay strictly within `(320..=(vw - 24), 200..=(vh - 48))` inside the viewport.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_hover_resize_rect(
+    start_left: f32,
+    start_top: f32,
+    start_w: f32,
+    start_h: f32,
+    dx: f32,
+    dy: f32,
+    x_dir: f32,
+    y_dir: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32, f32, f32) {
+    let vw = if viewport_w.is_finite() && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        1280.0
+    };
+    let vh = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h
+    } else {
+        800.0
+    };
+    let dx = if dx.is_finite() { dx } else { 0.0 };
+    let dy = if dy.is_finite() { dy } else { 0.0 };
+
+    let min_x = VIEWPORT_EDGE_MARGIN_X;
+    let max_w = (vw - 24.0).max(MIN_CARD_WIDTH);
+    let max_right = (vw - VIEWPORT_EDGE_MARGIN_X).max(min_x + MIN_CARD_WIDTH);
+    let min_y = VIEWPORT_TOP_MARGIN;
+    let max_h = (vh - 48.0).max(MIN_CARD_HEIGHT);
+    let max_bottom = (vh - VIEWPORT_BOTTOM_MARGIN).max(min_y + MIN_CARD_HEIGHT);
+
+    let (new_left, new_w) = if x_dir > 0.0 {
+        let left = start_left.clamp(min_x, (max_right - MIN_CARD_WIDTH).max(min_x));
+        let avail_w = (max_right - left).min(max_w).max(MIN_CARD_WIDTH);
+        let width = (start_w + dx).clamp(MIN_CARD_WIDTH, avail_w);
+        (left.clamp(min_x, (max_right - width).max(min_x)), width)
+    } else if x_dir < 0.0 {
+        let pinned_right = (start_left + start_w).clamp(min_x + MIN_CARD_WIDTH, max_right);
+        let avail_w = (pinned_right - min_x).min(max_w).max(MIN_CARD_WIDTH);
+        let width = (start_w - dx).clamp(MIN_CARD_WIDTH, avail_w);
+        let left = (pinned_right - width).clamp(min_x, (max_right - width).max(min_x));
+        (left, width)
+    } else {
+        let width = start_w.clamp(MIN_CARD_WIDTH, max_w);
+        let left = start_left.clamp(min_x, (max_right - width).max(min_x));
+        (left, width)
+    };
+
+    let (new_top, new_h) = if y_dir > 0.0 {
+        let top = start_top.clamp(min_y, (max_bottom - MIN_CARD_HEIGHT).max(min_y));
+        let avail_h = (max_bottom - top).min(max_h).max(MIN_CARD_HEIGHT);
+        let height = (start_h + dy).clamp(MIN_CARD_HEIGHT, avail_h);
+        (top.clamp(min_y, (max_bottom - height).max(min_y)), height)
+    } else if y_dir < 0.0 {
+        let pinned_bottom = (start_top + start_h).clamp(min_y + MIN_CARD_HEIGHT, max_bottom);
+        let avail_h = (pinned_bottom - min_y).min(max_h).max(MIN_CARD_HEIGHT);
+        let height = (start_h - dy).clamp(MIN_CARD_HEIGHT, avail_h);
+        let top = (pinned_bottom - height).clamp(min_y, (max_bottom - height).max(min_y));
+        (top, height)
+    } else {
+        let height = start_h.clamp(MIN_CARD_HEIGHT, max_h);
+        let top = start_top.clamp(min_y, (max_bottom - height).max(min_y));
+        (top, height)
+    };
+
+    (new_left, new_top, new_w, new_h)
 }
 
 // =============================================================================
@@ -820,7 +1092,246 @@ pub enum TypstHoverAction {
     Close,
 }
 
-/// Renders the interactive, viewport-aware, smooth-scrolling VS Code + Tinymist Typst hover card.
+/// Prepares raw hover Markdown for rendering in NSH's [`text_view`]: strips inline base64
+/// Periscope data-URI images (already displayed in the dedicated light-background SVG frame) and
+/// avoids duplicating a leading `**Evaluated value**` block when shown in the top `EVAL` banner.
+#[must_use]
+fn prepare_hover_markdown_for_text_view(
+    markdown: &str,
+    plain_fallback: &str,
+    strip_leading_evaluated: bool,
+) -> String {
+    let raw = if markdown.trim().is_empty() {
+        plain_fallback
+    } else {
+        markdown
+    };
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 3usize;
+    let mut skipping_eval = false;
+    let mut skipping_eval_fence = false;
+    let mut just_finished_eval = false;
+    let mut seen_content = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if skipping_eval_fence {
+            if is_closing_fence(trimmed, fence_char, fence_len) {
+                skipping_eval_fence = false;
+                just_finished_eval = true;
+            }
+            continue;
+        }
+        if skipping_eval {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((fc, flen, _)) = parse_opening_fence(trimmed) {
+                fence_char = fc;
+                fence_len = flen;
+                skipping_eval = false;
+                skipping_eval_fence = true;
+                continue;
+            }
+            // Inline single-line evaluated value fallback.
+            skipping_eval = false;
+            just_finished_eval = true;
+            continue;
+        }
+        if just_finished_eval {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_horizontal_rule(trimmed) {
+                just_finished_eval = false;
+                continue;
+            }
+            just_finished_eval = false;
+        }
+
+        if in_fence {
+            if is_closing_fence(trimmed, fence_char, fence_len) {
+                in_fence = false;
+            }
+            lines_out.push(raw_line.to_owned());
+            continue;
+        }
+
+        if let Some((fc, flen, _)) = parse_opening_fence(trimmed) {
+            in_fence = true;
+            fence_char = fc;
+            fence_len = flen;
+            seen_content = true;
+            lines_out.push(raw_line.to_owned());
+            continue;
+        }
+
+        if is_inline_data_image_line(trimmed) {
+            continue;
+        }
+
+        if strip_leading_evaluated
+            && !seen_content
+            && (parse_standalone_bold_label(trimmed)
+                .is_some_and(|l| clean_inline_markdown(l).eq_ignore_ascii_case("evaluated value"))
+                || parse_atx_heading(trimmed).is_some_and(|h| {
+                    clean_inline_markdown(h).eq_ignore_ascii_case("evaluated value")
+                }))
+        {
+            skipping_eval = true;
+            continue;
+        }
+
+        let cleaned = if raw_line.contains("](data:image/") {
+            strip_inline_data_images(raw_line)
+        } else {
+            raw_line.to_owned()
+        };
+        if !cleaned.trim().is_empty() {
+            seen_content = true;
+        }
+        lines_out.push(cleaned);
+    }
+
+    let joined = lines_out.join("\n").trim().to_owned();
+    if joined.is_empty() && !plain_fallback.trim().is_empty() && raw != plain_fallback {
+        plain_fallback.trim().to_owned()
+    } else {
+        joined
+    }
+}
+
+/// Builds a Pygments-backed [`CodeHighlighter`] for the hover card's [`text_view`] code blocks,
+/// mapping [`EditorToken`] kinds to VS Code Light+/Dark+ adaptive syntax colors.
+fn build_hover_code_highlighter() -> CodeHighlighter {
+    CodeHighlighter::new(|code: &CodeBlock| {
+        let lang = code
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .unwrap_or("typst");
+        highlight_code_tokens(lang, &code.code)
+            .into_iter()
+            .map(|(range, token)| (range, hover_editor_token_style(token)))
+            .collect()
+    })
+}
+
+fn hover_editor_token_style(token: EditorToken) -> StyleRefinement {
+    let base = StyleRefinement::default();
+    match token {
+        EditorToken::Comment => base
+            .text_color(AdaptiveColor::rgb(0x008000, 0x6a9955))
+            .italic(),
+        EditorToken::Keyword => base.text_color(AdaptiveColor::rgb(0xaf00db, 0xc586c0)),
+        EditorToken::Title => base.text_color(AdaptiveColor::rgb(0x001080, 0x4ec9b0)),
+        EditorToken::Built => base.text_color(AdaptiveColor::rgb(0x267f99, 0x4ec9b0)),
+        EditorToken::String => base.text_color(AdaptiveColor::rgb(0x098658, 0xce9178)),
+        EditorToken::Number => base.text_color(AdaptiveColor::rgb(0x098658, 0xb5cea8)),
+        EditorToken::Attr => base.text_color(AdaptiveColor::rgb(0xb91c1c, 0xf59e0b)),
+        EditorToken::Deletion => base.text_color(AdaptiveColor::rgb(0xb91c1c, 0xf87171)),
+    }
+}
+
+/// Builds compact VS Code hover typography part styles for [`text_view`].
+fn build_hover_text_view_parts() -> TextViewParts {
+    TextViewParts::new()
+        .part(TextViewPart::Root, |s| {
+            s.gap(px(8.0))
+                .text_size(px(13.0))
+                .line_height(px(19.0))
+                .text_color(move || theme().popover_foreground)
+        })
+        .part(TextViewPart::Paragraph, |s| {
+            s.text_size(px(13.0))
+                .line_height(px(19.0))
+                .text_color(move || theme().popover_foreground)
+        })
+        .part(TextViewPart::Heading1, |s| {
+            s.text_size(px(16.0))
+                .line_height(px(22.0))
+                .font_weight(FontWeight::BOLD)
+                .mt(px(10.0))
+                .mb(px(4.0))
+                .text_color(move || theme().popover_foreground)
+        })
+        .part(TextViewPart::Heading2, |s| {
+            s.text_size(px(15.0))
+                .line_height(px(21.0))
+                .font_weight(FontWeight::BOLD)
+                .mt(px(12.0))
+                .mb(px(4.0))
+                .text_color(move || theme().popover_foreground)
+        })
+        .part(TextViewPart::Heading3, |s| {
+            s.text_size(px(13.5))
+                .line_height(px(19.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .mt(px(8.0))
+                .mb(px(2.0))
+                .text_color(move || theme().popover_foreground)
+        })
+        .part(TextViewPart::Heading4, |s| {
+            s.text_size(px(13.5))
+                .line_height(px(19.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .mt(px(6.0))
+                .mb(px(2.0))
+                .text_color(move || theme().popover_foreground)
+        })
+        .part(TextViewPart::Code, |s| {
+            s.font_family(DEFAULT_CODE_FONT_STACK)
+                .text_size(px(12.0))
+                .bg(move || theme().muted)
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+        })
+        .part(TextViewPart::CodeBlock, |s| {
+            s.bg(move || theme().sidebar)
+                .border_1()
+                .border_color(move || theme().border)
+                .rounded(px(6.0))
+                .text_size(px(12.5))
+                .line_height(px(18.0))
+        })
+        .part(TextViewPart::CodeBlockCode, |s| {
+            s.font_family(DEFAULT_CODE_FONT_STACK)
+                .text_size(px(12.5))
+                .line_height(px(18.0))
+                .px(px(10.0))
+                .py(px(8.0))
+        })
+        .part(TextViewPart::CodeBlockHeader, |s| {
+            s.top(px(4.0))
+                .right(px(4.0))
+                .opacity(0.90)
+                .rounded(px(5.0))
+                .bg(move || theme().popover.opacity(0.88))
+                .border_1()
+                .border_color(move || theme().border)
+                .px(px(2.0))
+                .py(px(1.0))
+        })
+        .part(TextViewPart::Link, |s| {
+            s.text_color(move || theme().primary)
+        })
+        .part(TextViewPart::Rule, |s| {
+            s.my(px(6.0)).border_color(move || theme().border)
+        })
+        .part(TextViewPart::Table, |s| {
+            s.text_size(px(12.0)).line_height(px(17.0))
+        })
+        .part(TextViewPart::TableCell, |s| s.py(px(5.0)).px(px(8.0)))
+        .part(TextViewPart::Blockquote, |s| s.py(px(2.0)).ps(px(10.0)))
+}
+
+/// Renders the interactive, viewport-aware, smooth-scrolling, 8-direction-resizable VS Code +
+/// Tinymist Typst hover card with selectable syntax-highlighted Markdown and clickable
+/// `typst-doc://` in-popup documentation navigation.
 pub(crate) fn typst_hover_widget(
     state: Signal<TypstHoverState>,
     viewport: Signal<(f32, f32)>,
@@ -828,20 +1339,75 @@ pub(crate) fn typst_hover_widget(
 ) -> impl IntoElement {
     let parsed_doc =
         computed(move || state.with(|h| parse_hover_document(&h.info.markdown, &h.info.contents)));
-
-    let card_rect = computed(move || {
-        let (vw, vh) = viewport.get();
+    let hover_markdown = computed(move || {
+        let strip_eval = parsed_doc.with(|d| d.evaluated_value.is_some());
         state.with(|h| {
-            let (card_w, card_h) = if h.expanded {
-                (EXPANDED_CARD_WIDTH, EXPANDED_CARD_MAX_HEIGHT)
-            } else {
-                (COMPACT_CARD_WIDTH, COMPACT_CARD_MAX_HEIGHT)
-            };
-            let (left, top, placed_above) =
-                compute_hover_card_rect(h.x, h.y, h.anchor_line_height, card_w, card_h, vw, vh);
-            (left, top, card_w, card_h, placed_above)
+            prepare_hover_markdown_for_text_view(&h.info.markdown, &h.info.contents, strip_eval)
         })
     });
+    let card_rect = computed(move || {
+        let (vw, vh) = viewport.get();
+        state.with(|h| resolve_hover_card_rect(h, vw, vh))
+    });
+    let scroll_ref = element_ref();
+    let drag_origin = signal((
+        VIEWPORT_EDGE_MARGIN_X,
+        VIEWPORT_TOP_MARGIN,
+        COMPACT_CARD_WIDTH,
+        COMPACT_CARD_MAX_HEIGHT,
+    ));
+
+    let make_resize_handle =
+        move |test_id: &'static str, cursor: Cursor, x_dir: f32, y_dir: f32| {
+            let active_drag = signal(false);
+            view()
+                .test_id(test_id)
+                .cursor(cursor)
+                .claim_touches(TouchClaim::on_start().ask(|req: &ClaimRequest| req.claim()))
+                .keep_touches(true)
+                .on_responder_grant(move |_: &ResponderEvent| {
+                    active_drag.set(true);
+                    let (l, t, w, h, _) = card_rect.get_untracked();
+                    drag_origin.set((l, t, w, h));
+                    state.update(|s| {
+                        s.resizing = true;
+                        s.dismiss_seq = s.dismiss_seq.wrapping_add(1);
+                    });
+                })
+                .on_responder_move(move |e: &ResponderEvent| {
+                    if !active_drag.get_untracked() {
+                        return;
+                    }
+                    let (l0, t0, w0, h0) = drag_origin.get_untracked();
+                    let (vw, vh) = viewport.get_untracked();
+                    let (nl, nt, nw, nh) = compute_hover_resize_rect(
+                        l0,
+                        t0,
+                        w0,
+                        h0,
+                        e.gesture.delta.x.0,
+                        e.gesture.delta.y.0,
+                        x_dir,
+                        y_dir,
+                        vw,
+                        vh,
+                    );
+                    state.update(|s| {
+                        s.custom_left = Some(nl);
+                        s.custom_top = Some(nt);
+                        s.custom_width = Some(nw);
+                        s.custom_height = Some(nh);
+                    });
+                })
+                .on_responder_release(move |_: &ResponderEvent| {
+                    active_drag.set(false);
+                    state.update(|s| s.resizing = false);
+                })
+                .on_responder_terminate(move |_: &ResponderEvent| {
+                    active_drag.set(false);
+                    state.update(|s| s.resizing = false);
+                })
+        };
 
     // Outer pointer-bridge wrapper (`6px` padding around the visible card) prevents diagonal
     // cursor movement across the small token gap from triggering a spurious mouse-leave dismiss.
@@ -865,8 +1431,9 @@ pub(crate) fn typst_hover_widget(
         .child(
             view()
                 .test_id("typst-hover-periscope-card")
+                .relative()
                 .w(move || px(card_rect.get().2))
-                .max_h(move || px(card_rect.get().3))
+                .h(move || px(card_rect.get().3))
                 .flex_col()
                 .rounded(px(10.0))
                 .border_curve(BorderCurve::Continuous)
@@ -881,17 +1448,18 @@ pub(crate) fn typst_hover_widget(
                 })
                 .shadow_lg()
                 .overflow_hidden()
-                // 1. Header Bar
-                .child(hover_header_bar(state, on_action))
-                // 2. Smooth Scrollable Documentation Body
-                //    Note: omit `.flex_1().min_h(0)` inside an auto-height `max_h` parent so Taffy
-                //    gives the scroll container its natural content height clamped cleanly to `max_h`.
+                // 1. Header Bar (with Back/Forward doc history when navigated via `typst-doc://`)
+                .child(hover_header_bar(state, scroll_ref, on_action))
+                // 2. Smooth 2D-Scrollable Documentation Body
                 .child(
                     scroll()
+                        .element_ref(&scroll_ref)
                         .smooth_wheel(true)
+                        .scrollbar(true)
                         .test_id("typst-hover-scroll")
                         .w_full()
-                        .max_h(move || px((card_rect.get().3 - CARD_CHROME_VERTICAL_PX).max(160.0)))
+                        .flex_1()
+                        .min_h(px(0.0))
                         .child(
                             view()
                                 .flex_col()
@@ -911,15 +1479,16 @@ pub(crate) fn typst_hover_widget(
                                     },
                                     move || evaluated_value_banner(parsed_doc, on_action),
                                 ))
-                                // Framed Signature block with inline Copy button
+                                // Optional inline Color Swatch preview bar
                                 .child(when(
                                     move || {
-                                        state.with(|h| h.package_info.is_none())
-                                            && parsed_doc.with(|d| d.signature.is_some())
+                                        state.with(|h| {
+                                            h.package_info.is_none() && h.color_swatch.is_some()
+                                        })
                                     },
-                                    move || signature_card(parsed_doc, on_action),
+                                    move || color_swatch_bar(state, on_action),
                                 ))
-                                // Tinymist Periscope live rendered SVG preview frame
+                                // Tinymist Periscope live rendered SVG preview frame on white paper
                                 .child(when(
                                     move || {
                                         state.with(|h| {
@@ -932,47 +1501,220 @@ pub(crate) fn typst_hover_widget(
                                     },
                                     move || periscope_svg_frame(state),
                                 ))
-                                // Optional inline Color Swatch preview bar
-                                .child(when(
-                                    move || {
-                                        state.with(|h| {
-                                            h.package_info.is_none() && h.color_swatch.is_some()
-                                        })
-                                    },
-                                    move || color_swatch_bar(state, on_action),
-                                ))
-                                // Structured Markdown blocks & interactive example cards
+                                // Selectable, Syntax-Highlighted, 2D-Scrollable NSH TextView Body
                                 .child(when(
                                     move || state.with(|h| h.package_info.is_none()),
                                     move || {
-                                        view().w_full().flex_col().gap_2().child(each(
-                                            move || parsed_doc.with(indexed_hover_blocks),
-                                            |(idx, ex_idx, block)| {
-                                                (*idx, *ex_idx, block_render_key(block))
-                                            },
-                                            move |row_sig, _pos| {
-                                                let (_, ex_idx, block) = row_sig.get_untracked();
-                                                render_hover_block(block, ex_idx, on_action)
-                                            },
-                                        ))
+                                        provide_context(build_hover_code_highlighter());
+                                        provide_context(build_hover_text_view_parts());
+                                        text_view()
+                                            .test_id("typst-hover-markdown-body")
+                                            .markdown(move || {
+                                                Some(SharedString::from(hover_markdown.get()))
+                                            })
+                                            .options(MarkdownOptions {
+                                                math: false,
+                                                html: true,
+                                                alerts: true,
+                                                links: true,
+                                                images: true,
+                                                frontmatter: false,
+                                                mdx: false,
+                                                preserve_line_breaks: false,
+                                                streaming: false,
+                                            })
+                                            .selectable(true)
+                                            .links(TextViewLinks::Report)
+                                            .code_block_scrollbar(true)
+                                            .table_scrollbar(true)
+                                            .code_block_actions(vec![
+                                                TextViewCodeAction::new("copy"),
+                                                TextViewCodeAction::new("insert")
+                                                    .with_label("Insert"),
+                                            ])
+                                            .render_code_block_action(
+                                                |action: &TextViewCodeAction| {
+                                                    let label = action
+                                                        .label
+                                                        .clone()
+                                                        .unwrap_or_else(|| action.id.clone());
+                                                    text(label)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || theme().primary)
+                                                },
+                                            )
+                                            .context_menu(vec![
+                                                TextViewMenuItem::new(TextViewMenuItem::COPY),
+                                                TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+                                                TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+                                            ])
+                                            .on_selection_change(
+                                                move |ev: &TextViewSelectionEvent| {
+                                                    state.update(|s| {
+                                                        s.selecting_text = ev.dragging;
+                                                        if ev.dragging {
+                                                            s.dismiss_seq =
+                                                                s.dismiss_seq.wrapping_add(1);
+                                                        }
+                                                    });
+                                                },
+                                            )
+                                            .on_code_block_action(
+                                                move |ev: &TextViewCodeActionEvent| {
+                                                    if ev.id.as_str() == "insert" {
+                                                        on_action(TypstHoverAction::InsertExample(
+                                                            ev.code.code.clone(),
+                                                        ));
+                                                    }
+                                                },
+                                            )
+                                            .on_link_press(move |ev: &TextViewLinkPressEvent| {
+                                                let url = ev.url.as_str().trim();
+                                                if let Some(target) =
+                                                    url.strip_prefix("typst-doc://")
+                                                {
+                                                    if let Some((next_title, next_md)) =
+                                                        lookup_typst_doc_target(target)
+                                                    {
+                                                        state.update(|h| {
+                                                            h.navigate_to_doc(next_title, next_md);
+                                                            h.dismiss_seq =
+                                                                h.dismiss_seq.wrapping_add(1);
+                                                        });
+                                                        scroll_ref.scroll_to(
+                                                            point(px(0.0), px(0.0)),
+                                                            false,
+                                                        );
+                                                    }
+                                                } else if url.starts_with("http://")
+                                                    || url.starts_with("https://")
+                                                {
+                                                    on_action(TypstHoverAction::OpenExternalUrl(
+                                                        url.to_owned(),
+                                                    ));
+                                                }
+                                            })
                                     },
                                 )),
                         ),
                 )
                 // 3. VS Code Action Footer Bar
-                .child(hover_action_footer(state, on_action)),
+                .child(hover_action_footer(state, parsed_doc, on_action))
+                // 4. Subtle bottom-right diagonal resize grip affordance (non-interactive)
+                .child(hover_corner_resize_grip())
+                // 5. 8-Direction Invisible Edge & Corner Resize Grab Zones
+                .child(
+                    make_resize_handle("hover-resize-top", Cursor::NsResize, 0.0, -1.0)
+                        .absolute()
+                        .top_0()
+                        .left(px(14.0))
+                        .right(px(14.0))
+                        .h(px(6.0)),
+                )
+                .child(
+                    make_resize_handle("hover-resize-bottom", Cursor::NsResize, 0.0, 1.0)
+                        .absolute()
+                        .bottom_0()
+                        .left(px(14.0))
+                        .right(px(14.0))
+                        .h(px(6.0)),
+                )
+                .child(
+                    make_resize_handle("hover-resize-left", Cursor::EwResize, -1.0, 0.0)
+                        .absolute()
+                        .left_0()
+                        .top(px(14.0))
+                        .bottom(px(14.0))
+                        .w(px(6.0)),
+                )
+                .child(
+                    make_resize_handle("hover-resize-right", Cursor::EwResize, 1.0, 0.0)
+                        .absolute()
+                        .right_0()
+                        .top(px(14.0))
+                        .bottom(px(14.0))
+                        .w(px(6.0)),
+                )
+                .child(
+                    make_resize_handle("hover-resize-top-left", Cursor::NwseResize, -1.0, -1.0)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(14.0))
+                        .h(px(14.0)),
+                )
+                .child(
+                    make_resize_handle("hover-resize-top-right", Cursor::NeswResize, 1.0, -1.0)
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(px(14.0))
+                        .h(px(14.0)),
+                )
+                .child(
+                    make_resize_handle("hover-resize-bottom-left", Cursor::NeswResize, -1.0, 1.0)
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(14.0))
+                        .h(px(14.0)),
+                )
+                .child(
+                    make_resize_handle("hover-resize-bottom-right", Cursor::NwseResize, 1.0, 1.0)
+                        .absolute()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(14.0))
+                        .h(px(14.0)),
+                ),
+        )
+}
+
+fn hover_corner_resize_grip() -> impl IntoElement {
+    let dot = || {
+        view()
+            .w(px(2.0))
+            .h(px(2.0))
+            .rounded_full()
+            .bg(move || theme().muted_foreground.opacity(0.55))
+    };
+    view()
+        .test_id("hover-resize-grip")
+        .absolute()
+        .right(px(4.0))
+        .bottom(px(4.0))
+        .pointer_events(PointerEvents::None)
+        .flex_col()
+        .items_end()
+        .gap(px(2.0))
+        .child(view().flex_row().gap(px(2.0)).child(dot()))
+        .child(view().flex_row().gap(px(2.0)).child(dot()).child(dot()))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(2.0))
+                .child(dot())
+                .child(dot())
+                .child(dot()),
         )
 }
 
 fn hover_header_bar(
     state: Signal<TypstHoverState>,
+    scroll_ref: ElementRef,
     on_action: impl Fn(TypstHoverAction) + Copy + 'static,
 ) -> impl IntoElement {
     let is_pinned = move || state.with(|h| h.pinned);
     let is_expanded = move || state.with(|h| h.expanded);
+    let has_history =
+        move || state.with(|h| !h.history_back.is_empty() || !h.history_forward.is_empty());
+    let back_disabled = move || state.with(|h| h.history_back.is_empty());
+    let fwd_disabled = move || state.with(|h| h.history_forward.is_empty());
 
     view()
-        .px(px(10.0))
+        .pl(px(10.0))
+        .pr(px(16.0))
         .py(px(6.0))
         .flex_row()
         .items_center()
@@ -983,6 +1725,108 @@ fn hover_header_bar(
         .border_color(move || theme().border)
         .child(icon_view_tinted(Icon::BookOpen, 13.0, move || {
             theme().primary
+        }))
+        // Compact Back / Forward doc history controls when browsing `typst-doc://` links
+        .child(when(has_history, move || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .flex_shrink(0.0)
+                .child(
+                    button()
+                        .test_id("hover-nav-back-btn")
+                        .accessibility_label("Previous documentation page")
+                        .tooltip(bar_tooltip("Back to previous documentation"))
+                        .disabled(back_disabled)
+                        .cursor(move || {
+                            if back_disabled() {
+                                Cursor::Default
+                            } else {
+                                Cursor::Pointer
+                            }
+                        })
+                        .on_press(move || {
+                            let mut moved = false;
+                            state.update(|h| {
+                                moved = h.navigate_back();
+                                if moved {
+                                    h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
+                                }
+                            });
+                            if moved {
+                                scroll_ref.scroll_to(point(px(0.0), px(0.0)), false);
+                            }
+                        })
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink(0.0)
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .style_when(back_disabled, |s| s.opacity(0.36))
+                        .hover(move |s| {
+                            s.bg(move || {
+                                if back_disabled() {
+                                    AdaptiveColor::TRANSPARENT
+                                } else {
+                                    theme().accent
+                                }
+                            })
+                        })
+                        .active(|s| s.opacity(0.82))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon_view_tinted(Icon::ChevronLeft, 12.0, move || {
+                            theme().muted_foreground
+                        })),
+                )
+                .child(
+                    button()
+                        .test_id("hover-nav-forward-btn")
+                        .accessibility_label("Next documentation page")
+                        .tooltip(bar_tooltip("Forward to next documentation"))
+                        .disabled(fwd_disabled)
+                        .cursor(move || {
+                            if fwd_disabled() {
+                                Cursor::Default
+                            } else {
+                                Cursor::Pointer
+                            }
+                        })
+                        .on_press(move || {
+                            let mut moved = false;
+                            state.update(|h| {
+                                moved = h.navigate_forward();
+                                if moved {
+                                    h.dismiss_seq = h.dismiss_seq.wrapping_add(1);
+                                }
+                            });
+                            if moved {
+                                scroll_ref.scroll_to(point(px(0.0), px(0.0)), false);
+                            }
+                        })
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink(0.0)
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .style_when(fwd_disabled, |s| s.opacity(0.36))
+                        .hover(move |s| {
+                            s.bg(move || {
+                                if fwd_disabled() {
+                                    AdaptiveColor::TRANSPARENT
+                                } else {
+                                    theme().accent
+                                }
+                            })
+                        })
+                        .active(|s| s.opacity(0.82))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon_view_tinted(Icon::ChevronRight, 12.0, move || {
+                            theme().muted_foreground
+                        })),
+                )
         }))
         .child(pill_badge(move || {
             state.with(|h| normalized_symbol_kind(&h.symbol_kind))
@@ -1009,6 +1853,7 @@ fn hover_header_bar(
                 .text_xs()
                 .font_family(DEFAULT_CODE_FONT_STACK)
                 .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
                 .text_color(move || theme().popover_foreground),
             ),
         )
@@ -1066,7 +1911,7 @@ fn hover_header_bar(
                     }
                 })),
         )
-        // Expand / Compact toggle button
+        // Expand / Compact toggle button (resets custom dragged dimensions cleanly)
         .child(
             button()
                 .test_id("hover-expand-btn")
@@ -1077,6 +1922,10 @@ fn hover_header_bar(
                 .on_press(move || {
                     state.update(|h| {
                         h.expanded = !h.expanded;
+                        h.custom_width = None;
+                        h.custom_height = None;
+                        h.custom_left = None;
+                        h.custom_top = None;
                     });
                 })
                 .w(px(22.0))
@@ -1122,6 +1971,8 @@ fn hover_header_bar(
                     h.open = false;
                     h.pinned = false;
                     h.pointer_inside = false;
+                    h.resizing = false;
+                    h.selecting_text = false;
                 });
                 on_action(TypstHoverAction::Close);
             },
@@ -1178,48 +2029,6 @@ fn evaluated_value_banner(
                     on_action(TypstHoverAction::CopyText {
                         text,
                         label: "Copied evaluated value",
-                    });
-                }
-            },
-        ))
-}
-
-fn signature_card(
-    parsed_doc: Memo<ParsedHoverDoc>,
-    on_action: impl Fn(TypstHoverAction) + Copy + 'static,
-) -> impl IntoElement {
-    view()
-        .w_full()
-        .px(px(9.0))
-        .py(px(7.0))
-        .rounded(px(7.0))
-        .border_curve(BorderCurve::Continuous)
-        .bg(move || theme().muted)
-        .border_1()
-        .border_color(move || theme().border)
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .child(
-            view().flex_1().min_w(px(0.0)).child(
-                text(move || parsed_doc.with(|d| d.signature.clone().unwrap_or_default()))
-                    .text_xs()
-                    .font_family(DEFAULT_CODE_FONT_STACK)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().popover_foreground),
-            ),
-        )
-        .child(inline_chip_button(
-            Some("hover-copy-signature"),
-            "Copy",
-            "Copy Typst signature",
-            false,
-            move || {
-                let sig = parsed_doc.with_untracked(|d| d.signature.clone());
-                if let Some(text) = sig {
-                    on_action(TypstHoverAction::CopyText {
-                        text,
-                        label: "Copied signature",
                     });
                 }
             },
@@ -1310,191 +2119,13 @@ fn color_swatch_bar(
         ))
 }
 
-fn render_hover_block(
-    block: HoverBlock,
-    example_index: Option<usize>,
-    on_action: impl Fn(TypstHoverAction) + Copy + 'static,
-) -> View {
-    match block {
-        HoverBlock::Heading(heading) => view().w_full().pt(px(2.0)).child(
-            text(heading)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().primary),
-        ),
-        HoverBlock::Paragraph(prose) => view().w_full().child(
-            text(prose)
-                .text_xs()
-                .text_color(move || theme().popover_foreground),
-        ),
-        HoverBlock::Bullet(item) => view()
-            .w_full()
-            .flex_row()
-            .items_start()
-            .gap(px(6.0))
-            .pl(px(4.0))
-            .child(
-                text("-")
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().primary),
-            )
-            .child(
-                view().flex_1().min_w(px(0.0)).child(
-                    text(item)
-                        .text_xs()
-                        .text_color(move || theme().popover_foreground),
-                ),
-            ),
-        HoverBlock::Param { name, ty, desc } => {
-            let mut row = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .py(px(1.5))
-                .child(
-                    view()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(move || theme().muted)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .child(
-                            text(name)
-                                .text_size(px(11.0))
-                                .font_family(DEFAULT_CODE_FONT_STACK)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().popover_foreground),
-                        ),
-                );
-            if !ty.is_empty() {
-                row = row.child(
-                    text(ty)
-                        .text_size(px(11.0))
-                        .font_family(DEFAULT_CODE_FONT_STACK)
-                        .text_color(move || theme().primary),
-                );
-            }
-            if !desc.is_empty() {
-                row = row.child(
-                    text(desc)
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            row
-        }
-        HoverBlock::CodeBlock {
-            lang,
-            code,
-            is_example,
-        } => {
-            let header_label = if is_example {
-                let lang_tag = if lang.is_empty() {
-                    "typst"
-                } else {
-                    lang.as_str()
-                };
-                format!("Example ({lang_tag})")
-            } else if lang.is_empty() {
-                "Snippet".to_owned()
-            } else {
-                lang
-            };
-
-            let code_for_copy = code.clone();
-            let code_for_insert = code.clone();
-
-            let copy_tid = example_index.map(|i| format!("hover-copy-example-{i}"));
-            let insert_tid = example_index.map(|i| format!("hover-insert-example-{i}"));
-
-            let mut header = view()
-                .w_full()
-                .px(px(8.0))
-                .py(px(4.0))
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .bg(move || theme().muted)
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(
-                    text(header_label)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().muted_foreground)
-                        .flex_1(),
-                )
-                .child(inline_chip_button(
-                    copy_tid.as_deref(),
-                    "Copy",
-                    "Copy code snippet",
-                    false,
-                    move || {
-                        on_action(TypstHoverAction::CopyText {
-                            text: code_for_copy.clone(),
-                            label: if is_example {
-                                "Copied Typst example"
-                            } else {
-                                "Copied code snippet"
-                            },
-                        });
-                    },
-                ));
-
-            if is_example {
-                header = header.child(inline_chip_button(
-                    insert_tid.as_deref(),
-                    "Insert",
-                    "Insert example at editor caret",
-                    true,
-                    move || {
-                        on_action(TypstHoverAction::InsertExample(code_for_insert.clone()));
-                    },
-                ));
-            }
-
-            view()
-                .w_full()
-                .flex_col()
-                .rounded(px(7.0))
-                .border_curve(BorderCurve::Continuous)
-                .bg(move || theme().background)
-                .border_1()
-                .border_color(move || theme().border)
-                .overflow_hidden()
-                .child(header)
-                .child(
-                    view().w_full().px(px(8.0)).py(px(6.0)).child(
-                        text(code)
-                            .text_xs()
-                            .font_family(DEFAULT_CODE_FONT_STACK)
-                            .text_color(move || theme().foreground),
-                    ),
-                )
-        }
-        HoverBlock::Divider => view()
-            .w_full()
-            .h(px(1.0))
-            .my(px(2.0))
-            .bg(move || theme().border),
-    }
-}
-
 fn package_hover_body(
     state: Signal<TypstHoverState>,
     on_action: impl Fn(TypstHoverAction) + Copy + 'static,
 ) -> impl IntoElement {
     let pkg_memo = computed(move || state.with(|h| h.package_info.clone()));
-    let amber_bg = AdaptiveColor::rgb(0xfef3c7, 0x451a03);
-    let amber_border = AdaptiveColor::rgb(0xd97706, 0xb45309);
-    let amber_fg = AdaptiveColor::rgb(0x92400e, 0xfde68a);
-    let green_bg = AdaptiveColor::rgb(0xdcfce7, 0x052e16);
-    let green_border = AdaptiveColor::rgb(0x16a34a, 0x15803d);
-    let green_fg = AdaptiveColor::rgb(0x166534, 0x86efac);
+    let success_color = || theme().color("success").unwrap_or_else(|| theme().primary);
+    let warning_color = || theme().color("warning").unwrap_or_else(|| theme().primary);
 
     view()
         .test_id("hover-pkg-body")
@@ -1590,9 +2221,11 @@ fn package_hover_body(
                                 .border_1()
                                 .bg(move || {
                                     pkg_memo.with(|opt| match opt.as_ref().map(|p| &p.status) {
-                                        Some(PackageVersionStatus::UpToDate) => green_bg,
+                                        Some(PackageVersionStatus::UpToDate) => {
+                                            success_color().opacity(0.14)
+                                        }
                                         Some(PackageVersionStatus::UpdateAvailable { .. }) => {
-                                            amber_bg
+                                            warning_color().opacity(0.16)
                                         }
                                         Some(
                                             PackageVersionStatus::VersionNotFound { .. }
@@ -1603,9 +2236,11 @@ fn package_hover_body(
                                 })
                                 .border_color(move || {
                                     pkg_memo.with(|opt| match opt.as_ref().map(|p| &p.status) {
-                                        Some(PackageVersionStatus::UpToDate) => green_border,
+                                        Some(PackageVersionStatus::UpToDate) => {
+                                            success_color().opacity(0.5)
+                                        }
                                         Some(PackageVersionStatus::UpdateAvailable { .. }) => {
-                                            amber_border
+                                            warning_color().opacity(0.55)
                                         }
                                         Some(
                                             PackageVersionStatus::VersionNotFound { .. }
@@ -1639,10 +2274,10 @@ fn package_hover_body(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || {
                                         pkg_memo.with(|opt| match opt.as_ref().map(|p| &p.status) {
-                                            Some(PackageVersionStatus::UpToDate) => green_fg,
+                                            Some(PackageVersionStatus::UpToDate) => success_color(),
                                             Some(PackageVersionStatus::UpdateAvailable {
                                                 ..
-                                            }) => amber_fg,
+                                            }) => warning_color(),
                                             Some(
                                                 PackageVersionStatus::VersionNotFound { .. }
                                                 | PackageVersionStatus::PackageNotFound,
@@ -1982,11 +2617,11 @@ fn package_hover_body(
                                     let ver_for_toast = ver.clone();
                                     let ns_for_toast = ns.clone();
                                     let name_for_toast = name.clone();
-                                    button()
+                                    let mut chip = button()
                                         .test_id(&tid)
                                         .accessibility_label(tip.clone())
                                         .tooltip(bar_tooltip(tip))
-                                        .cursor(Cursor::Pointer)
+                                        .selected(is_called)
                                         .on_press(move || {
                                             if !is_called {
                                                 on_action(TypstHoverAction::ReplaceRange {
@@ -2019,25 +2654,32 @@ fn package_hover_body(
                                                 theme().background
                                             }
                                         })
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .active(|s| s.opacity(0.84))
-                                        .child(
-                                            text(chip_label)
-                                                .text_size(px(10.5))
-                                                .font_family(DEFAULT_CODE_FONT_STACK)
-                                                .font_weight(if is_called || is_latest {
-                                                    FontWeight::SEMIBOLD
+                                        .focus_visible(|s| {
+                                            s.outline(px(2.0)).outline_color(move || theme().ring)
+                                        });
+                                    if !is_called {
+                                        chip = chip
+                                            .cursor(Cursor::Pointer)
+                                            .hover(|s| s.bg(move || theme().accent))
+                                            .active(|s| s.opacity(0.84));
+                                    }
+                                    chip.child(
+                                        text(chip_label)
+                                            .text_size(px(10.5))
+                                            .font_family(DEFAULT_CODE_FONT_STACK)
+                                            .font_weight(if is_called || is_latest {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(move || {
+                                                if is_called {
+                                                    theme().primary
                                                 } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(move || {
-                                                    if is_called {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().popover_foreground
-                                                    }
-                                                }),
-                                        )
+                                                    theme().popover_foreground
+                                                }
+                                            }),
+                                    )
                                 },
                             )),
                     )
@@ -2047,12 +2689,14 @@ fn package_hover_body(
 
 fn hover_action_footer(
     state: Signal<TypstHoverState>,
+    parsed_doc: Memo<ParsedHoverDoc>,
     on_action: impl Fn(TypstHoverAction) + Copy + 'static,
 ) -> impl IntoElement {
     let is_pkg = move || state.with(|h| h.package_info.is_some());
 
     view()
-        .px(px(10.0))
+        .pl(px(10.0))
+        .pr(px(18.0))
         .py(px(6.0))
         .flex_row()
         .flex_wrap()
@@ -2183,6 +2827,23 @@ fn hover_action_footer(
             },
         ))
         .child(view().flex_1())
+        .child(when(
+            move || !is_pkg() && parsed_doc.with(|d| !d.examples.is_empty()),
+            move || {
+                footer_action_button(
+                    "hover-insert-example-0",
+                    "Insert Example",
+                    "Insert first runnable Typst example at editor caret",
+                    move || {
+                        if let Some(example) =
+                            parsed_doc.with_untracked(|d| d.examples.first().cloned())
+                        {
+                            on_action(TypstHoverAction::InsertExample(example));
+                        }
+                    },
+                )
+            },
+        ))
         .child(footer_action_button(
             "hover-action-copy",
             "Copy Docs",
@@ -2307,43 +2968,6 @@ fn normalized_symbol_kind(kind: &str) -> String {
         "package" | "pkg" => "Package".to_owned(),
         "typst" => "Typst".to_owned(),
         _ => trimmed.to_owned(),
-    }
-}
-
-fn indexed_hover_blocks(doc: &ParsedHoverDoc) -> Vec<(usize, Option<usize>, HoverBlock)> {
-    let mut out = Vec::with_capacity(doc.blocks.len());
-    let mut next_example_idx = 0usize;
-    for (idx, block) in doc.blocks.iter().enumerate() {
-        let ex_idx = if matches!(
-            block,
-            HoverBlock::CodeBlock {
-                is_example: true,
-                ..
-            }
-        ) {
-            let current = next_example_idx;
-            next_example_idx += 1;
-            Some(current)
-        } else {
-            None
-        };
-        out.push((idx, ex_idx, block.clone()));
-    }
-    out
-}
-
-fn block_render_key(block: &HoverBlock) -> String {
-    match block {
-        HoverBlock::Heading(h) => format!("h:{h}"),
-        HoverBlock::Paragraph(p) => format!("p:{p}"),
-        HoverBlock::Bullet(b) => format!("b:{b}"),
-        HoverBlock::Param { name, ty, desc } => format!("param:{name}:{ty}:{desc}"),
-        HoverBlock::CodeBlock {
-            lang,
-            code,
-            is_example,
-        } => format!("code:{is_example}:{lang}:{code}"),
-        HoverBlock::Divider => "div".to_owned(),
     }
 }
 
@@ -2504,5 +3128,124 @@ mod tests {
         assert_eq!(st.color_swatch, Some((1.0, 0.0, 0.5, 1.0)));
         assert_eq!(format_rgba_hex(1.0, 0.0, 0.5, 1.0), "#FF0080");
         assert_eq!(format_rgba_hex(0.0, 0.0, 0.0, 0.5), "#00000080");
+    }
+
+    #[test]
+    fn resizes_hover_card_in_all_8_directions_with_pinned_opposite_edges_and_viewport_clamping() {
+        // Start at (200, 150) with size 580x440 inside 1280x800 viewport.
+        let (l, t, w, h) = compute_hover_resize_rect(
+            200.0, 150.0, 580.0, 440.0, 80.0, 60.0, 1.0, 1.0, 1280.0, 800.0,
+        );
+        assert!((l - 200.0).abs() < 0.01);
+        assert!((t - 150.0).abs() < 0.01);
+        assert!((w - 660.0).abs() < 0.01);
+        assert!((h - 500.0).abs() < 0.01);
+
+        // Dragging left edge outward (-60px) pins right edge at 200 + 580 = 780.
+        let (l_l, t_l, w_l, h_l) = compute_hover_resize_rect(
+            200.0, 150.0, 580.0, 440.0, -60.0, 0.0, -1.0, 0.0, 1280.0, 800.0,
+        );
+        assert!((l_l - 140.0).abs() < 0.01);
+        assert!((t_l - 150.0).abs() < 0.01);
+        assert!((w_l - 640.0).abs() < 0.01);
+        assert!((l_l + w_l - 780.0).abs() < 0.01);
+        assert!((h_l - 440.0).abs() < 0.01);
+
+        // Dragging top-left corner inward past minimum clamps to (320, 200) and pins bottom-right at (780, 590).
+        let (l_min, t_min, w_min, h_min) = compute_hover_resize_rect(
+            200.0, 150.0, 580.0, 440.0, 500.0, 500.0, -1.0, -1.0, 1280.0, 800.0,
+        );
+        assert!((w_min - MIN_CARD_WIDTH).abs() < 0.01);
+        assert!((h_min - MIN_CARD_HEIGHT).abs() < 0.01);
+        assert!((l_min + w_min - 780.0).abs() < 0.01);
+        assert!((t_min + h_min - 590.0).abs() < 0.01);
+
+        // Dragging bottom-right far beyond viewport clamps cleanly inside (vw - 24, vh - 48).
+        let (l_max, t_max, w_max, h_max) = compute_hover_resize_rect(
+            200.0, 150.0, 580.0, 440.0, 2000.0, 2000.0, 1.0, 1.0, 1280.0, 800.0,
+        );
+        assert!(l_max >= VIEWPORT_EDGE_MARGIN_X);
+        assert!(t_max >= VIEWPORT_TOP_MARGIN);
+        assert!(w_max <= 1280.0 - 24.0 + 0.01);
+        assert!(h_max <= 800.0 - 48.0 + 0.01);
+        assert!(l_max + w_max <= 1280.0 - VIEWPORT_EDGE_MARGIN_X + 0.01);
+        assert!(t_max + h_max <= 800.0 - VIEWPORT_BOTTOM_MARGIN + 0.01);
+    }
+
+    #[test]
+    fn navigates_typst_doc_history_back_forward_and_resets_on_open_for_symbol() {
+        let mut st = TypstHoverState {
+            custom_width: Some(640.0),
+            custom_height: Some(480.0),
+            ..Default::default()
+        };
+
+        let (page_title, page_md) =
+            lookup_typst_doc_target("page").expect("Typst 0.15.1 reflects `page` docs");
+        let (bleed_title, bleed_md) =
+            lookup_typst_doc_target("page.bleed").expect("Typst 0.15.1 reflects `page.bleed` docs");
+
+        st.open_for_symbol(
+            120.0,
+            100.0,
+            20.0,
+            page_title.clone(),
+            "Function".to_owned(),
+            LspHoverInfo {
+                contents: page_md.clone(),
+                markdown: page_md.clone(),
+                periscope_svg_uri: None,
+                range_start_line: Some(0),
+                range_end_line: Some(0),
+            },
+            None,
+            None,
+            0,
+            0,
+        );
+        // Sticky custom size survives opening a new symbol; transient drag/history flags reset.
+        assert_eq!(st.custom_width, Some(640.0));
+        assert_eq!(st.custom_height, Some(480.0));
+        assert_eq!(st.custom_left, None);
+        assert_eq!(st.custom_top, None);
+        assert!(st.history_back.is_empty());
+        assert!(st.history_forward.is_empty());
+
+        // Follow `typst-doc://page.bleed` link in-place.
+        st.navigate_to_doc(bleed_title.clone(), bleed_md.clone());
+        assert_eq!(st.symbol_name, bleed_title);
+        assert_eq!(st.info.markdown, bleed_md);
+        assert_eq!(st.history_back.len(), 1);
+        assert!(st.history_forward.is_empty());
+
+        // Step Back -> returns to `page`, pushes `page.bleed` onto forward stack.
+        assert!(st.navigate_back());
+        assert_eq!(st.symbol_name, page_title);
+        assert_eq!(st.info.markdown, page_md);
+        assert!(st.history_back.is_empty());
+        assert_eq!(st.history_forward.len(), 1);
+
+        // Step Forward -> returns to `page.bleed`.
+        assert!(st.navigate_forward());
+        assert_eq!(st.symbol_name, bleed_title);
+        assert_eq!(st.info.markdown, bleed_md);
+        assert_eq!(st.history_back.len(), 1);
+        assert!(st.history_forward.is_empty());
+
+        // Opening a brand-new symbol clears doc history stacks cleanly.
+        st.open_for_symbol(
+            140.0,
+            120.0,
+            20.0,
+            "text".to_owned(),
+            "Function".to_owned(),
+            LspHoverInfo::default(),
+            None,
+            None,
+            1,
+            0,
+        );
+        assert!(st.history_back.is_empty());
+        assert!(st.history_forward.is_empty());
     }
 }

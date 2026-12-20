@@ -24,12 +24,14 @@ use ecclesia_typst::{
     generate_typst_matrix_snippet, read_png_dimensions, read_svg_dimensions_pt,
 };
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button, close_action_button, close_x_button, keycap, pill_badge,
+    ButtonVariant, action_button, action_button_disabled, bar_tooltip, close_action_button,
+    close_x_button, keycap, pill_badge,
 };
-use ecclesia_ui::icons::{Icon, icon_view};
+use ecclesia_ui::icons::{Icon, icon_view, icon_view_tinted};
 use ecclesia_ui::theme::{DEFAULT_CODE_FONT_STACK, DEFAULT_MATH_FONT_STACK};
 use nsh_base::{button, input, theme};
 use nsh_core::color::Rgba;
+use nsh_core::element::{AdaptiveColor, BorderCurve};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
@@ -192,9 +194,11 @@ pub(crate) fn export_modal_view(
                 .on_press(move || state.update(|s| s.action = action))
                 .accessibility_label(format!("Select export format {}", action.label()))
                 .selected(is_selected)
+                .cursor(Cursor::Pointer)
                 .px(px(9.0))
                 .py(px(5.0))
                 .rounded(px(6.0))
+                .border_curve(BorderCurve::Continuous)
                 .border_1()
                 .border_color(move || {
                     if is_selected() {
@@ -210,7 +214,15 @@ pub(crate) fn export_modal_view(
                         theme().secondary
                     }
                 })
-                .hover(|s| s.bg(move || theme().accent))
+                .hover(move |s| {
+                    s.bg(move || {
+                        if is_selected() {
+                            theme().primary.opacity(0.88)
+                        } else {
+                            theme().accent
+                        }
+                    })
+                })
                 .active(|s| s.opacity(0.84))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .child(
@@ -257,6 +269,8 @@ pub(crate) fn export_modal_view(
                 .p_4()
                 .gap_3()
                 .rounded(px(12.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_lg()
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -310,15 +324,17 @@ pub(crate) fn export_modal_view(
                                     .h(px(30.0))
                                     .px(px(8.0))
                                     .rounded(px(6.0))
+                                    .border_curve(BorderCurve::Continuous)
                                     .bg(move || theme().background)
                                     .border_1()
                                     .border_color(move || theme().input)
+                                    .focus(|s| s.border_color(move || theme().primary))
                                     .text_xs()
                                     .text_color(move || theme().foreground),
                             )
                     },
                 ))
-                // Custom PNG PPI stepper & presets (ONLY shown when PNG output is selected —
+                // Custom PNG PPI stepper & presets (ONLY shown when PNG output is selected;
                 // PDF exports compile directly as native vector PDF via Typst!)
                 .child(when(
                     move || state.with(|s| s.action == TypstExportAction::Png),
@@ -333,9 +349,11 @@ pub(crate) fn export_modal_view(
                                         "Set PNG resolution to {preset} PPI"
                                     ))
                                     .selected(is_preset)
+                                    .cursor(Cursor::Pointer)
                                     .px(px(7.0))
                                     .py(px(3.0))
                                     .rounded(px(5.0))
+                                    .border_curve(BorderCurve::Continuous)
                                     .border_1()
                                     .border_color(move || {
                                         if is_preset() {
@@ -351,7 +369,19 @@ pub(crate) fn export_modal_view(
                                             theme().secondary
                                         }
                                     })
-                                    .hover(|s| s.bg(move || theme().accent))
+                                    .hover(move |s| {
+                                        s.bg(move || {
+                                            if is_preset() {
+                                                theme().primary.opacity(0.88)
+                                            } else {
+                                                theme().accent
+                                            }
+                                        })
+                                    })
+                                    .active(|s| s.opacity(0.84))
+                                    .focus_visible(|s| {
+                                        s.outline(px(2.0)).outline_color(move || theme().ring)
+                                    })
                                     .child(text(format!("{preset}")).text_xs().text_color(
                                         move || {
                                             if is_preset() {
@@ -387,7 +417,7 @@ pub(crate) fn export_modal_view(
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .child(stepper_button("−", "Decrease PNG PPI", move || {
+                                    .child(stepper_button(Icon::Minus, "Decrease PNG PPI", move || {
                                         state.update(|s| {
                                             s.ppi = s
                                                 .ppi
@@ -409,7 +439,7 @@ pub(crate) fn export_modal_view(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(move || theme().foreground),
                                     )
-                                    .child(stepper_button("+", "Increase PNG PPI", move || {
+                                    .child(stepper_button(Icon::Plus, "Increase PNG PPI", move || {
                                         state.update(|s| {
                                             s.ppi = s
                                                 .ppi
@@ -438,7 +468,7 @@ pub(crate) fn export_modal_view(
                                         .gap_1()
                                         .child(toggle_option_row(
                                             "Transparent Background",
-                                            "Emit `--fill transparent` for PNG/SVG exports",
+                                            "Emit --fill transparent for PNG/SVG exports",
                                             move || state.with(|s| s.transparent_bg),
                                             move || {
                                                 state.update(|s| {
@@ -448,7 +478,7 @@ pub(crate) fn export_modal_view(
                                         ))
                                         .child(toggle_option_row(
                                             "Merged Single Image",
-                                            "Join all pages vertically into a single PNG/SVG (`--merged`)",
+                                            "Join all pages vertically into a single PNG/SVG (--merged)",
                                             move || state.with(|s| s.merged),
                                             move || state.update(|s| s.merged = !s.merged),
                                         ))
@@ -486,9 +516,15 @@ pub(crate) fn export_modal_view(
                                                             .h(px(26.0))
                                                             .px(px(6.0))
                                                             .rounded(px(5.0))
+                                                            .border_curve(BorderCurve::Continuous)
                                                             .bg(move || theme().background)
                                                             .border_1()
                                                             .border_color(move || theme().input)
+                                                            .focus(|s| {
+                                                                s.border_color(move || {
+                                                                    theme().primary
+                                                                })
+                                                            })
                                                             .text_xs()
                                                             .text_color(move || theme().foreground),
                                                     )
@@ -504,7 +540,7 @@ pub(crate) fn export_modal_view(
                                         .gap_1()
                                         .child(toggle_option_row(
                                             "PDF Tagged (Accessibility)",
-                                            "Compiles native vector PDF directly via Typst (uncheck for `--no-pdf-tags`)",
+                                            "Compiles native vector PDF directly via Typst (uncheck for --no-pdf-tags)",
                                             move || state.with(|s| s.pdf_tagged),
                                             move || state.update(|s| s.pdf_tagged = !s.pdf_tagged),
                                         ))
@@ -642,9 +678,11 @@ pub(crate) fn matrix_modal_view(
                 })
                 .accessibility_label(format!("Preset {r} by {c} matrix"))
                 .selected(is_active)
+                .cursor(Cursor::Pointer)
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded(px(6.0))
+                .border_curve(BorderCurve::Continuous)
                 .border_1()
                 .border_color(move || {
                     if is_active() {
@@ -660,7 +698,17 @@ pub(crate) fn matrix_modal_view(
                         theme().secondary
                     }
                 })
-                .hover(|s| s.bg(move || theme().accent))
+                .hover(move |s| {
+                    s.bg(move || {
+                        if is_active() {
+                            theme().primary.opacity(0.88)
+                        } else {
+                            theme().accent
+                        }
+                    })
+                })
+                .active(|s| s.opacity(0.84))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .child(text(format!("{r}×{c}")).text_xs().text_color(move || {
                     if is_active() {
                         theme().primary_foreground
@@ -687,6 +735,8 @@ pub(crate) fn matrix_modal_view(
                 .p_4()
                 .gap_3()
                 .rounded(px(12.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_lg()
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -739,11 +789,15 @@ pub(crate) fn matrix_modal_view(
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || theme().foreground),
                                 )
-                                .child(stepper_button("−", "Decrease matrix rows", move || {
-                                    state.update(|s| {
-                                        s.rows = s.rows.saturating_sub(1).max(MIN_MATRIX_DIM);
-                                    });
-                                }))
+                                .child(stepper_button(
+                                    Icon::Minus,
+                                    "Decrease matrix rows",
+                                    move || {
+                                        state.update(|s| {
+                                            s.rows = s.rows.saturating_sub(1).max(MIN_MATRIX_DIM);
+                                        });
+                                    },
+                                ))
                                 .child(
                                     text(move || state.with(|s| s.rows.to_string()))
                                         .text_xs()
@@ -751,11 +805,15 @@ pub(crate) fn matrix_modal_view(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(move || theme().foreground),
                                 )
-                                .child(stepper_button("+", "Increase matrix rows", move || {
-                                    state.update(|s| {
-                                        s.rows = (s.rows + 1).min(MAX_MATRIX_DIM);
-                                    });
-                                })),
+                                .child(stepper_button(
+                                    Icon::Plus,
+                                    "Increase matrix rows",
+                                    move || {
+                                        state.update(|s| {
+                                            s.rows = (s.rows + 1).min(MAX_MATRIX_DIM);
+                                        });
+                                    },
+                                )),
                         )
                         .child(
                             view()
@@ -769,7 +827,7 @@ pub(crate) fn matrix_modal_view(
                                         .text_color(move || theme().foreground),
                                 )
                                 .child(stepper_button(
-                                    "−",
+                                    Icon::Minus,
                                     "Decrease matrix columns",
                                     move || {
                                         state.update(|s| {
@@ -784,11 +842,15 @@ pub(crate) fn matrix_modal_view(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(move || theme().foreground),
                                 )
-                                .child(stepper_button("+", "Increase matrix columns", move || {
-                                    state.update(|s| {
-                                        s.cols = (s.cols + 1).min(MAX_MATRIX_DIM);
-                                    });
-                                })),
+                                .child(stepper_button(
+                                    Icon::Plus,
+                                    "Increase matrix columns",
+                                    move || {
+                                        state.update(|s| {
+                                            s.cols = (s.cols + 1).min(MAX_MATRIX_DIM);
+                                        });
+                                    },
+                                )),
                         ),
                 )
                 // Live mat(...) Preview
@@ -876,6 +938,8 @@ pub(crate) fn hover_periscope_card(
         .max_h(px(360.0))
         .flex_col()
         .rounded(px(10.0))
+        .border_curve(BorderCurve::Continuous)
+        .shadow_lg()
         .bg(move || theme().popover)
         .border_1()
         .border_color(move || theme().border)
@@ -1128,6 +1192,8 @@ pub(crate) fn code_actions_popover(
                 .max_h(px(300.0))
                 .flex_col()
                 .rounded(px(10.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_lg()
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -1193,6 +1259,7 @@ pub(crate) fn code_actions_popover(
                                             on_close();
                                         })
                                         .accessibility_label(a11y)
+                                        .cursor(Cursor::Pointer)
                                         .selected(move || {
                                             state.with(|s| s.selected_index == row_idx)
                                         })
@@ -1200,6 +1267,7 @@ pub(crate) fn code_actions_popover(
                                         .px(px(8.0))
                                         .py(px(6.0))
                                         .rounded(px(6.0))
+                                        .border_curve(BorderCurve::Continuous)
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
@@ -1317,6 +1385,8 @@ pub(crate) fn review_comment_composer_modal(
                 .p_4()
                 .gap_3()
                 .rounded(px(12.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_lg()
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -1363,9 +1433,10 @@ pub(crate) fn review_comment_composer_modal(
                             .px(px(8.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
-                            .bg(move || theme().muted)
-                            .border_l(px(2.0))
-                            .border_color(move || theme().primary)
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(move || theme().primary.opacity(0.08))
+                            .border_1()
+                            .border_color(move || theme().primary.opacity(0.38))
                             .child(
                                 text(move || state.with(|s| s.quote.trim().to_owned()))
                                     .text_xs()
@@ -1393,9 +1464,11 @@ pub(crate) fn review_comment_composer_modal(
                                 .h(px(28.0))
                                 .px(px(8.0))
                                 .rounded(px(6.0))
+                                .border_curve(BorderCurve::Continuous)
                                 .bg(move || theme().background)
                                 .border_1()
                                 .border_color(move || theme().input)
+                                .focus(|s| s.border_color(move || theme().primary))
                                 .text_xs()
                                 .text_color(move || theme().foreground),
                         ),
@@ -1421,9 +1494,11 @@ pub(crate) fn review_comment_composer_modal(
                                 .h(px(96.0))
                                 .p_2()
                                 .rounded(px(6.0))
+                                .border_curve(BorderCurve::Continuous)
                                 .bg(move || theme().background)
                                 .border_1()
                                 .border_color(move || theme().input)
+                                .focus(|s| s.border_color(move || theme().primary))
                                 .text_xs()
                                 .text_color(move || theme().foreground),
                         ),
@@ -1436,7 +1511,7 @@ pub(crate) fn review_comment_composer_modal(
                         .justify_end()
                         .gap_2()
                         .child(close_action_button("Cancel", "Cancel (Esc)", on_close))
-                        .child(action_button(
+                        .child(action_button_disabled(
                             move || {
                                 if state.with(|s| s.reply_to_comment_id.is_some()) {
                                     "Post Reply"
@@ -1445,6 +1520,7 @@ pub(crate) fn review_comment_composer_modal(
                                 }
                             },
                             ButtonVariant::Primary,
+                            move || state.with(|s| s.body.trim().is_empty()),
                             submit_if_valid,
                         )),
                 ),
@@ -1825,9 +1901,11 @@ pub(crate) fn asset_preview_pane(
                                         .h(px(28.0))
                                         .px(px(8.0))
                                         .rounded(px(6.0))
+                                        .border_curve(BorderCurve::Continuous)
                                         .bg(move || theme().card)
                                         .border_1()
                                         .border_color(move || theme().input)
+                                        .focus(|s| s.border_color(move || theme().primary))
                                         .text_xs()
                                         .text_color(move || theme().foreground),
                                 ),
@@ -2002,29 +2080,28 @@ fn modal_section_label(label: &'static str) -> impl IntoElement {
 }
 
 fn stepper_button(
-    symbol: &'static str,
+    icon: Icon,
     a11y_label: &'static str,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
         .on_press(on_press)
         .accessibility_label(a11y_label)
+        .tooltip(bar_tooltip(a11y_label))
+        .cursor(Cursor::Pointer)
         .w(px(26.0))
         .h(px(26.0))
         .items_center()
         .justify_center()
         .rounded(px(5.0))
+        .border_curve(BorderCurve::Continuous)
         .bg(move || theme().secondary)
         .border_1()
         .border_color(move || theme().border)
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.84))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(
-            text(symbol)
-                .text_xs()
-                .text_color(move || theme().foreground),
-        )
+        .child(icon_view_tinted(icon, 12.0, move || theme().foreground))
 }
 
 fn toggle_option_row(
@@ -2037,10 +2114,12 @@ fn toggle_option_row(
         .on_press(on_toggle)
         .accessibility_label(title)
         .selected(checked)
+        .cursor(Cursor::Pointer)
         .w_full()
         .px(px(8.0))
         .py(px(6.0))
         .rounded(px(6.0))
+        .border_curve(BorderCurve::Continuous)
         .flex_row()
         .items_center()
         .gap_2()
@@ -2142,7 +2221,6 @@ pub(crate) fn rename_symbol_modal_view(
         .right_0()
         .items_center()
         .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.36))
         .child(dismiss_backdrop("Dismiss Rename Symbol Modal", on_close))
         .child(
             view()
@@ -2150,6 +2228,8 @@ pub(crate) fn rename_symbol_modal_view(
                 .p_4()
                 .gap_3()
                 .rounded(px(12.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_lg()
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -2172,7 +2252,7 @@ pub(crate) fn rename_symbol_modal_view(
                 .child(
                     text(move || {
                         let orig = state.with(|s| s.original_name.clone());
-                        format!("Rename `{orig}` across workspace (Tinymist LSP + buffer)")
+                        format!("Rename {orig} across workspace (Tinymist LSP + buffer)")
                     })
                     .text_xs()
                     .text_color(move || theme().muted_foreground),
@@ -2193,9 +2273,11 @@ pub(crate) fn rename_symbol_modal_view(
                         .h(px(32.0))
                         .px(px(10.0))
                         .rounded(px(6.0))
+                        .border_curve(BorderCurve::Continuous)
                         .bg(move || theme().background)
                         .border_1()
-                        .border_color(move || theme().border)
+                        .border_color(move || theme().input)
+                        .focus(|s| s.border_color(move || theme().primary))
                         .text_sm()
                         .font_family(DEFAULT_CODE_FONT_STACK)
                         .text_color(move || theme().foreground),
@@ -2207,7 +2289,12 @@ pub(crate) fn rename_symbol_modal_view(
                         .justify_end()
                         .gap_2()
                         .child(close_action_button("Cancel", "Cancel (Esc)", on_close))
-                        .child(action_button("Rename", ButtonVariant::Primary, submit_now)),
+                        .child(action_button_disabled(
+                            "Rename",
+                            ButtonVariant::Primary,
+                            move || state.with(|s| s.new_name.trim().is_empty()),
+                            submit_now,
+                        )),
                 ),
         )
 }
@@ -2289,7 +2376,6 @@ pub(crate) fn references_popover_view(
         .right_0()
         .items_center()
         .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.28))
         .child(dismiss_backdrop("Dismiss References Popover", on_close))
         .child(
             view()
@@ -2298,6 +2384,8 @@ pub(crate) fn references_popover_view(
                 .p_3()
                 .gap_2()
                 .rounded(px(12.0))
+                .border_curve(BorderCurve::Continuous)
+                .shadow_lg()
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -2314,11 +2402,7 @@ pub(crate) fn references_popover_view(
                         .child(
                             text(move || {
                                 state.with(|s| {
-                                    format!(
-                                        "References for `{}` ({})",
-                                        s.symbol_name,
-                                        s.items.len()
-                                    )
+                                    format!("References for {} ({})", s.symbol_name, s.items.len())
                                 })
                             })
                             .text_xs()
@@ -2348,21 +2432,35 @@ pub(crate) fn references_popover_view(
                         move |row_sig, _| {
                             let (idx, item) = row_sig.get_untracked();
                             let item_click = item.clone();
+                            let a11y_ref = format!(
+                                "Jump to reference at {}:{}:{}",
+                                item.file_label,
+                                item.line + 1,
+                                item.col + 1
+                            );
                             button()
                                 .on_press(move || on_select(item_click.clone()))
+                                .accessibility_label(a11y_ref)
+                                .cursor(Cursor::Pointer)
                                 .selected(move || state.with(|s| s.selected_idx == idx))
                                 .w_full()
                                 .px(px(8.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
+                                .border_curve(BorderCurve::Continuous)
+                                .border_1()
+                                .border_color(AdaptiveColor::TRANSPARENT)
                                 .flex_col()
                                 .items_start()
                                 .gap(px(2.0))
                                 .hover(|s| s.bg(move || theme().accent))
                                 .selected_style(|s| {
                                     s.bg(move || theme().secondary)
-                                        .border_1()
                                         .border_color(move || theme().primary)
+                                })
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
                                 })
                                 .child(
                                     view()
@@ -2422,6 +2520,8 @@ pub(crate) fn signature_help_tooltip_view(
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(8.0))
+        .border_curve(BorderCurve::Continuous)
+        .shadow_lg()
         .bg(move || theme().popover)
         .border_1()
         .border_color(move || theme().primary)
@@ -2685,6 +2785,7 @@ pub(crate) fn color_picker_popover_view(
                 row = row.child(
                     button()
                         .accessibility_label(format!("Select {name} (#{r:02x}{g:02x}{b:02x})"))
+                        .tooltip(bar_tooltip(format!("{name} (#{r:02x}{g:02x}{b:02x})")))
                         .cursor(Cursor::Pointer)
                         .on_press(move || {
                             state.update(|s| s.set_rgba(r, g, b, 255));
@@ -2692,6 +2793,7 @@ pub(crate) fn color_picker_popover_view(
                         .flex_1()
                         .h(px(22.0))
                         .rounded(px(5.0))
+                        .border_curve(BorderCurve::Continuous)
                         .bg(swatch_hsla)
                         .border_1()
                         .border_color(move || {
@@ -2701,7 +2803,9 @@ pub(crate) fn color_picker_popover_view(
                                 theme().border
                             }
                         })
-                        .hover(|s| s.opacity(0.86)),
+                        .hover(|s| s.opacity(0.86))
+                        .active(|s| s.opacity(0.80))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring)),
                 );
             }
             grid = grid.child(row);
@@ -2738,6 +2842,7 @@ pub(crate) fn color_picker_popover_view(
                 .p_3()
                 .gap_2p5()
                 .rounded(px(12.0))
+                .border_curve(BorderCurve::Continuous)
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
@@ -2785,6 +2890,7 @@ pub(crate) fn color_picker_popover_view(
                         .child(
                             button()
                                 .accessibility_label("Revert to original color")
+                                .tooltip(bar_tooltip("Revert to original color"))
                                 .cursor(Cursor::Pointer)
                                 .on_press(move || {
                                     state.update(|s| {
@@ -2796,7 +2902,12 @@ pub(crate) fn color_picker_popover_view(
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
+                                .border_curve(BorderCurve::Continuous)
                                 .hover(|s| s.bg(move || theme().accent))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .child(
                                     text("Reset")
                                         .text_xs()

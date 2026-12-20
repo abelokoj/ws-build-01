@@ -2,11 +2,15 @@
 //!
 //! Feature views import these controls rather than styling raw `nsh_base` primitives directly.
 
+use std::rc::Rc;
+
 use nsh_base::{TooltipElement, button, input, theme, tooltip};
+use nsh_core::Checked;
 use nsh_core::element::{AdaptiveColor, BorderCurve, ClaimRequest, Spring, TouchClaim, View};
+use nsh_core::geometry::Axis;
 use nsh_core::prelude::*;
 
-use crate::icons::{Icon, icon_view_tinted};
+use crate::icons::{Icon, icon_view_sized, icon_view_tinted};
 
 /// Desktop pill switch width in points (modeled on `nsh-src/examples/gallery-rs` `Toggle`).
 pub const SWITCH_WIDTH_PX: f32 = 38.0;
@@ -36,7 +40,8 @@ pub fn placed_tooltip(label: impl Into<SharedString>, placement: Placement) -> T
         .offset(px(6.0))
         .px_2()
         .py_1()
-        .rounded(px(6.0))
+        .rounded(move || px((theme().radius.0 * 0.75).clamp(0.0, 8.0)))
+        .border_curve(BorderCurve::Continuous)
         .bg(move || theme().popover)
         .border_1()
         .border_color(move || theme().border)
@@ -82,20 +87,54 @@ pub fn close_hover_fg() -> AdaptiveColor {
         .into()
 }
 
-/// Renders a crisp SVG close (`×`) button whose background turns red (`#E81123`) with a white
-/// glyph immediately on hover and displays a descriptive hover tooltip.
-pub fn close_x_button(
+/// Resolves the destructive foreground token with fallback to `primary_foreground`.
+#[must_use]
+fn destructive_foreground() -> AdaptiveColor {
+    let t = theme();
+    t.color("destructive-foreground")
+        .unwrap_or(t.primary_foreground)
+}
+
+/// Hover background for close buttons: switches to `theme().destructive` in High-Contrast AAA mode
+/// so close-button hover states maintain >= 7.0:1 contrast, and keeps Windows `#E81123` otherwise.
+#[must_use]
+fn close_hover_bg() -> AdaptiveColor {
+    if crate::theme::is_high_contrast() {
+        theme().destructive
+    } else {
+        close_hover_red().into()
+    }
+}
+
+/// Hover foreground for close buttons paired with [`close_hover_bg`].
+#[must_use]
+fn close_hover_text_color() -> AdaptiveColor {
+    if crate::theme::is_high_contrast() {
+        theme()
+            .color("destructive-foreground")
+            .unwrap_or_else(close_hover_fg)
+    } else {
+        close_hover_fg()
+    }
+}
+
+/// Renders a crisp SVG close (`×`) button whose hover tooltip opens at `placement`, automatically
+/// expanding hit slop to at least `24px` when `box_size < 24.0` and switching to AAA-calibrated
+/// destructive tokens in High-Contrast mode.
+pub fn close_x_button_placed(
     label: impl Into<SharedString>,
     box_size: f32,
     icon_size: f32,
     radius: f32,
+    placement: Placement,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let label = label.into();
     let hovered = signal(false);
-    button()
+    let slop = ((24.0 - box_size) * 0.5).max(0.0);
+    let mut btn = button()
         .accessibility_label(label.clone())
-        .tooltip(bar_tooltip(label))
+        .tooltip(placed_tooltip(label, placement))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press(on_press)
@@ -104,18 +143,43 @@ pub fn close_x_button(
         .h(px(box_size))
         .flex_shrink(0.0)
         .rounded(px(radius))
+        .border_curve(BorderCurve::Continuous)
         .items_center()
         .justify_center()
-        .hover(|s| s.bg(close_hover_red))
+        .hover(|s| s.bg(close_hover_bg))
         .active(|s| s.opacity(0.82))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(icon_view_tinted(Icon::Close, icon_size, move || {
             if hovered.get() {
-                close_hover_fg()
+                close_hover_text_color()
             } else {
                 theme().muted_foreground
             }
-        }))
+        }));
+    if slop > 0.0 {
+        btn = btn.hit_slop(EdgeInsets::all(px(slop)));
+    }
+    btn
+}
+
+/// Renders a crisp SVG close (`×`) button whose background turns red (`#E81123`) with a white
+/// glyph immediately on hover and displays a descriptive hover tooltip below the button.
+pub fn close_x_button(
+    label: impl Into<SharedString>,
+    box_size: f32,
+    icon_size: f32,
+    radius: f32,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    close_x_button_placed(
+        label,
+        box_size,
+        icon_size,
+        radius,
+        Placement::Bottom,
+        on_press,
+    )
 }
 
 /// Renders a labeled close/cancel button (e.g. `"Close"`, `"Cancel"`, `"Esc"`) whose background
@@ -140,12 +204,14 @@ pub fn close_action_button(
         .items_center()
         .justify_center()
         .rounded(move || theme().radius * 0.75)
-        .hover(|s| s.bg(close_hover_red))
+        .border_curve(BorderCurve::Continuous)
+        .hover(|s| s.bg(close_hover_bg))
         .active(|s| s.opacity(0.85))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(text(label).text_xs().text_color(move || {
             if hovered.get() {
-                close_hover_fg()
+                close_hover_text_color()
             } else {
                 theme().foreground
             }
@@ -153,7 +219,7 @@ pub fn close_action_button(
 }
 
 /// Draggable left/right vertical pane splitter (`Cursor::ColResize`) with touch-capture pointer
-/// dragging so rapid horizontal resizing stays smoothly locked across the entire window.
+/// dragging and keyboard ArrowLeft/ArrowRight adjustment (16px, or 48px with Shift).
 pub fn vertical_resize_handle(
     test_id: &'static str,
     tooltip_label: &'static str,
@@ -162,8 +228,18 @@ pub fn vertical_resize_handle(
 ) -> impl IntoElement {
     let hovered = signal(false);
     let dragging = signal(false);
+    let on_drag_start = Rc::new(on_drag_start);
+    let on_drag_delta_x = Rc::new(on_drag_delta_x);
+    let key_drag_start = Rc::clone(&on_drag_start);
+    let key_drag_delta = Rc::clone(&on_drag_delta_x);
+
     view()
         .test_id(test_id)
+        .label(tooltip_label)
+        .role(AccessibilityRole::Adjustable)
+        .accessibility_orientation(Some(Axis::Vertical))
+        .focusable(true)
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .tooltip(bar_tooltip(tooltip_label))
         .w(px(6.0))
         .flex_shrink(0.0)
@@ -181,6 +257,16 @@ pub fn vertical_resize_handle(
         })
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .on_key_down(move |e: &KeyEvent| {
+            let step = if e.modifiers.shift { 48.0 } else { 16.0 };
+            let delta = match e.key.as_str() {
+                "ArrowLeft" => -step,
+                "ArrowRight" => step,
+                _ => return,
+            };
+            key_drag_start();
+            key_drag_delta(delta);
+        })
         .claim_touches(TouchClaim::on_start().ask(|req: &ClaimRequest| req.claim()))
         .keep_touches(true)
         .on_responder_grant(move |_: &ResponderEvent| {
@@ -223,15 +309,19 @@ pub enum ButtonVariant {
     Secondary,
     /// Transparent ghost button with hover wash.
     Ghost,
+    /// Filled destructive action button (delete, discard, reset).
+    Danger,
 }
 
-/// Styled push button wrapping `nsh_base::button` with keyboard focus ring and press feedback.
-pub fn action_button(
+fn action_button_inner(
     label: impl IntoReactive<SharedString>,
+    tooltip_text: Option<SharedString>,
     variant: ButtonVariant,
+    disabled: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let base = button()
+    let mut base = button()
+        .disabled(disabled)
         .on_press(on_press)
         .cursor(Cursor::Pointer)
         .h(px(28.0))
@@ -243,6 +333,9 @@ pub fn action_button(
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .active(|s| s.opacity(0.85))
         .disabled_style(|s| s.opacity(0.45));
+    if let Some(tip) = tooltip_text {
+        base = base.tooltip(bar_tooltip(tip));
+    }
 
     match variant {
         ButtonVariant::Primary => base
@@ -268,7 +361,25 @@ pub fn action_button(
         ButtonVariant::Ghost => base
             .hover(|s| s.bg(move || theme().accent))
             .child(text(label).text_xs().text_color(move || theme().foreground)),
+        ButtonVariant::Danger => base
+            .bg(move || theme().destructive)
+            .hover(|s| s.opacity(0.90))
+            .child(
+                text(label)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(destructive_foreground),
+            ),
     }
+}
+
+/// Styled push button wrapping `nsh_base::button` with keyboard focus ring and press feedback.
+pub fn action_button(
+    label: impl IntoReactive<SharedString>,
+    variant: ButtonVariant,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    action_button_inner(label, None, variant, || false, on_press)
 }
 
 /// Styled push button with a descriptive hover tooltip.
@@ -278,45 +389,110 @@ pub fn action_button_with_tooltip(
     variant: ButtonVariant,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let base = button()
-        .tooltip(bar_tooltip(tooltip_text))
+    action_button_inner(
+        label,
+        Some(tooltip_text.into()),
+        variant,
+        || false,
+        on_press,
+    )
+}
+
+/// Styled push button whose interactive and disabled state follows `disabled`.
+pub fn action_button_disabled(
+    label: impl IntoReactive<SharedString>,
+    variant: ButtonVariant,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    action_button_inner(label, None, variant, disabled, on_press)
+}
+
+/// Styled push button with a descriptive hover tooltip and reactive `disabled` state.
+pub fn action_button_with_tooltip_disabled(
+    label: impl IntoReactive<SharedString>,
+    tooltip_text: impl Into<SharedString>,
+    variant: ButtonVariant,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    action_button_inner(
+        label,
+        Some(tooltip_text.into()),
+        variant,
+        disabled,
+        on_press,
+    )
+}
+
+/// Toggleable pill button that preserves high-contrast primary hover states when active
+/// (`primary` -> `primary.opacity(0.88)`, never dropping onto `accent`) and switches cleanly to
+/// `accent` hover when inactive.
+pub fn toggle_pill(
+    label: impl Into<SharedString>,
+    tooltip_text: impl Into<SharedString>,
+    is_active: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let label = label.into();
+    let tip = tooltip_text.into();
+    let hovered = signal(false);
+    button()
+        .accessibility_label(tip.clone())
+        .tooltip(bar_tooltip(tip))
+        .selected(is_active)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press(on_press)
         .cursor(Cursor::Pointer)
-        .h(px(28.0))
-        .px(px(11.0))
+        .min_h(px(24.0))
+        .px(px(8.0))
+        .py(px(3.0))
         .items_center()
         .justify_center()
-        .rounded(move || theme().radius * 0.75)
+        .rounded(move || theme().radius * 0.65)
         .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(move || {
+            if is_active() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if is_active() {
+                theme().primary
+            } else {
+                theme().secondary
+            }
+        })
+        .hover(move |s| {
+            s.bg(move || {
+                if is_active() {
+                    theme().primary.opacity(0.88)
+                } else {
+                    theme().accent
+                }
+            })
+        })
+        .active(|s| s.opacity(0.84))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .active(|s| s.opacity(0.85))
-        .disabled_style(|s| s.opacity(0.45));
-
-    match variant {
-        ButtonVariant::Primary => base
-            .bg(move || theme().primary)
-            .hover(|s| s.opacity(0.92))
-            .child(
-                text(label)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().primary_foreground),
-            ),
-        ButtonVariant::Secondary => base
-            .bg(move || theme().secondary)
-            .border_1()
-            .border_color(move || theme().border)
-            .hover(|s| s.bg(move || theme().accent))
-            .child(
-                text(label)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().secondary_foreground),
-            ),
-        ButtonVariant::Ghost => base
-            .hover(|s| s.bg(move || theme().accent))
-            .child(text(label).text_xs().text_color(move || theme().foreground)),
-    }
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if is_active() {
+                        theme().primary_foreground
+                    } else if hovered.get() {
+                        theme().accent_foreground
+                    } else {
+                        theme().secondary_foreground
+                    }
+                }),
+        )
 }
 
 /// Full-width, left-aligned sidebar list/action button for side panels and file lists.
@@ -370,6 +546,16 @@ pub fn sidebar_button(
                 .text_left()
                 .text_color(move || theme().foreground),
         ),
+        ButtonVariant::Danger => base
+            .bg(move || theme().destructive)
+            .hover(|s| s.opacity(0.90))
+            .child(
+                text(label)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_left()
+                    .text_color(destructive_foreground),
+            ),
     }
 }
 
@@ -382,6 +568,18 @@ pub fn rail_icon_button(
 ) -> impl IntoElement {
     let is_close = icon == Icon::Close;
     let hovered = signal(false);
+    let icon_child = if is_close {
+        icon_view_tinted(Icon::Close, 20.0, move || {
+            if hovered.get() {
+                close_hover_text_color()
+            } else {
+                theme().foreground
+            }
+        })
+        .into_element()
+    } else {
+        icon_view_sized(icon, || 20.0).into_element()
+    };
     button()
         .on_press(on_press)
         .accessibility_label(a11y_label)
@@ -396,23 +594,24 @@ pub fn rail_icon_button(
         .items_center()
         .justify_center()
         .rounded(move || theme().radius * 0.6)
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(AdaptiveColor::TRANSPARENT)
+        .selected_style(|s| {
+            s.bg(move || theme().primary.opacity(0.14))
+                .border_color(move || theme().primary.opacity(0.45))
+        })
         .hover(move |s| {
             if is_close {
-                s.bg(close_hover_red)
+                s.bg(close_hover_bg)
             } else {
                 s.bg(move || theme().sidebar_accent)
             }
         })
-        .selected_style(|s| s.bg(move || theme().sidebar_accent))
         .active(|s| s.opacity(0.82))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(icon_view_tinted(icon, 20.0, move || {
-            if is_close && hovered.get() {
-                close_hover_fg()
-            } else {
-                theme().foreground
-            }
-        }))
+        .child(icon_child)
 }
 
 /// Accessible icon-only button whose icon and hit-target box scale reactively with `icon_size_px`,
@@ -426,6 +625,21 @@ pub fn rail_icon_button_sized(
 ) -> impl IntoElement {
     let is_close = icon == Icon::Close;
     let hovered = signal(false);
+    let icon_child = if is_close {
+        svg(icon.data_uri("currentColor"))
+            .w(move || px(icon_size_px()))
+            .h(move || px(icon_size_px()))
+            .text_color(move || {
+                if hovered.get() {
+                    close_hover_text_color()
+                } else {
+                    theme().foreground
+                }
+            })
+            .into_element()
+    } else {
+        icon_view_sized(icon, icon_size_px).into_element()
+    };
     button()
         .on_press(on_press)
         .accessibility_label(a11y_label)
@@ -440,28 +654,24 @@ pub fn rail_icon_button_sized(
         .items_center()
         .justify_center()
         .rounded(move || theme().radius * 0.6)
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(AdaptiveColor::TRANSPARENT)
+        .selected_style(|s| {
+            s.bg(move || theme().primary.opacity(0.14))
+                .border_color(move || theme().primary.opacity(0.45))
+        })
         .hover(move |s| {
             if is_close {
-                s.bg(close_hover_red)
+                s.bg(close_hover_bg)
             } else {
                 s.bg(move || theme().sidebar_accent)
             }
         })
-        .selected_style(|s| s.bg(move || theme().sidebar_accent))
         .active(|s| s.opacity(0.82))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(
-            svg(icon.data_uri("currentColor"))
-                .w(move || px(icon_size_px()))
-                .h(move || px(icon_size_px()))
-                .text_color(move || {
-                    if is_close && hovered.get() {
-                        close_hover_fg()
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
+        .child(icon_child)
 }
 
 /// Compact normalized toolbar icon button for unified single-row strips (such as the top
@@ -476,6 +686,21 @@ pub fn compact_toolbar_icon_button(
     let clamped_icon = move || icon_size_px().clamp(14.0, 32.0);
     let is_close = icon == Icon::Close;
     let hovered = signal(false);
+    let icon_child = if is_close {
+        svg(icon.data_uri("currentColor"))
+            .w(move || px(clamped_icon()))
+            .h(move || px(clamped_icon()))
+            .text_color(move || {
+                if hovered.get() {
+                    close_hover_text_color()
+                } else {
+                    theme().foreground
+                }
+            })
+            .into_element()
+    } else {
+        icon_view_sized(icon, clamped_icon).into_element()
+    };
     button()
         .on_press(on_press)
         .accessibility_label(a11y_label)
@@ -490,28 +715,24 @@ pub fn compact_toolbar_icon_button(
         .items_center()
         .justify_center()
         .rounded(move || theme().radius * 0.55)
+        .border_curve(BorderCurve::Continuous)
+        .border_1()
+        .border_color(AdaptiveColor::TRANSPARENT)
+        .selected_style(|s| {
+            s.bg(move || theme().primary.opacity(0.14))
+                .border_color(move || theme().primary.opacity(0.45))
+        })
         .hover(move |s| {
             if is_close {
-                s.bg(close_hover_red)
+                s.bg(close_hover_bg)
             } else {
-                s.bg(move || theme().sidebar_accent)
+                s.bg(move || theme().accent)
             }
         })
-        .selected_style(|s| s.bg(move || theme().sidebar_accent))
         .active(|s| s.opacity(0.82))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(
-            svg(icon.data_uri("currentColor"))
-                .w(move || px(clamped_icon()))
-                .h(move || px(clamped_icon()))
-                .text_color(move || {
-                    if is_close && hovered.get() {
-                        close_hover_fg()
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
+        .child(icon_child)
 }
 
 /// Compact pill badge used for tab counts, workspace badges, and status bar metrics.
@@ -520,6 +741,7 @@ pub fn pill_badge(label: impl IntoReactive<SharedString>) -> impl IntoElement {
         .px(px(6.0))
         .py(px(2.0))
         .rounded(move || theme().radius * 0.5)
+        .border_curve(BorderCurve::Continuous)
         .bg(move || theme().muted)
         .child(
             text(label)
@@ -528,28 +750,45 @@ pub fn pill_badge(label: impl IntoReactive<SharedString>) -> impl IntoElement {
         )
 }
 
-/// Clickable status bar pill button with accessible label and hover wash.
+/// Clickable status bar pill button with accessible label, guaranteed 26px hit height, and
+/// contrast-locked hover foreground (`theme().accent_foreground` over `theme().accent`).
 pub fn status_pill(
     label: impl IntoReactive<SharedString>,
     a11y_label: &'static str,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let hovered = signal(false);
     button()
         .on_press(on_press)
         .accessibility_label(a11y_label)
         .tooltip(top_tooltip(a11y_label))
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .cursor(Cursor::Pointer)
+        .min_h(px(22.0))
+        .hit_slop(EdgeInsets {
+            top: px(2.0),
+            bottom: px(2.0),
+            left: px(0.0),
+            right: px(0.0),
+        })
         .px(px(6.0))
         .py(px(2.0))
+        .items_center()
+        .justify_center()
         .rounded(move || theme().radius * 0.5)
+        .border_curve(BorderCurve::Continuous)
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.85))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(
-            text(label)
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(text(label).text_xs().text_color(move || {
+            if hovered.get() {
+                theme().accent_foreground
+            } else {
+                theme().muted_foreground
+            }
+        }))
 }
 
 /// Keyboard shortcut hint keycap used in Quick Commands and menus.
@@ -558,6 +797,7 @@ pub fn keycap(keys: impl IntoReactive<SharedString>) -> impl IntoElement {
         .px(px(5.0))
         .py(px(1.0))
         .rounded(px(4.0))
+        .border_curve(BorderCurve::Continuous)
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().secondary)
@@ -579,14 +819,21 @@ pub fn search_input(
         .h(px(32.0))
         .px(px(8.0))
         .rounded(px(6.0))
+        .border_curve(BorderCurve::Continuous)
         .bg(move || theme().background)
         .border_1()
         .border_color(move || theme().input)
-        .focus_within(|s| s.border_color(move || theme().primary))
+        .focus_within(|s| {
+            s.border_color(move || theme().primary)
+                .outline(px(2.0))
+                .outline_color(move || theme().ring)
+        })
         .flex_row()
         .items_center()
         .child(
             input()
+                .label(placeholder)
+                .role(AccessibilityRole::Search)
                 .value(move || value.get())
                 .on_change(move |next: &str| value.set(next.to_owned()))
                 .on_submit(on_submit)
@@ -611,6 +858,8 @@ pub fn search_input_with_focus(
     on_submit: impl Fn(&str) + 'static,
 ) -> impl IntoElement {
     input()
+        .label(placeholder)
+        .role(AccessibilityRole::Search)
         .value(move || value.get())
         .on_change(move |next: &str| value.set(next.to_owned()))
         .on_submit(on_submit)
@@ -623,6 +872,7 @@ pub fn search_input_with_focus(
         .px(px(12.0))
         .text_sm()
         .text_color(move || theme().foreground)
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
 }
 
 /// VS Code-inspired search input with a leading magnifying-glass icon, focus-within primary ring,
@@ -642,7 +892,11 @@ pub fn search_input_with_clear(
         .bg(move || theme().background)
         .border_1()
         .border_color(move || theme().input)
-        .focus_within(|s| s.border_color(move || theme().primary))
+        .focus_within(|s| {
+            s.border_color(move || theme().primary)
+                .outline(px(2.0))
+                .outline_color(move || theme().ring)
+        })
         .flex_row()
         .items_center()
         .child(icon_view_tinted(Icon::Search, 13.0, move || {
@@ -650,6 +904,8 @@ pub fn search_input_with_clear(
         }))
         .child(
             input()
+                .label(placeholder)
+                .role(AccessibilityRole::Search)
                 .value(move || value.get())
                 .on_change(move |next: &str| value.set(next.to_owned()))
                 .on_submit(on_submit)
@@ -676,8 +932,9 @@ pub fn search_input_with_clear(
 /// Native spring-animated desktop pill switch modeled on `nsh-src/examples/gallery-rs` `Toggle`.
 ///
 /// Slides a crisp circular thumb across the track using [`SWITCH_SPRING`] (snapping immediately
-/// when `reduce_motion()` is active), preserves full keyboard & screen-reader semantics via
-/// `nsh_base::button` + `selected`, and supports an optional `test_id`.
+/// when `reduce_motion()` is active), exposes native `AccessibilityRole::Switch` + `Checked`
+/// semantics, expands hit height to `26px`, and preserves >= 3.0:1 WCAG 1.4.11 contrast in both
+/// checked and unchecked states.
 pub fn toggle_switch(
     test_id: Option<&'static str>,
     a11y_label: &'static str,
@@ -698,11 +955,25 @@ pub fn toggle_switch(
         }
     });
 
-    let mut switch_btn = button()
-        .accessibility_label(a11y_label)
-        .selected(move || checked.get())
+    let mut switch_btn = view()
+        .label(a11y_label)
+        .role(AccessibilityRole::Switch)
+        .accessibility_state(move || AccessibilityState {
+            checked: Some(if checked.get() {
+                Checked::True
+            } else {
+                Checked::False
+            }),
+            ..AccessibilityState::default()
+        })
+        .hit_slop(EdgeInsets {
+            top: px(2.0),
+            bottom: px(2.0),
+            left: px(0.0),
+            right: px(0.0),
+        })
         .cursor(Cursor::Pointer)
-        .on_press(on_press)
+        .on_press(move |_: &()| on_press())
         .w(px(SWITCH_WIDTH_PX))
         .h(px(SWITCH_HEIGHT_PX))
         .p(px(2.0))
@@ -717,7 +988,7 @@ pub fn toggle_switch(
             if checked.get() {
                 theme().primary
             } else {
-                theme().border
+                theme().input
             }
         })
         .bg(move || {
@@ -729,6 +1000,7 @@ pub fn toggle_switch(
         })
         .hover(|s| s.opacity(0.9))
         .active(|s| s.opacity(0.8))
+        .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             view()
@@ -739,18 +1011,9 @@ pub fn toggle_switch(
                     if checked.get() {
                         theme().primary_foreground
                     } else {
-                        theme().background
+                        theme().muted_foreground
                     }
                 })
-                .border_1()
-                .border_color(move || {
-                    if checked.get() {
-                        AdaptiveColor::TRANSPARENT
-                    } else {
-                        theme().border
-                    }
-                })
-                .shadow_sm()
                 .bind_translate_x(&thumb_pos.interpolate(&[0.0, 1.0], &[0.0, SWITCH_TRAVEL_PX])),
         );
     if let Some(id) = test_id {
@@ -774,14 +1037,14 @@ pub fn left_accent_bar(
         .opacity(move || if active() { 1.0_f32 } else { 0.0_f32 })
 }
 
-/// Elevated grouped surface card (`theme().card`, continuous 10px corners, crisp 1px border)
-/// providing clean visual hierarchy for Settings groups and sidebar panel sections.
+/// Elevated grouped surface card (`theme().card`, theme-derived continuous corners, crisp 1px
+/// border) providing clean visual hierarchy for Settings groups and sidebar panel sections.
 #[must_use]
 pub fn surface_card() -> View {
     view()
         .w_full()
         .flex_col()
-        .rounded(px(10.0))
+        .rounded(move || px((theme().radius.0 * 1.5).clamp(0.0, 14.0)))
         .border_curve(BorderCurve::Continuous)
         .bg(move || theme().card)
         .border_1()

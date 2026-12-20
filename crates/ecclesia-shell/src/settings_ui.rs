@@ -189,6 +189,8 @@ struct SettingRow {
     dynamic_hint: Option<AnyElement>,
     /// When `true`, renders the control full-width beneath the label+hint instead of side-by-side.
     stacked: bool,
+    /// Optional parent boolean flag; when `false`, visually dims this dependent row.
+    enabled_by: Option<Signal<bool>>,
     control: AnyElement,
 }
 
@@ -205,6 +207,7 @@ impl SettingRow {
             keywords,
             dynamic_hint: None,
             stacked: false,
+            enabled_by: None,
             control: control.into_element(),
         }
     }
@@ -216,6 +219,11 @@ impl SettingRow {
 
     fn stacked(mut self) -> Self {
         self.stacked = true;
+        self
+    }
+
+    fn enabled_by(mut self, flag: Signal<bool>) -> Self {
+        self.enabled_by = Some(flag);
         self
     }
 
@@ -576,6 +584,8 @@ fn number_unit_field(
 
     let dec_a11y = format!("Decrease {label}");
     let inc_a11y = format!("Increase {label}");
+    let at_min = move || read_val() <= min + 1e-6;
+    let at_max = move || read_val() >= max - 1e-6;
 
     view()
         .flex_row()
@@ -596,6 +606,7 @@ fn number_unit_field(
             button()
                 .test_id(dec_test_id)
                 .accessibility_label(dec_a11y)
+                .disabled(at_min)
                 .cursor(Cursor::Pointer)
                 .on_press(move || step_by(-step))
                 .w(px(24.0))
@@ -607,7 +618,8 @@ fn number_unit_field(
                 .border_r_color(move || theme().border)
                 .hover(|s| s.bg(move || theme().accent))
                 .active(|s| s.opacity(0.75))
-                .focus_visible(|s| s.bg(move || theme().accent))
+                .disabled_style(|s| s.opacity(0.38))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .child(
                     text("−")
                         .text_size(px(13.0))
@@ -640,6 +652,7 @@ fn number_unit_field(
             button()
                 .test_id(inc_test_id)
                 .accessibility_label(inc_a11y)
+                .disabled(at_max)
                 .cursor(Cursor::Pointer)
                 .on_press(move || step_by(step))
                 .w(px(24.0))
@@ -651,7 +664,8 @@ fn number_unit_field(
                 .border_l_color(move || theme().border)
                 .hover(|s| s.bg(move || theme().accent))
                 .active(|s| s.opacity(0.75))
-                .focus_visible(|s| s.bg(move || theme().accent))
+                .disabled_style(|s| s.opacity(0.38))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .child(
                     text("+")
                         .text_size(px(13.0))
@@ -679,9 +693,12 @@ fn segment_item(
     chosen: impl Fn() -> bool + Copy + 'static,
     choose: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let hovered = signal(false);
     let mut btn = toggle()
         .pressed(chosen)
         .accessibility_label(label)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_change(move |_: &bool| choose())
         .cursor(Cursor::Pointer)
         .h(px(28.0))
@@ -690,10 +707,23 @@ fn segment_item(
         .items_center()
         .justify_center()
         .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
-        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .hover(move |s| {
+            s.bg(move || {
+                if chosen() {
+                    theme().background
+                } else {
+                    theme().accent
+                }
+            })
+        })
+        .active(|s| s.opacity(0.84))
+        .disabled_style(|s| s.opacity(0.45))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(text(label).text_size(px(13.0)).text_color(move || {
             if chosen() {
                 theme().popover_foreground
+            } else if hovered.get() {
+                theme().accent_foreground
             } else {
                 theme().muted_foreground
             }
@@ -723,8 +753,8 @@ fn settings_action_btn(
         .border_color(move || theme().border)
         .bg(move || theme().background)
         .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.opacity(0.82))
-        .focus_visible(|s| s.border_color(move || theme().ring))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
                 .text_size(px(13.0))
@@ -750,8 +780,8 @@ fn settings_primary_btn(label: &'static str, on_press: impl Fn() + 'static) -> i
         .justify_center()
         .bg(move || theme().primary)
         .hover(|s| s.opacity(0.9))
-        .active(|s| s.opacity(0.8))
-        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
                 .text_size(px(13.0))
@@ -868,6 +898,12 @@ fn render_setting_row(divider: RowDivider, item: SettingRow) -> View {
             .child(view().flex_shrink_0().child(item.control))
     };
 
+    let base = if let Some(flag) = item.enabled_by {
+        base.opacity(move || if flag.get() { 1.0_f32 } else { 0.48_f32 })
+    } else {
+        base
+    };
+
     match divider {
         RowDivider::First => base,
         RowDivider::Divided => base.border_t_1().border_t_color(move || theme().border),
@@ -974,30 +1010,39 @@ fn sidebar_row(
     section: SettingsCategory,
     active_section: Signal<SettingsCategory>,
     search_query: Signal<String>,
-) -> View {
+    confirming_reset: Signal<bool>,
+) -> impl IntoElement {
     let active =
         move || search_query.with(|q| q.trim().is_empty()) && active_section.get() == section;
-    view()
+    button()
         .test_id(section.sidebar_test_id())
+        .accessibility_label(format!("Settings Category: {}", section.label()))
+        .selected(active)
+        .cursor(Cursor::Pointer)
+        .on_press(move || {
+            confirming_reset.set(false);
+            active_section.set(section);
+            search_query.set(String::new());
+        })
+        .w_full()
         .h(px(SIDEBAR_ROW_HEIGHT))
         .flex_row()
         .items_center()
         .gap(px(10.0))
         .px(px(8.0))
         .rounded(px(8.0))
-        .cursor_pointer()
-        .role(AccessibilityRole::Button)
-        .label(format!("Settings Category: {}", section.label()))
-        .accessibility_state(move || AccessibilityState {
-            selected: active(),
-            ..AccessibilityState::default()
-        })
         .style_when(active, |s| s.bg(move || theme().accent))
-        .hover(|s| s.bg(move || theme().sidebar_accent))
-        .on_press(move || {
-            active_section.set(section);
-            search_query.set(String::new());
+        .hover(move |s| {
+            s.bg(move || {
+                if active() {
+                    theme().accent
+                } else {
+                    theme().sidebar_accent
+                }
+            })
         })
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(icon_view_tinted(section.icon(), 16.0, move || {
             if active() {
                 theme().foreground
@@ -1008,6 +1053,7 @@ fn sidebar_row(
         .child(
             text(section.label())
                 .flex_1()
+                .text_left()
                 .number_of_lines(1u32)
                 .text_size(px(13.5))
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
@@ -1029,13 +1075,19 @@ fn settings_sidebar(
     on_open_settings_file: impl Fn() + Copy + 'static,
     on_reset_all_defaults: impl Fn() + Copy + 'static,
 ) -> View {
+    let confirming_reset = signal(false);
     let mut nav_list = view()
         .gap(px(2.0))
         .px(px(10.0))
         .py(px(4.0))
         .child(sidebar_group_label("General"));
     for section in SettingsCategory::GENERAL {
-        nav_list = nav_list.child(sidebar_row(section, active_section, search_query));
+        nav_list = nav_list.child(sidebar_row(
+            section,
+            active_section,
+            search_query,
+            confirming_reset,
+        ));
     }
     nav_list = nav_list
         .child(
@@ -1047,7 +1099,12 @@ fn settings_sidebar(
         )
         .child(sidebar_group_label("Advanced"));
     for section in SettingsCategory::ADVANCED {
-        nav_list = nav_list.child(sidebar_row(section, active_section, search_query));
+        nav_list = nav_list.child(sidebar_row(
+            section,
+            active_section,
+            search_query,
+            confirming_reset,
+        ));
     }
 
     let header = view()
@@ -1089,7 +1146,8 @@ fn settings_sidebar(
                 .border_color(move || theme().border)
                 .bg(move || theme().background)
                 .hover(|s| s.bg(move || theme().sidebar_accent))
-                .focus_visible(|s| s.border_color(move || theme().ring))
+                .active(|s| s.opacity(0.84))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .child(
                     text("Open settings.json")
                         .text_size(px(12.5))
@@ -1097,27 +1155,99 @@ fn settings_sidebar(
                         .text_color(move || theme().sidebar_foreground),
                 ),
         )
-        .child(
-            button()
-                .test_id("settings-reset-defaults-btn")
-                .accessibility_label("Reset All Defaults")
-                .cursor(Cursor::Pointer)
-                .on_press(on_reset_all_defaults)
-                .w_full()
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(CONTROL_RADIUS))
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(move || theme().sidebar_accent))
-                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                .child(
-                    text("Reset All Defaults")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().muted_foreground),
-                ),
-        );
+        .child(when(
+            move || !confirming_reset.get(),
+            move || {
+                button()
+                    .test_id("settings-reset-defaults-btn")
+                    .accessibility_label("Reset All Defaults")
+                    .cursor(Cursor::Pointer)
+                    .on_press(move || confirming_reset.set(true))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(move || theme().sidebar_accent))
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                    .child(
+                        text("Reset All Defaults")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                    )
+            },
+        ))
+        .child(when(
+            move || confirming_reset.get(),
+            move || {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        button()
+                            .test_id("settings-reset-defaults-confirm-btn")
+                            .accessibility_label("Confirm Reset All Defaults")
+                            .cursor(Cursor::Pointer)
+                            .on_press(move || {
+                                confirming_reset.set(false);
+                                on_reset_all_defaults();
+                            })
+                            .flex_1()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(CONTROL_RADIUS))
+                            .items_center()
+                            .justify_center()
+                            .bg(move || theme().destructive)
+                            .hover(|s| s.opacity(0.90))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
+                            .child(
+                                text("Confirm Reset?")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || {
+                                        let t = theme();
+                                        t.color("destructive-foreground")
+                                            .unwrap_or(t.primary_foreground)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .test_id("settings-reset-defaults-cancel-btn")
+                            .accessibility_label("Cancel Reset")
+                            .cursor(Cursor::Pointer)
+                            .on_press(move || confirming_reset.set(false))
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(CONTROL_RADIUS))
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().background)
+                            .hover(|s| s.bg(move || theme().sidebar_accent))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
+                            .child(
+                                text("Cancel")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().sidebar_foreground),
+                            ),
+                    )
+            },
+        ));
 
     view()
         .test_id("settings-sidebar")
@@ -1198,7 +1328,8 @@ fn theme_family_picker(
         .border_color(move || theme().border)
         .bg(move || theme().background)
         .hover(|s| s.bg(move || theme().accent))
-        .focus_visible(|s| s.border_color(move || theme().ring))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(dynamic(move || {
             let fam = FAMILIES[family_idx.get() % FAMILIES.len()];
             view()
@@ -1266,7 +1397,10 @@ fn theme_family_picker(
                                     }
                                 })
                                 .hover(|s| s.bg(move || theme().accent))
-                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .child(
                                     view()
                                         .flex_row()
@@ -1335,7 +1469,8 @@ fn preview_bg_dropdown(
         .border_color(move || theme().border)
         .bg(move || theme().background)
         .hover(|s| s.bg(move || theme().accent))
-        .focus_visible(|s| s.border_color(move || theme().ring))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(dynamic(move || {
             let cur = preview_bg_theme.get();
             let pal = cur.palette();
@@ -1424,6 +1559,10 @@ fn preview_bg_dropdown(
                                     }
                                 })
                                 .hover(|s| s.bg(move || theme().accent))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .child(
                                     view()
                                         .flex_row()
@@ -1497,7 +1636,8 @@ fn app_icon_picker(
         .test_id("setting-app-icon-trigger")
         .accessibility_label("Application Icon")
         .cursor(Cursor::Pointer)
-        .w(px(330.0))
+        .min_w(px(200.0))
+        .max_w(px(280.0))
         .h(px(38.0))
         .px_2p5()
         .flex_row()
@@ -1509,7 +1649,8 @@ fn app_icon_picker(
         .border_color(move || theme().border)
         .bg(move || theme().background)
         .hover(|s| s.bg(move || theme().accent))
-        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             view()
                 .flex_row()
@@ -1588,7 +1729,10 @@ fn app_icon_picker(
                                 }
                             })
                             .hover(|s| s.bg(move || theme().accent))
-                            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(
                                 view()
                                     .flex_row()
@@ -1634,7 +1778,7 @@ fn app_icon_picker(
                 });
 
             view()
-                .w(px(330.0))
+                .w(px(280.0))
                 .p(px(4.0))
                 .rounded(px(CONTROL_RADIUS))
                 .border_1()
@@ -1663,7 +1807,7 @@ fn rail_icon_pack_picker(
 
     RailIconPack::ALL
         .into_iter()
-        .fold(view().w(px(330.0)).gap(px(6.0)), |col, pack| {
+        .fold(view().w_full().gap(px(6.0)), |col, pack| {
             let selected = move || rail_icon_pack.get() == pack;
             let preview_strip = PREVIEW_ICONS.into_iter().fold(
                 view()
@@ -1713,7 +1857,8 @@ fn rail_icon_pack_picker(
                         }
                     })
                     .hover(|s| s.bg(move || theme().accent))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(
                         view()
                             .flex_row()
@@ -1768,7 +1913,7 @@ fn chrome_icon_style_picker(
 
     ChromeIconStyle::ALL
         .into_iter()
-        .fold(view().w(px(330.0)).gap(px(6.0)), |col, style| {
+        .fold(view().w_full().gap(px(6.0)), |col, style| {
             let selected = move || chrome_icon_style.get() == style;
             let preview_strip = PREVIEW_ICONS.into_iter().fold(
                 view()
@@ -1817,7 +1962,8 @@ fn chrome_icon_style_picker(
                         }
                     })
                     .hover(|s| s.bg(move || theme().accent))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(
                         view()
                             .flex_row()
@@ -1982,7 +2128,8 @@ fn appearance_cards(
                 family_idx,
                 on_select_rail_pack,
             ),
-        ),
+        )
+        .stacked(),
         SettingRow::new(
             "Toolbar & Chrome Icons",
             "Switch all 42 toolbar, Explorer, panel, and Typst Studio icons between Acrobat 2026 Model and Monochrome",
@@ -1993,7 +2140,8 @@ fn appearance_cards(
                 family_idx,
                 on_select_chrome_icon_style,
             ),
-        ),
+        )
+        .stacked(),
         SettingRow::new(
             "Toolbar, Sidebar & Math Icons Size",
             "Enter an exact pixel size (12 to 36 px, default 20 px) for toolbar, left rail, and preview bar icons",
@@ -2173,7 +2321,8 @@ fn editor_font_family_picker(
         .border_color(move || theme().border)
         .bg(move || theme().background)
         .hover(|s| s.bg(move || theme().accent))
-        .focus_visible(|s| s.border_color(move || theme().ring))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(move || {
                 font_family_sig.with(|f| {
@@ -2242,6 +2391,10 @@ fn editor_font_family_picker(
                                     }
                                 })
                                 .hover(|s| s.bg(move || theme().accent))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .child(
                                     text(fam)
                                         .flex_1()
@@ -2295,8 +2448,14 @@ fn editor_font_family_picker(
                                 .rounded(px(CONTROL_RADIUS))
                                 .border_1()
                                 .border_color(move || theme().input)
+                                .focus(|s| s.border_color(move || theme().ring))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .bg(move || theme().background)
                                 .placeholder("Custom font + Enter...")
+                                .placeholder_color(|| color(theme().muted_foreground))
+                                .caret_color(|| color(theme().primary))
                                 .label("Custom Editor Font Family")
                                 .text_size(px(12.5))
                                 .text_color(move || theme().foreground)
@@ -2313,6 +2472,7 @@ fn editor_font_family_picker(
 
 fn editor_cards(
     ed: EditorPreferencesSettings,
+    dark_mode: Signal<bool>,
     query: Option<&str>,
     on_set_font_family: impl Fn(String) + Copy + 'static,
     on_set_font_size: impl Fn(f32) + Copy + 'static,
@@ -2347,30 +2507,38 @@ fn editor_cards(
     let current_line_seg = CurrentLineStyle::ALL
         .into_iter()
         .fold(segmented(), |bar, style| {
-            let (fill, border) = match style {
+            let (light_fill, light_border, dark_fill, dark_border) = match style {
                 CurrentLineStyle::AccentBand => (
-                    rgb_swatch_to_hsla([214, 228, 255]),
-                    rgb_swatch_to_hsla([37, 99, 235]),
+                    [214, 228, 255],
+                    [37, 99, 235],
+                    [30, 58, 110],
+                    [96, 165, 250],
                 ),
-                CurrentLineStyle::WarmAmber => (
-                    rgb_swatch_to_hsla([255, 245, 204]),
-                    rgb_swatch_to_hsla([217, 119, 6]),
-                ),
+                CurrentLineStyle::WarmAmber => {
+                    ([255, 245, 204], [217, 119, 6], [78, 52, 16], [251, 191, 36])
+                }
                 CurrentLineStyle::NeutralFramed => (
-                    rgb_swatch_to_hsla([209, 207, 217]),
-                    rgb_swatch_to_hsla([156, 155, 163]),
+                    [209, 207, 217],
+                    [156, 155, 163],
+                    [55, 58, 68],
+                    [148, 163, 184],
                 ),
                 CurrentLineStyle::Off => (
-                    rgb_swatch_to_hsla([241, 245, 249]),
-                    rgb_swatch_to_hsla([148, 163, 184]),
+                    [241, 245, 249],
+                    [148, 163, 184],
+                    [30, 34, 42],
+                    [100, 116, 139],
                 ),
             };
             let chosen = move || cur_style.get() == style;
+            let hovered = signal(false);
             bar.child(
                 toggle()
                     .test_id(style.test_id())
                     .pressed(chosen)
                     .accessibility_label(format!("Current Line Highlight: {}", style.label()))
+                    .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                    .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                     .on_change(move |_: &bool| {
                         cur_style.set(style);
                         on_editor_change();
@@ -2383,19 +2551,43 @@ fn editor_cards(
                     .gap(px(6.0))
                     .rounded(px(CONTROL_RADIUS))
                     .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
-                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .hover(move |s| {
+                        s.bg(move || {
+                            if chosen() {
+                                theme().background
+                            } else {
+                                theme().accent
+                            }
+                        })
+                    })
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(
                         view()
                             .w(px(11.0))
                             .h(px(11.0))
                             .rounded(px(3.0))
-                            .bg(fill)
+                            .bg(move || {
+                                rgb_swatch_to_hsla(if dark_mode.get() {
+                                    dark_fill
+                                } else {
+                                    light_fill
+                                })
+                            })
                             .border(px(1.5))
-                            .border_color(border),
+                            .border_color(move || {
+                                rgb_swatch_to_hsla(if dark_mode.get() {
+                                    dark_border
+                                } else {
+                                    light_border
+                                })
+                            }),
                     )
                     .child(text(style.label()).text_size(px(12.5)).text_color(move || {
                         if chosen() {
                             theme().popover_foreground
+                        } else if hovered.get() {
+                            theme().accent_foreground
                         } else {
                             theme().muted_foreground
                         }
@@ -2489,7 +2681,8 @@ fn editor_cards(
                     on_editor_change();
                 },
             ),
-        ),
+        )
+        .enabled_by(ed.scroll_beyond_last_line),
         bool_row(
             None,
             "Render Whitespace Characters",
@@ -2647,6 +2840,16 @@ fn typst_experience_cards(
             ))
         });
 
+    let initial_active_conceal_mode = {
+        let cur = exp.math_conceal_mode.get_untracked();
+        if cur.trim().is_empty() || cur.trim().eq_ignore_ascii_case("off") {
+            "medium".to_owned()
+        } else {
+            cur
+        }
+    };
+    let last_active_conceal_mode = signal(initial_active_conceal_mode);
+
     let conceal_tier_seg = [
         ("off", "Off"),
         ("basic", "Basic"),
@@ -2659,16 +2862,54 @@ fn typst_experience_cards(
             label,
             None,
             move || {
-                exp.math_conceal_mode
-                    .with(|m| m.trim().eq_ignore_ascii_case(mode))
+                if !exp.math_conceal_enabled.get() {
+                    mode == "off"
+                } else {
+                    exp.math_conceal_mode
+                        .with(|m| m.trim().eq_ignore_ascii_case(mode))
+                }
             },
             move || {
+                if mode != "off" {
+                    last_active_conceal_mode.set(mode.to_owned());
+                }
                 exp.math_conceal_mode.set(mode.to_owned());
                 exp.math_conceal_enabled.set(mode != "off");
                 on_change();
             },
         ))
     });
+
+    let conceal_switch = toggle_switch(
+        None,
+        "Inline Math Concealing",
+        exp.math_conceal_enabled,
+        move || {
+            let next_enabled = !exp.math_conceal_enabled.get_untracked();
+            exp.math_conceal_enabled.set(next_enabled);
+            if next_enabled {
+                let cur = exp.math_conceal_mode.get_untracked();
+                if cur.trim().is_empty() || cur.trim().eq_ignore_ascii_case("off") {
+                    let restored = last_active_conceal_mode.get_untracked();
+                    let restored = if restored.trim().is_empty()
+                        || restored.trim().eq_ignore_ascii_case("off")
+                    {
+                        "medium".to_owned()
+                    } else {
+                        restored
+                    };
+                    exp.math_conceal_mode.set(restored);
+                }
+            } else {
+                let cur = exp.math_conceal_mode.get_untracked();
+                if !cur.trim().is_empty() && !cur.trim().eq_ignore_ascii_case("off") {
+                    last_active_conceal_mode.set(cur);
+                }
+                exp.math_conceal_mode.set("off".to_owned());
+            }
+            on_change();
+        },
+    );
 
     let motion_rows = vec![
         bool_row(
@@ -2696,21 +2937,20 @@ fn typst_experience_cards(
             on_change,
         ),
         SettingRow::new(
-            "Cursor Trail Style (mini.animate)",
+            "Cursor Trail Style",
             "Choose between Comet, Path Line, and Glow Pulse caret trail renderers",
             "cursor trail style mini animate comet path line glow pulse",
             cursor_style_seg,
-        ),
+        )
+        .enabled_by(exp.mini_animate_enabled),
     ];
 
     let authoring_rows = vec![
-        bool_row(
-            None,
+        SettingRow::new(
             "Inline Math Concealing",
             "Render Typst $...$ symbols, scripts, and accents inline (reveals on caret line)",
             "inline math conceal symbols scripts",
-            exp.math_conceal_enabled,
-            on_change,
+            conceal_switch,
         ),
         SettingRow::new(
             "Math Conceal Complexity Tier",
@@ -2895,10 +3135,12 @@ fn startup_privacy_cards(
                         .border_1()
                         .border_color(move || theme().input)
                         .focus(|s| s.border_color(move || theme().ring))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                         .bg(move || theme().background)
                         .placeholder(
                             "Enter folder path (e.g. ~/Documents/Ecclesia) and press Enter...",
                         )
+                        .placeholder_color(|| color(theme().muted_foreground))
                         .label("Scratch / Home Directory")
                         .text_size(px(13.0))
                         .text_color(move || theme().foreground)
@@ -3020,10 +3262,12 @@ fn toolchain_cards(
                         .border_1()
                         .border_color(move || theme().input)
                         .focus(|s| s.border_color(move || theme().ring))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                         .bg(move || theme().background)
                         .placeholder(
                             r"Auto-detect PATH, or paste e.g. C:\Program Files\typst\typst.exe",
                         )
+                        .placeholder_color(|| color(theme().muted_foreground))
                         .label("System Typst Binary Path")
                         .text_size(px(13.0))
                         .text_color(move || theme().foreground)
@@ -3074,10 +3318,12 @@ fn toolchain_cards(
                         .border_1()
                         .border_color(move || theme().input)
                         .focus(|s| s.border_color(move || theme().ring))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                         .bg(move || theme().background)
                         .placeholder(
                             r"Auto-detect PATH, or paste e.g. C:\Program Files\tinymist\tinymist.exe",
                         )
+                        .placeholder_color(|| color(theme().muted_foreground))
                         .label("System Tinymist Binary Path")
                         .text_size(px(13.0))
                         .text_color(move || theme().foreground)
@@ -3210,6 +3456,7 @@ pub(crate) fn settings_window_body_view(
             ),
             SettingsCategory::Editor => editor_cards(
                 state.editor,
+                state.dark_mode,
                 query,
                 on_set_font_family,
                 on_set_font_size,

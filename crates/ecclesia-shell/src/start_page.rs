@@ -9,10 +9,10 @@
 
 use ecclesia_ui::app_icons::AppIconStyle;
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button, action_button_with_tooltip, bar_tooltip, keycap, left_accent_bar,
-    pill_badge, surface_card,
+    ButtonVariant, action_button, action_button_with_tooltip, bar_tooltip, keycap, pill_badge,
+    surface_card,
 };
-use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized};
+use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized, icon_view_tinted};
 use nsh_base::{button, theme};
 use nsh_core::EllipsizeMode;
 use nsh_core::element::{AdaptiveColor, BorderCurve};
@@ -161,9 +161,10 @@ pub(crate) fn start_page_view(
                                 .w_full()
                                 .min_w(px(0.0))
                                 .flex_row()
+                                .flex_wrap()
                                 .items_start()
                                 .gap(px(18.0))
-                                .child(view().flex_1().min_w(px(0.0)).flex_col().child(
+                                .child(view().flex_1().min_w(px(280.0)).flex_col().child(
                                     quick_actions_card(
                                         icon_size_px,
                                         font_size_px,
@@ -174,7 +175,7 @@ pub(crate) fn start_page_view(
                                 .child(
                                     view()
                                         .flex_1()
-                                        .min_w(px(0.0))
+                                        .min_w(px(280.0))
                                         .flex_col()
                                         .gap(px(16.0))
                                         .child(workspaces_card(
@@ -211,26 +212,20 @@ fn hero_header_card(
         .test_id("start-page-hero")
         .rounded(px(14.0))
         .shadow_sm()
-        // Subtle top accent stripe clipped seamlessly to the card's continuous radius
-        .child(
-            view()
-                .w_full()
-                .h(px(3.0))
-                .bg(move || theme().primary.opacity(0.85)),
-        )
         .child(
             view()
                 .w_full()
                 .min_w(px(0.0))
                 .p(px(22.0))
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(18.0))
                 // Left cluster: 56x56 icon + identity stack + live stat pills
                 .child(
                     view()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(260.0))
                         .flex_row()
                         .items_center()
                         .gap(px(16.0))
@@ -317,6 +312,7 @@ fn hero_header_card(
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
                         .flex_shrink(0.0)
@@ -356,7 +352,7 @@ fn quick_actions_card(
                 .min_w(px(0.0))
                 .min_h(px(42.0))
                 .px(px(16.0))
-                .py(px(11.0))
+                .py(px(10.0))
                 .bg(move || theme().sidebar)
                 .border_b_1()
                 .border_color(move || theme().border)
@@ -368,7 +364,7 @@ fn quick_actions_card(
                         .flex_shrink(0.0)
                         .items_center()
                         .justify_center()
-                        .child(icon_view(Icon::Zap, 18.0)),
+                        .child(icon_view(Icon::Zap, 16.0)),
                 )
                 .child(
                     text("START & QUICK ACTIONS")
@@ -573,6 +569,7 @@ fn workspaces_card(
     on_command: impl Fn(CommandId) + Copy + 'static,
     on_close_home: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let new_ws_hovered = signal(false);
     surface_card()
         .test_id("start-page-workspaces")
         .child(
@@ -581,7 +578,7 @@ fn workspaces_card(
                 .min_w(px(0.0))
                 .min_h(px(42.0))
                 .px(px(16.0))
-                .py(px(9.0))
+                .py(px(10.0))
                 .bg(move || theme().sidebar)
                 .border_b_1()
                 .border_color(move || theme().border)
@@ -597,7 +594,7 @@ fn workspaces_card(
                 )
                 .child(
                     text("ECCLESIA WORKSPACES")
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::BOLD)
                         .letter_spacing(px(0.6))
                         .text_color(move || theme().foreground)
@@ -613,12 +610,16 @@ fn workspaces_card(
                 .child(
                     button()
                         .on_press(move || on_command(CommandId::NewWorkspace))
+                        .on_mouse_enter(move |_: &MouseEvent| new_ws_hovered.set(true))
+                        .on_mouse_leave(move |_: &MouseEvent| new_ws_hovered.set(false))
                         .accessibility_label("Create New Workspace")
                         .tooltip(bar_tooltip("Create a new isolated Workspace"))
                         .cursor(Cursor::Pointer)
                         .h(px(24.0))
                         .px(px(9.0))
                         .flex_shrink(0.0)
+                        .flex_row()
+                        .gap(px(5.0))
                         .rounded(px(6.0))
                         .border_curve(BorderCurve::Continuous)
                         .bg(move || theme().secondary)
@@ -629,11 +630,24 @@ fn workspaces_card(
                         .hover(|s| s.bg(move || theme().accent))
                         .active(|s| s.opacity(0.84))
                         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon_view_tinted(Icon::Plus, 12.0, move || {
+                            if new_ws_hovered.get() {
+                                theme().accent_foreground
+                            } else {
+                                theme().secondary_foreground
+                            }
+                        }))
                         .child(
-                            text("+ New Workspace")
+                            text("New Workspace")
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().secondary_foreground),
+                                .text_color(move || {
+                                    if new_ws_hovered.get() {
+                                        theme().accent_foreground
+                                    } else {
+                                        theme().secondary_foreground
+                                    }
+                                }),
                         ),
                 ),
         )
@@ -643,7 +657,7 @@ fn workspaces_card(
                 .min_w(px(0.0))
                 .p(px(10.0))
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(4.0))
                 .child(each(
                     move || wb.with(|s| s.workspaces.clone()),
                     |ws| ws.id,
@@ -655,6 +669,10 @@ fn workspaces_card(
                         let title_tid = format!("start-page-ws-title-{}", ws_id.0);
                         button()
                             .test_id(row_tid.as_str())
+                            .accessibility_label(move || {
+                                Some(SharedString::from(ws_sig.get().name))
+                            })
+                            .selected(is_active)
                             .on_press(move || {
                                 on_switch_ws(ws_id);
                                 on_close_home();
@@ -663,10 +681,9 @@ fn workspaces_card(
                             .w_full()
                             .min_w(px(0.0))
                             .overflow_hidden()
-                            .pl(px(8.0))
-                            .pr(px(12.0))
-                            .py(px(10.0))
-                            .rounded(px(10.0))
+                            .px(px(10.0))
+                            .py(px(8.5))
+                            .rounded(px(8.0))
                             .border_curve(BorderCurve::Continuous)
                             .flex_row()
                             .items_center()
@@ -674,17 +691,9 @@ fn workspaces_card(
                             .gap(px(11.0))
                             .bg(move || {
                                 if is_active() {
-                                    theme().accent.opacity(0.68)
+                                    theme().accent.opacity(0.55)
                                 } else {
-                                    theme().background
-                                }
-                            })
-                            .border_1()
-                            .border_color(move || {
-                                if is_active() {
-                                    theme().primary.opacity(0.55)
-                                } else {
-                                    theme().border.opacity(0.85)
+                                    AdaptiveColor::TRANSPARENT
                                 }
                             })
                             .hover(|s| s.bg(move || theme().accent))
@@ -692,7 +701,6 @@ fn workspaces_card(
                             .focus_visible(|s| {
                                 s.outline(px(2.0)).outline_color(move || theme().ring)
                             })
-                            .child(left_accent_bar(is_active, 28.0))
                             .child(
                                 view()
                                     .w(move || px((f32::from(icon_size_px.get()) + 14.0).max(34.0)))
@@ -705,14 +713,6 @@ fn workspaces_card(
                                             theme().primary.opacity(0.14)
                                         } else {
                                             theme().secondary
-                                        }
-                                    })
-                                    .border_1()
-                                    .border_color(move || {
-                                        if is_active() {
-                                            theme().primary.opacity(0.32)
-                                        } else {
-                                            theme().border.opacity(0.75)
                                         }
                                     })
                                     .items_center()
@@ -797,7 +797,7 @@ fn open_tabs_card(
                 .min_w(px(0.0))
                 .min_h(px(42.0))
                 .px(px(16.0))
-                .py(px(11.0))
+                .py(px(10.0))
                 .bg(move || theme().sidebar)
                 .border_b_1()
                 .border_color(move || theme().border)
@@ -813,7 +813,7 @@ fn open_tabs_card(
                 )
                 .child(
                     text("JUMP BACK IN")
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::BOLD)
                         .letter_spacing(px(0.6))
                         .text_color(move || theme().foreground)
@@ -881,6 +881,12 @@ fn open_tabs_card(
                                     let is_dirty = move || entry_sig.with(|e| e.dirty);
 
                                     button()
+                                        .accessibility_label(move || {
+                                            Some(SharedString::from(
+                                                entry_sig.with(|e| e.title.clone()),
+                                            ))
+                                        })
+                                        .selected(is_active)
                                         .on_press(move || {
                                             let (ws_id, tab_id) = entry_sig
                                                 .with_untracked(|e| (e.workspace_id, e.id));
@@ -1027,6 +1033,7 @@ fn capabilities_bento_section(
                 .w_full()
                 .min_w(px(0.0))
                 .flex_row()
+                .flex_wrap()
                 .gap(px(14.0))
                 .child(capability_card(
                     Icon::Code,
@@ -1062,7 +1069,7 @@ fn capability_card(
 ) -> impl IntoElement {
     surface_card()
         .flex_1()
-        .min_w(px(0.0))
+        .min_w(px(220.0))
         .p(px(16.0))
         .gap(px(10.0))
         .child(
@@ -1125,7 +1132,7 @@ fn hibernated_pill() -> impl IntoElement {
         )
 }
 
-/// Renders a crisp primary-tinted pill used for `"Pure Rust"` and active workspace status.
+/// Renders a high-contrast accented status pill used for `"Pure Rust"` and active workspace status.
 fn accent_pill(label: &'static str) -> impl IntoElement {
     view()
         .flex_shrink(0.0)
@@ -1133,14 +1140,14 @@ fn accent_pill(label: &'static str) -> impl IntoElement {
         .py(px(2.0))
         .rounded(px(999.0))
         .border_curve(BorderCurve::Continuous)
-        .bg(move || theme().primary.opacity(0.14))
+        .bg(move || theme().secondary)
         .border_1()
-        .border_color(move || theme().primary.opacity(0.3))
+        .border_color(move || theme().primary.opacity(0.55))
         .child(
             text(label)
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().primary),
+                .text_color(move || theme().foreground),
         )
 }
 

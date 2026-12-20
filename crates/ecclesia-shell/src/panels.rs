@@ -19,12 +19,13 @@ use ecclesia_text::Rope;
 use ecclesia_typst::TinymistLockDatabase;
 use ecclesia_ui::controls::{
     ButtonVariant, action_button, bar_tooltip, close_hover_fg, close_hover_red, close_x_button,
-    left_accent_bar, pill_badge, search_input, search_input_with_clear, sidebar_button,
+    pill_badge, search_input, search_input_with_clear, sidebar_button, toggle_pill,
 };
 use ecclesia_ui::file_icons::{FileTypeIcon, file_type_icon_view};
 use ecclesia_ui::icons::{Icon, icon_view_sized, icon_view_tinted};
 use nsh_base::{button, input, theme};
 use nsh_core::element::{AdaptiveColor, BorderCurve, View, cleanup};
+use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::commands::CommandId;
@@ -578,6 +579,14 @@ fn explorer_panel(
     let rename_target: Signal<Option<PathBuf>> = signal(None);
     let rename_input: Signal<String> = signal(String::new());
     let delete_confirm_target: Signal<Option<PathBuf>> = signal(None);
+    let esc_opts = KeyOptions {
+        scope: KeyScope::App,
+        when: When::Always,
+        repeat: false,
+        pass_through: false,
+        for_focus: false,
+        over_focused: OverFocused::Always,
+    };
 
     let active_main_typst = computed(move || resolve_explorer_main_typst_path(&cx_main));
     let active_doc_path = computed(move || {
@@ -839,6 +848,10 @@ fn explorer_panel(
         .child(when(
             move || new_file_open.get(),
             move || {
+                on_key_with("escape", esc_opts, move |_| {
+                    new_file_open.set(false);
+                    new_file_name.set(String::new());
+                });
                 view()
                     .p(px(6.0))
                     .rounded(px(7.0))
@@ -851,6 +864,7 @@ fn explorer_panel(
                     .gap_1()
                     .child(
                         input()
+                            .label("New file path")
                             .value(move || new_file_name.get())
                             .on_change(move |val: &str| new_file_name.set(val.to_owned()))
                             .on_submit(move |_: &str| submit_new_file())
@@ -884,6 +898,10 @@ fn explorer_panel(
         .child(when(
             move || new_folder_open.get(),
             move || {
+                on_key_with("escape", esc_opts, move |_| {
+                    new_folder_open.set(false);
+                    new_folder_name.set(String::new());
+                });
                 view()
                     .p(px(6.0))
                     .rounded(px(7.0))
@@ -896,6 +914,7 @@ fn explorer_panel(
                     .gap_1()
                     .child(
                         input()
+                            .label("New folder path")
                             .value(move || new_folder_name.get())
                             .on_change(move |val: &str| new_folder_name.set(val.to_owned()))
                             .on_submit(move |_: &str| submit_new_folder())
@@ -1018,11 +1037,15 @@ fn explorer_panel(
                         .flex_shrink(0.0)
                         .items_center()
                         .justify_center()
-                        .child(
-                            text(move || if row_sig.get().expanded { "▾" } else { "▸" })
-                                .text_size(px(12.5))
-                                .text_color(move || theme().muted_foreground),
-                        )
+                        .child(dynamic(move || {
+                            let chevron = if row_sig.get().expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            };
+                            icon_view_tinted(chevron, 12.0, move || theme().muted_foreground)
+                                .into_element()
+                        }))
                         .into_element()
                 } else {
                     view()
@@ -1054,7 +1077,15 @@ fn explorer_panel(
                     .into_element()
                 };
 
+                let row_a11y = if is_dir {
+                    format!("Toggle folder {name_for_click}")
+                } else {
+                    format!("Open file {name_for_click}")
+                };
+
                 let main_row_btn = button()
+                    .accessibility_label(row_a11y)
+                    .selected(move || is_active_doc.get())
                     .on_press(move || {
                         if is_dir {
                             let target = path_for_click.clone();
@@ -1082,6 +1113,7 @@ fn explorer_panel(
                     .items_center()
                     .justify_start()
                     .gap(px(6.0))
+                    .active(|s| s.opacity(0.84))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(leading_glyph)
                     .child(entry_icon)
@@ -1178,6 +1210,14 @@ fn explorer_panel(
                     .pr(px(4.0))
                     .rounded(px(6.0))
                     .border_curve(BorderCurve::Continuous)
+                    .border_1()
+                    .border_color(move || {
+                        if is_active_doc.get() {
+                            theme().primary.opacity(0.55)
+                        } else {
+                            AdaptiveColor::TRANSPARENT
+                        }
+                    })
                     .bg(move || {
                         if is_active_doc.get() {
                             theme().accent
@@ -1187,19 +1227,7 @@ fn explorer_panel(
                     })
                     .hover(|s| s.bg(move || theme().accent))
                     .on_mouse_enter(move |_: &MouseEvent| row_hovered.set(true))
-                    .on_mouse_leave(move |_: &MouseEvent| row_hovered.set(false))
-                    // Crisp 2.5px left primary accent bar for the currently active open document.
-                    .child(
-                        view()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(5.0))
-                            .bottom(px(5.0))
-                            .w(px(2.5))
-                            .rounded(px(1.25))
-                            .bg(move || theme().primary)
-                            .opacity(move || if is_active_doc.get() { 1.0_f32 } else { 0.0_f32 }),
-                    );
+                    .on_mouse_leave(move |_: &MouseEvent| row_hovered.set(false));
 
                 // VS Code-style vertical indentation guide rails for nested folders.
                 for level in 0..row_depth {
@@ -1332,8 +1360,12 @@ fn explorer_panel(
                                         .rounded(px(4.0))
                                         .border_curve(BorderCurve::Continuous)
                                         .hover(|s| s.bg(move || theme().secondary))
+                                        .active(|s| s.opacity(0.84))
+                                        .focus_visible(|s| {
+                                            s.outline(px(2.0)).outline_color(move || theme().ring)
+                                        })
                                         .child(
-                                            text("Ren")
+                                            text("Rename")
                                                 .text_size(px(11.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(move || theme().muted_foreground),
@@ -1368,6 +1400,9 @@ fn explorer_panel(
                                         .border_curve(BorderCurve::Continuous)
                                         .hover(|s| s.bg(close_hover_red))
                                         .active(|s| s.opacity(0.84))
+                                        .focus_visible(|s| {
+                                            s.outline(px(2.0)).outline_color(move || theme().ring)
+                                        })
                                         .child(icon_view_tinted(Icon::Trash, 14.5, move || {
                                             if del_hovered.get() {
                                                 close_hover_fg()
@@ -1482,6 +1517,9 @@ fn explorer_panel(
                                 };
                                 cx_ren.toast_status.set(SharedString::from(msg));
                             };
+                            on_key_with("escape", esc_opts, move |_| {
+                                rename_target.set(None);
+                            });
                             view()
                                 .test_id("explorer-inline-rename")
                                 .w_full()
@@ -1498,12 +1536,16 @@ fn explorer_panel(
                                 .gap_1()
                                 .child(
                                     input()
+                                        .label("Rename entry")
                                         .value(move || rename_input.get())
                                         .on_change(move |v: &str| rename_input.set(v.to_owned()))
                                         .on_submit({
                                             let commit_submit = commit_rename.clone();
                                             move |_: &str| commit_submit()
                                         })
+                                        .placeholder("New name...")
+                                        .placeholder_color(|| color(theme().muted_foreground))
+                                        .caret_color(|| color(theme().primary))
                                         .auto_focus(true)
                                         .flex_1()
                                         .h(px(22.0))
@@ -1512,7 +1554,7 @@ fn explorer_panel(
                                         .text_color(move || theme().foreground),
                                 )
                                 .child(action_button("Save", ButtonVariant::Primary, commit_rename))
-                                .child(action_button("Esc", ButtonVariant::Ghost, move || {
+                                .child(action_button("Cancel", ButtonVariant::Ghost, move || {
                                     rename_target.set(None);
                                 }))
                         },
@@ -1523,6 +1565,9 @@ fn explorer_panel(
                                 .with(|t| t.as_ref() == Some(&path_for_del_check))
                         },
                         move || {
+                            on_key_with("escape", esc_opts, move |_| {
+                                delete_confirm_target.set(None);
+                            });
                             let del_path = path_for_del_exec.clone();
                             view()
                                 .test_id("explorer-inline-delete-confirm")
@@ -1545,7 +1590,7 @@ fn explorer_panel(
                                         .text_color(move || theme().destructive)
                                         .flex_1(),
                                 )
-                                .child(action_button("Yes", ButtonVariant::Primary, move || {
+                                .child(action_button("Yes", ButtonVariant::Danger, move || {
                                     let res = if del_path.is_dir() {
                                         std::fs::remove_dir(&del_path)
                                     } else {
@@ -1582,6 +1627,8 @@ fn explorer_panel(
         // files take center stage without demo clutter).
         .child(
             button()
+                .accessibility_label("Toggle Sample Files and Tools")
+                .expanded(move || Some(samples_expanded.get()))
                 .on_press(move || samples_expanded.update(|v| *v = !*v))
                 .cursor(Cursor::Pointer)
                 .w_full()
@@ -1593,24 +1640,26 @@ fn explorer_panel(
                 .flex_row()
                 .items_center()
                 .justify_start()
-                .gap_1()
+                .gap(px(6.0))
                 .bg(move || theme().card)
                 .border_1()
                 .border_color(move || theme().border)
                 .hover(|s| s.bg(move || theme().accent))
                 .active(|s| s.opacity(0.84))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .child(dynamic(move || {
+                    let chevron = if samples_expanded.get() {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    icon_view_tinted(chevron, 12.0, move || theme().muted_foreground).into_element()
+                }))
                 .child(
-                    text(move || {
-                        if samples_expanded.get() {
-                            "▾ Sample Files & Tools"
-                        } else {
-                            "▸ Sample Files & Tools"
-                        }
-                    })
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().foreground),
+                    text("Sample Files & Tools")
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
                 ),
         )
         .child(when(
@@ -1641,7 +1690,7 @@ fn explorer_panel(
                     ))
                     .child(card_divider())
                     .child(sidebar_button(
-                        "Edit Directory as Buffer (oil.nvim)",
+                        "Edit Directory as Buffer",
                         ButtonVariant::Secondary,
                         move || dispatch(CommandId::OpenOilDirectory),
                     ))
@@ -1670,9 +1719,12 @@ fn workspaces_panel(
                     |ws| ws.id,
                     move |ws_sig, _idx| {
                         let ws_id: WorkspaceId = ws_sig.get_untracked().id;
+                        let ws_name = ws_sig.get_untracked().name;
                         let cx_sw = cx;
                         let is_active = move || wb.with(|w| w.active_workspace == ws_id);
                         button()
+                            .accessibility_label(format!("Switch to workspace {ws_name}"))
+                            .selected(is_active)
                             .on_press(move || {
                                 cx_sw.wb.update(|w| w.switch_workspace(ws_id));
                                 sync_active_tab_into_signals(&cx_sw);
@@ -1680,8 +1732,7 @@ fn workspaces_panel(
                             .cursor(Cursor::Pointer)
                             .w_full()
                             .h(px(32.0))
-                            .pl(px(4.0))
-                            .pr(px(8.0))
+                            .px(px(8.0))
                             .rounded(px(7.0))
                             .border_curve(BorderCurve::Continuous)
                             .flex_row()
@@ -1698,7 +1749,7 @@ fn workspaces_panel(
                             .border_1()
                             .border_color(move || {
                                 if is_active() {
-                                    theme().primary.opacity(0.6)
+                                    theme().primary.opacity(0.55)
                                 } else {
                                     theme().border.opacity(0.75)
                                 }
@@ -1708,7 +1759,6 @@ fn workspaces_panel(
                             .focus_visible(|s| {
                                 s.outline(px(2.0)).outline_color(move || theme().ring)
                             })
-                            .child(left_accent_bar(is_active, 18.0))
                             .child(pill_badge(move || ws_sig.get().badge))
                             .child(
                                 text(move || ws_sig.get().name)
@@ -1720,15 +1770,15 @@ fn workspaces_panel(
                                     .min_w(px(0.0))
                                     .flex_1(),
                             )
+                            .child(when(
+                                move || ws_sig.get().hibernated,
+                                move || pill_badge("Sleeping"),
+                            ))
                             .child(
-                                text(move || {
-                                    let cnt = wb.with(|w| w.workspace_tab_count(ws_id));
-                                    let sleep = if ws_sig.get().hibernated { " zZ" } else { "" };
-                                    format!("{cnt}{sleep}")
-                                })
-                                .text_xs()
-                                .tabular_nums()
-                                .text_color(move || theme().muted_foreground),
+                                text(move || wb.with(|w| w.workspace_tab_count(ws_id)).to_string())
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground),
                             )
                     },
                 )))
@@ -1846,6 +1896,8 @@ fn buffer_notes_panel(
                 .child(card_divider())
                 .child(
                     view()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex_col()
                         .gap(px(2.0))
                         .child(
@@ -1856,18 +1908,21 @@ fn buffer_notes_panel(
                                 .text_color(move || theme().muted_foreground),
                         )
                         .child(
-                            text(move || scratch_dir_sig.get())
-                                .text_size(px(10.5))
-                                .text_color(move || theme().foreground),
+                            view().w_full().min_w(px(0.0)).overflow_hidden().child(
+                                text(move || scratch_dir_sig.get())
+                                    .text_size(px(10.5))
+                                    .number_of_lines(1)
+                                    .text_color(move || theme().foreground),
+                            ),
                         ),
                 ),
         )
         .child(search_input_with_clear(
-            "FTS5 search buffer notes...",
+            "Search buffer notes...",
             note_q,
             move |_| {},
         ))
-        .child(section_label("INDESTRUCTIBLE NOTES (SQLITE WAL)"))
+        .child(section_label("PERSISTENT NOTES"))
         .child(view().flex_col().gap(px(5.0)).child(each(
             move || {
                 let _ = rev.get();
@@ -1876,16 +1931,19 @@ fn buffer_notes_panel(
             },
             |n| n.id.clone(),
             move |note_sig, _idx| {
-                let note_id_key = note_sig.get_untracked().id;
+                let note_snapshot = note_sig.get_untracked();
+                let note_id_key = note_snapshot.id;
+                let note_a11y = format!("Open buffer note {}", note_snapshot.title);
                 let is_active_note = computed(move || {
                     active_note_id.with(|cur| cur.as_deref() == Some(note_id_key.as_str()))
                 });
                 button()
+                    .accessibility_label(note_a11y)
+                    .selected(move || is_active_note.get())
                     .on_press(move || on_open_note(note_sig.get_untracked()))
                     .cursor(Cursor::Pointer)
                     .w_full()
-                    .pl(px(6.0))
-                    .pr(px(9.0))
+                    .px(px(9.0))
                     .py(px(7.0))
                     .rounded(px(8.0))
                     .border_curve(BorderCurve::Continuous)
@@ -1902,7 +1960,7 @@ fn buffer_notes_panel(
                     .border_1()
                     .border_color(move || {
                         if is_active_note.get() {
-                            theme().primary.opacity(0.6)
+                            theme().primary.opacity(0.55)
                         } else {
                             theme().border
                         }
@@ -1910,7 +1968,6 @@ fn buffer_notes_panel(
                     .hover(|s| s.bg(move || theme().accent))
                     .active(|s| s.opacity(0.84))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                    .child(left_accent_bar(move || is_active_note.get(), 28.0))
                     .child(
                         view()
                             .flex_1()
@@ -1953,7 +2010,7 @@ fn buffer_notes_panel(
             },
         )))
         .child(
-            text("Auto-saved via CRC32C delta WAL + Zstd blobs. Zero nagging dialogs.")
+            text("Auto-saved automatically with instant crash recovery.")
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
@@ -1997,51 +2054,6 @@ fn search_tools_panel(
         preview_workspace_replace(&root, &query, 40)
     });
 
-    let toggle_pill = |label: &'static str, tip: &'static str, sig: Signal<bool>| {
-        button()
-            .on_press(move || sig.update(|v| *v = !*v))
-            .accessibility_label(tip)
-            .tooltip(bar_tooltip(tip))
-            .cursor(Cursor::Pointer)
-            .selected(move || sig.get())
-            .h(px(24.0))
-            .px(px(7.0))
-            .rounded(px(5.0))
-            .border_curve(BorderCurve::Continuous)
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(move || {
-                if sig.get() {
-                    theme().primary
-                } else {
-                    theme().border
-                }
-            })
-            .bg(move || {
-                if sig.get() {
-                    theme().primary
-                } else {
-                    theme().secondary
-                }
-            })
-            .hover(|s| s.bg(move || theme().accent))
-            .active(|s| s.opacity(0.84))
-            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-            .child(
-                text(label)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || {
-                        if sig.get() {
-                            theme().primary_foreground
-                        } else {
-                            theme().secondary_foreground
-                        }
-                    }),
-            )
-    };
-
     view()
         .flex_col()
         .gap(px(8.0))
@@ -2059,14 +2071,24 @@ fn search_tools_panel(
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
-                        .child(toggle_pill("Aa", "Match Case", case_sensitive))
-                        .child(toggle_pill(".*", "Use Regular Expression", use_regex))
+                        .child(toggle_pill(
+                            "Aa",
+                            "Match Case",
+                            move || case_sensitive.get(),
+                            move || case_sensitive.update(|v| *v = !*v),
+                        ))
+                        .child(toggle_pill(
+                            ".*",
+                            "Use Regular Expression",
+                            move || use_regex.get(),
+                            move || use_regex.update(|v| *v = !*v),
+                        ))
                         .child(view().flex_1())
                         .child(action_button("In File", ButtonVariant::Ghost, move || {
                             dispatch(CommandId::OpenFindInFile);
                         }))
                         .child(action_button(
-                            "Replace…",
+                            "Replace...",
                             ButtonVariant::Secondary,
                             move || {
                                 dispatch(CommandId::OpenWorkspaceReplace);
@@ -2139,7 +2161,9 @@ fn search_tools_panel(
                     .unwrap_or(&rel_path)
                     .to_owned();
                 let header = format!("{rel_path}:{line_num}");
+                let match_a11y = format!("Open search match at {header}");
                 button()
+                    .accessibility_label(match_a11y)
                     .on_press(move || {
                         open_file_path_in_explorer(&cx, &open_path, &open_name, dispatch);
                         on_jump_to_line(line_num, 0);
@@ -2160,19 +2184,23 @@ fn search_tools_panel(
                     .active(|s| s.opacity(0.84))
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(
-                        text(header)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .tabular_nums()
-                            .number_of_lines(1)
-                            .text_color(move || theme().primary),
+                        view().w_full().min_w(px(0.0)).overflow_hidden().child(
+                            text(header)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .tabular_nums()
+                                .number_of_lines(1)
+                                .text_color(move || theme().primary),
+                        ),
                     )
                     .child(
-                        text(excerpt)
-                            .text_xs()
-                            .text_left()
-                            .number_of_lines(1)
-                            .text_color(move || theme().foreground),
+                        view().w_full().min_w(px(0.0)).overflow_hidden().child(
+                            text(excerpt)
+                                .text_xs()
+                                .text_left()
+                                .number_of_lines(1)
+                                .text_color(move || theme().foreground),
+                        ),
                     )
             },
         )))
@@ -2214,6 +2242,10 @@ fn search_tools_panel(
                                 let jump_line = iss.line.saturating_add(1);
                                 let jump_col = iss.start_col;
                                 let header = format!("L{jump_line}: \"{}\"", iss.word);
+                                let spell_a11y = format!(
+                                    "Jump to spelling issue {} at line {jump_line}",
+                                    iss.word
+                                );
                                 let mut row = view()
                                     .flex_col()
                                     .gap(px(4.0))
@@ -2225,12 +2257,18 @@ fn search_tools_panel(
                                     .border_color(move || theme().border)
                                     .child(
                                         button()
+                                            .accessibility_label(spell_a11y)
                                             .on_press(move || on_jump_to_line(jump_line, jump_col))
                                             .cursor(Cursor::Pointer)
                                             .w_full()
                                             .justify_start()
                                             .rounded(px(4.0))
                                             .hover(|s| s.bg(move || theme().accent))
+                                            .active(|s| s.opacity(0.84))
+                                            .focus_visible(|s| {
+                                                s.outline(px(2.0))
+                                                    .outline_color(move || theme().ring)
+                                            })
                                             .child(
                                                 text(header)
                                                     .text_xs()
@@ -2264,6 +2302,8 @@ fn search_tools_panel(
         // Collapsible Text Tools & Transforms drawer (collapsed by default so Search stays clean!)
         .child(
             button()
+                .accessibility_label("Toggle Text Tools and Transforms")
+                .expanded(move || Some(text_tools_expanded.get()))
                 .on_press(move || text_tools_expanded.update(|v| *v = !*v))
                 .cursor(Cursor::Pointer)
                 .w_full()
@@ -2275,24 +2315,26 @@ fn search_tools_panel(
                 .flex_row()
                 .items_center()
                 .justify_start()
-                .gap_1()
+                .gap(px(6.0))
                 .bg(move || theme().card)
                 .border_1()
                 .border_color(move || theme().border)
                 .hover(|s| s.bg(move || theme().accent))
                 .active(|s| s.opacity(0.84))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .child(dynamic(move || {
+                    let chevron = if text_tools_expanded.get() {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    icon_view_tinted(chevron, 12.0, move || theme().muted_foreground).into_element()
+                }))
                 .child(
-                    text(move || {
-                        if text_tools_expanded.get() {
-                            "▾ Text Tools & Transforms"
-                        } else {
-                            "▸ Text Tools & Transforms"
-                        }
-                    })
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().foreground),
+                    text("Text Tools & Transforms")
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
                 ),
         )
         .child(when(
@@ -2543,7 +2585,9 @@ fn source_control_panel(
                             .and_then(|n| n.to_str())
                             .unwrap_or(&rel_path)
                             .to_owned();
+                        let git_a11y = format!("Open changed file {rel_path} ({})", badge.code());
                         button()
+                            .accessibility_label(git_a11y)
                             .on_press(move || {
                                 open_file_path_in_explorer(&cx, &open_path, &open_name, dispatch);
                             })
@@ -2680,7 +2724,9 @@ fn outline_prose_panel(
                         let line_1 = u32::try_from(sym.start_line.saturating_add(1)).unwrap_or(1);
                         let kind_tag = short_symbol_kind_badge(sym.kind);
                         let kind = sym.kind;
+                        let sym_a11y = format!("Jump to {kind_tag} {} at line {line_1}", sym.name);
                         button()
+                            .accessibility_label(sym_a11y)
                             .on_press(move || on_jump_to_line(line_1, 0))
                             .cursor(Cursor::Pointer)
                             .w_full()
@@ -2928,9 +2974,12 @@ fn sessions_security_panel(
         .child(
             panel_card()
                 .child(
-                    text(move || cx.scratch_home_dir.get())
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
+                    view().w_full().min_w(px(0.0)).overflow_hidden().child(
+                        text(move || cx.scratch_home_dir.get())
+                            .text_xs()
+                            .number_of_lines(1)
+                            .text_color(move || theme().muted_foreground),
+                    ),
                 )
                 .child(sidebar_button(
                     "Set Scratch / Home Folder...",
@@ -3018,7 +3067,7 @@ fn terminal_network_panel(
     view()
         .flex_col()
         .gap(px(8.0))
-        .child(section_label("INTEGRATED TERMINAL (VT100 + OSC 133)"))
+        .child(section_label("INTEGRATED TERMINAL"))
         .child(
             panel_card()
                 .child(sidebar_button(

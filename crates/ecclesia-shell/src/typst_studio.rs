@@ -39,10 +39,10 @@ use ecclesia_typst::{
     typst_template_gallery, warm_typst_symbol_svg_cache,
 };
 use ecclesia_ui::controls::{ButtonVariant, action_button, bar_tooltip, pill_badge, search_input};
-use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized};
+use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized, icon_view_tinted};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, theme};
-use nsh_core::element::{TouchClaim, cleanup};
+use nsh_core::element::{BorderCurve, TouchClaim, cleanup};
 use nsh_core::prelude::*;
 
 use crate::settings::{
@@ -646,11 +646,13 @@ fn studio_tab_strip(
                 .accessibility_label(tab.label())
                 .tooltip(bar_tooltip(tab.label()))
                 .selected(move || cx.studio_tab.get() == tab)
+                .cursor(Cursor::Pointer)
                 .flex_1()
                 .h(move || px((tab_icon_px() + 12.0).clamp(24.0, 36.0)))
                 .items_center()
                 .justify_center()
                 .rounded(move || theme().radius * 0.55)
+                .border_curve(BorderCurve::Continuous)
                 .hover(|s| s.bg(move || theme().accent))
                 .selected_style(|s| s.bg(move || theme().accent))
                 .active(|s| s.opacity(0.84))
@@ -667,70 +669,12 @@ fn studio_tab_strip(
             view()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap_2()
                 .child(
                     text(move || cx.studio_tab.get().label())
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
-                )
-                .child(view().flex_1())
-                .child(
-                    button()
-                        .on_press(on_decrease_icon_size)
-                        .accessibility_label("Decrease Typst Icon Size")
-                        .tooltip(bar_tooltip("Decrease Typst Icon Size"))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(move || theme().radius * 0.5)
-                        .bg(move || theme().secondary)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .hover(|s| s.bg(move || theme().accent))
-                        .active(|s| s.opacity(0.82))
-                        .child(text("−").text_xs().text_color(move || theme().foreground)),
-                )
-                .child(
-                    button()
-                        .on_press(on_reset_icon_size)
-                        .accessibility_label("Reset Typst Icon Size")
-                        .tooltip(bar_tooltip("Reset Typst Icon Size to 20px"))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(move || theme().radius * 0.5)
-                        .bg(move || theme().muted)
-                        .hover(|s| s.bg(move || theme().accent))
-                        .child(
-                            text(move || format!("{}px", cx.icon_size_px.get()))
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                )
-                .child(
-                    button()
-                        .on_press(on_increase_icon_size)
-                        .accessibility_label("Increase Typst Icon Size")
-                        .tooltip(bar_tooltip("Increase Typst Icon Size"))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(move || theme().radius * 0.5)
-                        .bg(move || theme().secondary)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .hover(|s| s.bg(move || theme().accent))
-                        .active(|s| s.opacity(0.82))
-                        .child(text("+").text_xs().text_color(move || theme().foreground)),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    text("Icon size")
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
                 )
                 .child(view().flex_1())
                 .child(pill_badge(move || {
@@ -746,6 +690,84 @@ fn studio_tab_strip(
                         }
                     })
                 })),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    text("Icon size")
+                        .text_xs()
+                        .mr(px(2.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    button()
+                        .on_press(on_decrease_icon_size)
+                        .accessibility_label("Decrease Typst Icon Size")
+                        .tooltip(bar_tooltip("Decrease Typst Icon Size"))
+                        .cursor(Cursor::Pointer)
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(move || theme().radius * 0.5)
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.84))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon_view_tinted(Icon::Minus, 12.0, move || {
+                            theme().foreground
+                        })),
+                )
+                .child(
+                    button()
+                        .on_press(on_reset_icon_size)
+                        .accessibility_label("Reset Typst Icon Size")
+                        .tooltip(bar_tooltip("Reset Typst Icon Size to 20px"))
+                        .cursor(Cursor::Pointer)
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(move || theme().radius * 0.5)
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(move || theme().muted)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.84))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(
+                            text(move || format!("{}px", cx.icon_size_px.get()))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    button()
+                        .on_press(on_increase_icon_size)
+                        .accessibility_label("Increase Typst Icon Size")
+                        .tooltip(bar_tooltip("Increase Typst Icon Size"))
+                        .cursor(Cursor::Pointer)
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(move || theme().radius * 0.5)
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.84))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon_view_tinted(Icon::Plus, 12.0, move || {
+                            theme().foreground
+                        })),
+                ),
         )
 }
 
@@ -776,13 +798,16 @@ fn quick_action_bar(
             button()
                 .on_press(move || cx.preview_dark.update(|v| *v = !*v))
                 .accessibility_label("Toggle Dark or Light Typst Preview")
+                .tooltip(bar_tooltip("Toggle Dark or Light Typst Preview"))
                 .selected(move || cx.preview_dark.get())
-                .h(px(26.0))
-                .px(px(6.0))
+                .cursor(Cursor::Pointer)
+                .h(px(28.0))
+                .px(px(7.0))
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap(px(5.0))
                 .rounded(move || theme().radius * 0.6)
+                .border_curve(BorderCurve::Continuous)
                 .bg(move || theme().secondary)
                 .border_1()
                 .border_color(move || theme().border)
@@ -968,6 +993,14 @@ fn symbols_tab_view(
 
     let mut category_bar = view().flex_row().flex_wrap().gap_1();
     for cat in categories {
+        let is_cat_active = move || {
+            let active = cx.sym_category.get();
+            if active.is_empty() {
+                cat == "All"
+            } else {
+                active.as_str().eq_ignore_ascii_case(cat)
+            }
+        };
         category_bar = category_bar.child(
             button()
                 .on_press(move || {
@@ -975,35 +1008,40 @@ fn symbols_tab_view(
                     cx.sym_query.set(String::new());
                 })
                 .accessibility_label(format!("Filter symbols by {cat}"))
-                .selected(move || {
-                    let active = cx.sym_category.get();
-                    if active.is_empty() {
-                        cat == "All"
-                    } else {
-                        active.as_str().eq_ignore_ascii_case(cat)
-                    }
-                })
+                .selected(is_cat_active)
+                .cursor(Cursor::Pointer)
                 .px(px(6.0))
                 .py(px(2.0))
                 .rounded(move || theme().radius * 0.5)
-                .bg(move || theme().secondary)
+                .border_curve(BorderCurve::Continuous)
+                .bg(move || {
+                    if is_cat_active() {
+                        theme().primary
+                    } else {
+                        theme().secondary
+                    }
+                })
                 .border_1()
-                .border_color(move || theme().border)
-                .hover(|s| s.bg(move || theme().accent))
-                .selected_style(|s| {
-                    s.bg(move || theme().primary)
-                        .border_color(move || theme().primary)
+                .border_color(move || {
+                    if is_cat_active() {
+                        theme().primary
+                    } else {
+                        theme().border
+                    }
+                })
+                .hover(move |s| {
+                    s.bg(move || {
+                        if is_cat_active() {
+                            theme().primary.opacity(0.88)
+                        } else {
+                            theme().accent
+                        }
+                    })
                 })
                 .active(|s| s.opacity(0.84))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .child(text(cat).text_xs().text_color(move || {
-                    let active = cx.sym_category.get();
-                    let is_active = if active.is_empty() {
-                        cat == "All"
-                    } else {
-                        active.as_str().eq_ignore_ascii_case(cat)
-                    };
-                    if is_active {
+                    if is_cat_active() {
                         theme().primary_foreground
                     } else {
                         theme().secondary_foreground
@@ -1035,6 +1073,7 @@ fn symbols_tab_view(
                         button()
                             .on_press(move || detypify_open.update(|v| *v = !*v))
                             .accessibility_label("Toggle Draw Symbol (Detypify) Handwriting Pad")
+                            .cursor(Cursor::Pointer)
                             .flex_1()
                             .flex_row()
                             .items_center()
@@ -1042,7 +1081,12 @@ fn symbols_tab_view(
                             .px(px(4.0))
                             .py(px(2.0))
                             .rounded(px(5.0))
+                            .border_curve(BorderCurve::Continuous)
                             .hover(|s| s.bg(move || theme().accent))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(icon_view(Icon::Wand, 13.0))
                             .child(
                                 text("Draw Symbol (Detypify)")
@@ -1248,6 +1292,7 @@ fn symbols_tab_view(
                                                     })
                                                     .accessibility_label(a11y)
                                                     .tooltip(bar_tooltip(tip))
+                                                    .cursor(Cursor::Pointer)
                                                     .px(px(7.0))
                                                     .py(px(4.0))
                                                     .rounded(px(6.0))
@@ -1366,15 +1411,21 @@ fn symbols_tab_view(
                             "Shrink symbol boxes (Ctrl+- or Ctrl+Wheel down)",
                         ))
                         .cursor(Cursor::Pointer)
-                        .px(px(5.0))
-                        .py(px(2.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .items_center()
+                        .justify_center()
                         .rounded(move || theme().radius * 0.5)
+                        .border_curve(BorderCurve::Continuous)
                         .bg(move || theme().secondary)
                         .border_1()
                         .border_color(move || theme().border)
                         .hover(|s| s.bg(move || theme().accent))
-                        .active(|s| s.opacity(0.82))
-                        .child(text("−").text_xs().text_color(move || theme().foreground)),
+                        .active(|s| s.opacity(0.84))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon_view_tinted(Icon::Minus, 12.0, move || {
+                            theme().foreground
+                        })),
                 )
                 .child(
                     button()
@@ -1385,11 +1436,16 @@ fn symbols_tab_view(
                             "Reset symbol box size to 64px (Ctrl+0) | Zoom with Ctrl+Wheel or Ctrl+/-",
                         ))
                         .cursor(Cursor::Pointer)
+                        .h(px(22.0))
                         .px(px(6.0))
-                        .py(px(2.0))
+                        .items_center()
+                        .justify_center()
                         .rounded(move || theme().radius * 0.5)
+                        .border_curve(BorderCurve::Continuous)
                         .bg(move || theme().muted)
                         .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.84))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                         .child(
                             text(move || format!("Box {}px", cx.symbol_box_size_px.get()))
                                 .text_size(px(10.5))
@@ -1412,15 +1468,21 @@ fn symbols_tab_view(
                             "Expand symbol boxes (Ctrl+= or Ctrl+Wheel up)",
                         ))
                         .cursor(Cursor::Pointer)
-                        .px(px(5.0))
-                        .py(px(2.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .items_center()
+                        .justify_center()
                         .rounded(move || theme().radius * 0.5)
+                        .border_curve(BorderCurve::Continuous)
                         .bg(move || theme().secondary)
                         .border_1()
                         .border_color(move || theme().border)
                         .hover(|s| s.bg(move || theme().accent))
-                        .active(|s| s.opacity(0.82))
-                        .child(text("+").text_xs().text_color(move || theme().foreground)),
+                        .active(|s| s.opacity(0.84))
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon_view_tinted(Icon::Plus, 12.0, move || {
+                            theme().foreground
+                        })),
                 )
                 .child(
                     text("Ctrl+Wheel / Ctrl+/-")
@@ -1441,6 +1503,7 @@ fn symbols_tab_view(
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(move || theme().radius * 0.5)
+                        .border_curve(BorderCurve::Continuous)
                         .bg(move || {
                             if cx.symbol_show_names.get() {
                                 theme().primary
@@ -1456,8 +1519,16 @@ fn symbols_tab_view(
                                 theme().border
                             }
                         })
-                        .hover(|s| s.opacity(0.9))
-                        .active(|s| s.opacity(0.82))
+                        .hover(move |s| {
+                            s.bg(move || {
+                                if cx.symbol_show_names.get() {
+                                    theme().primary.opacity(0.88)
+                                } else {
+                                    theme().accent
+                                }
+                            })
+                        })
+                        .active(|s| s.opacity(0.84))
                         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                         .child(
                             text(move || {
@@ -1810,8 +1881,8 @@ fn outline_tab_view(
                 .child(metric_tile("Refs", move || {
                     metrics.get().reference_count.to_string()
                 }))
-                .child(metric_tile("Compile ms", move || {
-                    cx.live_state.with(|s| s.compile_time_ms.to_string())
+                .child(metric_tile("Build", move || {
+                    cx.live_state.with(|s| format!("{}ms", s.compile_time_ms))
                 })),
         )
         .child(
@@ -1828,7 +1899,7 @@ fn outline_tab_view(
         .child(when(
             move || headings.with(Vec::is_empty),
             move || {
-                text("No Typst headings (`= Title`) in active buffer.")
+                text("No Typst headings (= Title) in active buffer.")
                     .text_xs()
                     .text_color(move || theme().muted_foreground)
             },
@@ -1850,6 +1921,7 @@ fn outline_tab_view(
                     .on_press(move || on_jump_to_line(target_line, 1))
                     .accessibility_label(a11y)
                     .selected(is_active)
+                    .cursor(Cursor::Pointer)
                     .w_full()
                     .px(px(6.0))
                     .py(px(4.0))
@@ -1897,7 +1969,7 @@ fn outline_tab_view(
         .child(when(
             move || labels_index.with(|idx| idx.definitions.is_empty()),
             move || {
-                text("No `<label>` definitions found.")
+                text("No <label> definitions found.")
                     .text_xs()
                     .text_color(move || theme().muted_foreground)
             },
@@ -1923,6 +1995,7 @@ fn outline_tab_view(
                         on_insert_snippet(insert_ref.clone(), "Inserted @label reference");
                     })
                     .accessibility_label(format!("Insert reference @{}", def.name))
+                    .cursor(Cursor::Pointer)
                     .w_full()
                     .px(px(6.0))
                     .py(px(4.0))
@@ -1948,7 +2021,7 @@ fn outline_tab_view(
         .child(when(
             move || labels_index.with(|idx| idx.references.is_empty()),
             move || {
-                text("No `@ref` usages found.")
+                text("No @ref usages found.")
                     .text_xs()
                     .text_color(move || theme().muted_foreground)
             },
@@ -1969,6 +2042,7 @@ fn outline_tab_view(
                 button()
                     .on_press(move || on_jump_to_line(target_line, 1))
                     .accessibility_label(format!("Jump to @{} at line {}", usage.name, usage.line))
+                    .cursor(Cursor::Pointer)
                     .w_full()
                     .px(px(6.0))
                     .py(px(3.0))
@@ -1978,6 +2052,7 @@ fn outline_tab_view(
                     .gap_2()
                     .hover(|s| s.bg(move || theme().accent))
                     .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(
                         text(format!("@{}", usage.name))
                             .text_xs()
@@ -2004,7 +2079,7 @@ fn outline_tab_view(
         .child(when(
             move || cx.bib_entries.with(Vec::is_empty),
             move || {
-                text("No `.bib` or Hayagriva bibliography entries loaded.")
+                text("No .bib or Hayagriva bibliography entries loaded.")
                     .text_xs()
                     .text_color(move || theme().muted_foreground)
             },
@@ -2028,6 +2103,7 @@ fn outline_tab_view(
                         on_insert_snippet(cite_text.clone(), "Inserted bibliography citation");
                     })
                     .accessibility_label(a11y)
+                    .cursor(Cursor::Pointer)
                     .w_full()
                     .px(px(6.0))
                     .py(px(4.0))
@@ -2143,6 +2219,7 @@ fn outline_tab_view(
                                         }
                                     })
                                     .accessibility_label(a11y)
+                                    .cursor(Cursor::Pointer)
                                     .w_full()
                                     .px(px(6.0))
                                     .py(px(4.0))
@@ -2186,11 +2263,18 @@ fn outline_tab_view(
                                     on_open_preview();
                                 }
                             })
+                            .accessibility_label("Jump to compilation error")
+                            .cursor(Cursor::Pointer)
                             .w_full()
                             .px(px(6.0))
                             .py(px(4.0))
                             .rounded(px(5.0))
+                            .border_curve(BorderCurve::Continuous)
                             .hover(|s| s.bg(move || theme().accent))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(
                                 text(move || {
                                     cx.live_state
@@ -2718,7 +2802,7 @@ fn fonts_tab_view(
                     .border_1()
                     .border_color(move || theme().border)
                     .child(
-                        text("No fonts loaded yet. Click Refresh Fonts to query `typst fonts`.")
+                        text("No fonts loaded yet. Click Refresh Fonts to query typst fonts.")
                             .text_xs()
                             .text_color(move || theme().muted_foreground),
                     )
@@ -2752,6 +2836,7 @@ fn font_specimen_row(
             on_insert_snippet(snippet, "Inserted Typst font rule");
         })
         .accessibility_label(a11y)
+        .cursor(Cursor::Pointer)
         .w_full()
         .px(px(8.0))
         .py(px(6.0))
@@ -2847,7 +2932,7 @@ fn export_tab_view(
                 if cx.pinned_main.with(Option::is_some) {
                     "Unpin Main File"
                 } else {
-                    "Pin / Unpin Main File"
+                    "Pin Main File"
                 }
             },
             ButtonVariant::Secondary,
@@ -3008,6 +3093,7 @@ fn review_tab_view(
                 let has_replies = !replies.is_empty();
                 let is_resolved = c.resolved;
 
+                let line_badge_for_quote = line_badge.clone();
                 view()
                     .p_2()
                     .gap_1()
@@ -3029,14 +3115,20 @@ fn review_tab_view(
                             .accessibility_label(format!(
                                 "Jump to review comment at {line_badge}"
                             ))
+                            .cursor(Cursor::Pointer)
                             .w_full()
                             .px(px(4.0))
                             .py(px(2.0))
                             .rounded(px(5.0))
+                            .border_curve(BorderCurve::Continuous)
                             .flex_row()
                             .items_center()
                             .gap_1()
                             .hover(|s| s.bg(move || theme().accent))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(pill_badge(line_badge))
                             .child(
                                 text(c.author)
@@ -3056,16 +3148,25 @@ fn review_tab_view(
                         move || has_quote,
                         move || {
                             let q = quote_preview.clone();
+                            let quote_a11y =
+                                format!("Jump to quoted excerpt at {line_badge_for_quote}");
                             button()
                                 .on_press(move || on_jump_to_line(jump_line, jump_col))
+                                .accessibility_label(quote_a11y)
+                                .cursor(Cursor::Pointer)
                                 .w_full()
                                 .px(px(6.0))
                                 .py(px(4.0))
                                 .rounded(px(5.0))
-                                .bg(move || theme().muted)
-                                .border_l(px(2.0))
-                                .border_color(move || theme().primary)
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(move || theme().primary.opacity(0.08))
+                                .border_1()
+                                .border_color(move || theme().primary.opacity(0.38))
                                 .hover(|s| s.bg(move || theme().accent))
+                                .active(|s| s.opacity(0.84))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .child(
                                     text(q)
                                         .text_xs()
@@ -3297,9 +3398,11 @@ fn kv_row(label: &'static str, value: impl IntoReactive<SharedString>) -> impl I
 
 fn metric_tile(label: &'static str, value: impl IntoReactive<SharedString>) -> impl IntoElement {
     view()
-        .w(px(72.0))
+        .min_w(px(74.0))
+        .flex_1()
         .p_2()
         .rounded(px(6.0))
+        .border_curve(BorderCurve::Continuous)
         .bg(move || theme().background)
         .border_1()
         .border_color(move || theme().border)
@@ -3307,12 +3410,14 @@ fn metric_tile(label: &'static str, value: impl IntoReactive<SharedString>) -> i
         .items_start()
         .child(
             text(value)
+                .number_of_lines(1)
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
         )
         .child(
             text(label)
+                .number_of_lines(1)
                 .text_xs()
                 .text_color(move || theme().muted_foreground),
         )
@@ -3328,13 +3433,16 @@ fn compact_icon_action(
     button()
         .on_press(on_press)
         .accessibility_label(a11y_label)
+        .tooltip(bar_tooltip(a11y_label))
         .selected(selected)
+        .cursor(Cursor::Pointer)
         .h(px(28.0))
         .px(px(7.0))
         .flex_row()
         .items_center()
         .gap(px(5.0))
         .rounded(move || theme().radius * 0.6)
+        .border_curve(BorderCurve::Continuous)
         .bg(move || theme().secondary)
         .border_1()
         .border_color(move || theme().border)

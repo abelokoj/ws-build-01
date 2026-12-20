@@ -684,12 +684,12 @@ fn rainbow_palette(is_dark: bool) -> [Hsla; 6] {
         ]
     } else {
         [
-            hsla(36.0 / 360.0, 0.88, 0.38, 1.0),  // Warm Ochre
-            hsla(284.0 / 360.0, 0.68, 0.44, 1.0), // Deep Plum
-            hsla(210.0 / 360.0, 0.85, 0.40, 1.0), // Cobalt
-            hsla(158.0 / 360.0, 0.76, 0.33, 1.0), // Forest Emerald
-            hsla(16.0 / 360.0, 0.80, 0.42, 1.0),  // Burnt Terracotta
-            hsla(244.0 / 360.0, 0.68, 0.48, 1.0), // Royal Indigo
+            hsla(36.0 / 360.0, 0.88, 0.27, 1.0),  // Warm Ochre
+            hsla(284.0 / 360.0, 0.68, 0.34, 1.0), // Deep Plum
+            hsla(210.0 / 360.0, 0.85, 0.31, 1.0), // Cobalt
+            hsla(158.0 / 360.0, 0.70, 0.26, 1.0), // Forest Emerald
+            hsla(16.0 / 360.0, 0.82, 0.32, 1.0),  // Burnt Terracotta
+            hsla(244.0 / 360.0, 0.68, 0.34, 1.0), // Royal Indigo
         ]
     }
 }
@@ -699,7 +699,7 @@ fn unmatched_bracket_color(is_dark: bool) -> Hsla {
     if is_dark {
         hsla(354.0 / 360.0, 0.86, 0.66, 1.0)
     } else {
-        hsla(354.0 / 360.0, 0.80, 0.46, 1.0)
+        hsla(354.0 / 360.0, 0.82, 0.34, 1.0)
     }
 }
 
@@ -1255,6 +1255,70 @@ fn pair<'a, 'b>(x: &'a str, y: &'b str) -> &'a [u8] {
                 );
                 prev_w = m.slot_width_px;
             }
+        }
+    }
+
+    fn hsla_relative_luminance(c: Hsla) -> f64 {
+        let h = f64::from(c.h) * 360.0;
+        let s = f64::from(c.s);
+        let l = f64::from(c.l);
+        let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+        let x = chroma * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = l - chroma / 2.0;
+        let (r, g, b) = if h < 60.0 {
+            (chroma, x, 0.0)
+        } else if h < 120.0 {
+            (x, chroma, 0.0)
+        } else if h < 180.0 {
+            (0.0, chroma, x)
+        } else if h < 240.0 {
+            (0.0, x, chroma)
+        } else if h < 300.0 {
+            (x, 0.0, chroma)
+        } else {
+            (chroma, 0.0, x)
+        };
+        let to_lin = |v: f64| {
+            let v = (v + m).clamp(0.0, 1.0);
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * to_lin(r) + 0.7152 * to_lin(g) + 0.0722 * to_lin(b)
+    }
+
+    fn contrast_between(fg: Hsla, bg: Hsla) -> f64 {
+        let lf = hsla_relative_luminance(fg);
+        let lb = hsla_relative_luminance(bg);
+        let (hi, lo) = if lf >= lb { (lf, lb) } else { (lb, lf) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn light_rainbow_brackets_and_unmatched_pass_wcag_aa_on_tinted_light_surfaces() {
+        let surfaces = [
+            ("Tokyo Night Light", static_hex("#E1E2E7")),
+            ("Catppuccin Light", static_hex("#EFF1F5")),
+            ("Material Light", static_hex("#FAFAFA")),
+            ("Pure White", static_hex("#FFFFFF")),
+        ];
+        let palette = rainbow_palette(false);
+        let unmatched = unmatched_bracket_color(false);
+        for (surface_name, bg) in surfaces {
+            for (idx, fg) in palette.iter().copied().enumerate() {
+                let ratio = contrast_between(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "Light rainbow color #{idx} contrast on {surface_name} is {ratio:.2}:1 (< 4.5:1)"
+                );
+            }
+            let unmatched_ratio = contrast_between(unmatched, bg);
+            assert!(
+                unmatched_ratio >= 4.5,
+                "Light unmatched bracket contrast on {surface_name} is {unmatched_ratio:.2}:1 (< 4.5:1)"
+            );
         }
     }
 }

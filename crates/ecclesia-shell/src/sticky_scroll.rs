@@ -98,6 +98,7 @@ pub(crate) fn sticky_scroll_bar_view(
                 .bg(move || theme().sidebar)
                 .border_b_1()
                 .border_color(move || theme().border)
+                .shadow_sm()
                 .child(each(
                     move || scopes.get(),
                     |scope: &StickyScopeLine| {
@@ -106,7 +107,7 @@ pub(crate) fn sticky_scroll_bar_view(
                             scope.line_0, scope.depth, scope.kind, scope.label
                         )
                     },
-                    move |row_sig, _| {
+                    move |row_sig, idx| {
                         let scope = row_sig.get_untracked();
                         let target_line = scope.line_0;
                         let line_1based = target_line.saturating_add(1);
@@ -120,18 +121,28 @@ pub(crate) fn sticky_scroll_bar_view(
 
                         button()
                             .accessibility_label(a11y_label)
+                            .cursor(Cursor::Pointer)
                             .on_press(move || on_jump_line(target_line))
                             .w_full()
-                            .h(px(21.0))
+                            .min_h(px(22.0))
+                            .py(px(1.5))
                             .pl(px(indent_px))
                             .pr(px(10.0))
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .border_b_1()
-                            .border_color(move || theme().border.opacity(0.45))
+                            .style_when(
+                                move || idx.get() > 0,
+                                |s| {
+                                    s.border_t_1()
+                                        .border_color(move || theme().border.opacity(0.45))
+                                },
+                            )
                             .hover(|s| s.bg(move || theme().accent))
                             .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(
                                 view()
                                     .w(px(6.0))
@@ -141,8 +152,10 @@ pub(crate) fn sticky_scroll_bar_view(
                                     .bg(move || kind_accent_color(kind)),
                             )
                             .child(
-                                view().w(px(38.0)).flex_shrink(0.0).child(
+                                view().min_w(px(40.0)).flex_shrink(0.0).child(
                                     text(line_label)
+                                        .whitespace_nowrap()
+                                        .tabular_nums()
                                         .text_size(px(10.5))
                                         .font_family(DEFAULT_CODE_FONT_STACK)
                                         .text_color(move || theme().muted_foreground),

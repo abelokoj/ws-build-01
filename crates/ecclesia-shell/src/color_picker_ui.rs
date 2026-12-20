@@ -103,10 +103,14 @@ where
             .border_color(move || theme().border),
         |row, tab| {
             let selected = move || active_tab.get() == tab;
+            let hovered = signal(false);
             row.child(
                 button()
                     .accessibility_label(tab.label())
+                    .selected(selected)
                     .cursor(Cursor::Pointer)
+                    .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                    .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                     .on_press(move || active_tab.set(tab))
                     .flex_1()
                     .h(px(24.0))
@@ -114,9 +118,24 @@ where
                     .rounded(px(6.0))
                     .items_center()
                     .justify_center()
-                    .style_when(selected, |s| s.bg(move || theme().background))
-                    .hover(|s| s.bg(move || theme().accent))
-                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .bg(move || {
+                        if selected() {
+                            theme().background
+                        } else {
+                            AdaptiveColor::TRANSPARENT
+                        }
+                    })
+                    .hover(move |s| {
+                        s.bg(move || {
+                            if selected() {
+                                theme().background
+                            } else {
+                                theme().accent
+                            }
+                        })
+                    })
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(
                         text(tab.label())
                             .text_size(px(11.0))
@@ -124,6 +143,8 @@ where
                             .text_color(move || {
                                 if selected() {
                                     theme().foreground
+                                } else if hovered.get() {
+                                    theme().accent_foreground
                                 } else {
                                     theme().muted_foreground
                                 }
@@ -165,6 +186,10 @@ where
                                 .rounded(px(7.0))
                                 .border_1()
                                 .border_color(move || theme().input)
+                                .focus(|s| s.border_color(move || theme().ring))
+                                .focus_visible(|s| {
+                                    s.outline(px(2.0)).outline_color(move || theme().ring)
+                                })
                                 .bg(move || theme().background)
                                 .text_size(px(12.5))
                                 .text_color(move || theme().foreground),
@@ -245,7 +270,7 @@ where
                 .panel_style(|s| {
                     s.rounded(px(8.0))
                         .border_1()
-                        .border_color(AdaptiveColor::from(Hsla::from(rgb(0x888888)).alpha(0.3)))
+                        .border_color(move || theme().border)
                 })
                 .thumb_style(|s| {
                     s.size(px(16.0))
@@ -293,7 +318,7 @@ fn styled_slider(
                 .h(px(12.0))
                 .rounded_full()
                 .border_1()
-                .border_color(AdaptiveColor::from(Hsla::from(rgb(0x888888)).alpha(0.3)))
+                .border_color(move || theme().border)
         })
         .thumb_style(|s| {
             s.size(px(18.0))
@@ -341,6 +366,8 @@ fn channel_input(
                 .rounded(px(7.0))
                 .border_1()
                 .border_color(move || theme().input)
+                .focus(|s| s.border_color(move || theme().ring))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .bg(move || theme().background)
                 .text_size(px(12.0))
                 .text_color(move || theme().foreground),

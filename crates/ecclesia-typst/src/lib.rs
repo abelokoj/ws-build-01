@@ -27,6 +27,7 @@ pub mod backend;
 pub mod completions;
 pub mod config;
 pub mod dark_mode;
+pub mod docs_reflect;
 pub mod editing;
 pub mod export;
 pub mod in_process;
@@ -45,7 +46,7 @@ pub mod watch;
 
 pub use backend::{
     BackendError, CompileOutput, CompiledPageMeta, DetectedTool, DiagnosticSeverity,
-    DocumentMetrics, RenderedTypstPage, RgbaPageBuffer, SubprocessTypstBackend,
+    DocumentMetrics, RenderedPageBand, RenderedTypstPage, RgbaPageBuffer, SubprocessTypstBackend,
     TinymistBackgroundProcess, ToolSource, TypstCompilerBackend, TypstDiagnostic,
     TypstPreviewResult, compile_typst_preview_pages, compute_typst_document_metrics,
     detect_tinymist_binary, detect_typst_binary, list_available_typst_fonts,
@@ -68,6 +69,12 @@ pub use dark_mode::{
     read_svg_dimensions_pt, recolor_png_for_theme, recolor_rgba_for_theme,
     themed_rgba_content_hash, unpremultiply_tiny_skia_rgba,
 };
+pub use docs_reflect::{
+    format_cast_info, format_cast_info_compact, format_func_hover_markdown,
+    format_module_hover_markdown, format_param_hover_markdown, format_param_value_hover_markdown,
+    format_symbol_hover_markdown, format_type_hover_markdown, format_value_hover_markdown,
+    lookup_typst_doc_target, typst_docs_to_markdown,
+};
 pub use editing::{
     EditPlan, EditPosition, EditRange, InlineFormatKind, ListEditConfig, OrderedMarker, TextEdit,
     adjust_heading_level, cycle_typst_list, generate_typst_matrix_snippet, handle_smart_backspace,
@@ -81,8 +88,8 @@ pub use export::{
 };
 pub use in_process::{
     DEFAULT_PREVIEW_PIXEL_PER_PT, EcclesiaTypstWorld, InProcessCompileOutput, InProcessHtmlOutput,
-    InProcessJump, InProcessTypstBackend, InProcessTypstSession, MAX_RENDER_PIXEL_PER_PT,
-    MIN_RENDER_PIXEL_PER_PT, PreviewLinkHotspot, PreviewLinkTarget,
+    InProcessJump, InProcessTypstBackend, InProcessTypstSession, MAX_CACHED_RGBA_BYTES,
+    MAX_RENDER_PIXEL_PER_PT, MIN_RENDER_PIXEL_PER_PT, PreviewLinkHotspot, PreviewLinkTarget,
     html_document_to_preview_markdown, link_hotspot_page_rect, list_in_process_typst_fonts,
 };
 pub use lsp_client::{
@@ -93,11 +100,11 @@ pub use lsp_client::{
     TinymistLspClient, apply_lsp_text_edits, decode_semantic_tokens_data,
 };
 pub use math_conceal::{
-    CustomMathSymbol, MathConcealConfig, MathConcealMode, MathConcealSpan, MathSpanStyle,
-    MathSymCategory, TypstColorSwatch, compute_math_conceals, extract_typst_color_swatches,
-    filter_conceals_for_active_lines, format_typst_color_literal, lookup_math_symbol,
-    math_symbol_count, to_blackboard_bold, to_calligraphic, to_fraktur, to_unicode_subscript,
-    to_unicode_superscript,
+    CustomMathSymbol, MathConcealConfig, MathConcealMode, MathConcealSpan, MathLimitBase,
+    MathScriptLayout, MathScriptLevel, MathSpanStyle, MathSymCategory, TypstColorSwatch,
+    compute_math_conceals, extract_typst_color_swatches, filter_conceals_for_active_lines,
+    format_typst_color_literal, lookup_math_symbol, math_symbol_count, to_blackboard_bold,
+    to_calligraphic, to_fraktur, to_unicode_subscript, to_unicode_superscript,
 };
 pub use packages::{
     PackageCompletionCandidate, PackageHoverInfo, PackageImportContext, PackageVersionStatus,

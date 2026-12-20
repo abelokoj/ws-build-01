@@ -323,7 +323,7 @@ const DARK: Levels = Levels {
     accent: 0.29,
     on_accent: 0.96,
     border: 0.30,
-    input: 0.50,
+    input: 0.54,
     sidebar: 0.155,
     sidebar_accent: 0.26,
     sidebar_foreground: 0.94,
@@ -746,11 +746,11 @@ fn build_dracula_dark() -> Map<String, Value> {
         ("secondary", "#343746"),
         ("secondary-foreground", "#F8F8F2"),
         ("muted", "#343746"),
-        ("muted-foreground", "#A9B4DC"),
+        ("muted-foreground", "#ABB6DE"),
         ("accent", "#44475A"),
         ("accent-foreground", "#F8F8F2"),
         ("border", "#44475A"),
-        ("input", "#6272A4"),
+        ("input", "#6E7FB3"),
         ("ring", "#BD93F9"),
         ("sidebar", "#21222C"),
         ("sidebar-foreground", "#F8F8F2"),
@@ -798,7 +798,7 @@ fn build_material_dark() -> Map<String, Value> {
         ("accent", "#323232"),
         ("accent-foreground", "#EEFFFF"),
         ("border", "#303030"),
-        ("input", "#4A4A4A"),
+        ("input", "#737373"),
         ("ring", "#80CBC4"),
         ("sidebar", "#1A1A1A"),
         ("sidebar-foreground", "#EEFFFF"),
@@ -823,7 +823,7 @@ fn build_material_dark() -> Map<String, Value> {
         .collect()
 }
 
-/// Official Material Theme Lighter counterpart (`#FAFAFA` bg, `#263238` fg, `#00897B` teal accent).
+/// Official Material Theme Lighter counterpart (`#FAFAFA` bg, `#263238` fg, `#00796B` teal accent).
 fn build_material_light() -> Map<String, Value> {
     let entries: [(&str, &str); 33] = [
         ("background", "#FAFAFA"),
@@ -832,7 +832,7 @@ fn build_material_light() -> Map<String, Value> {
         ("card-foreground", "#263238"),
         ("popover", "#FFFFFF"),
         ("popover-foreground", "#263238"),
-        ("primary", "#00897B"),
+        ("primary", "#00796B"),
         ("primary-foreground", "#FFFFFF"),
         ("secondary", "#EEEEEE"),
         ("secondary-foreground", "#263238"),
@@ -841,16 +841,16 @@ fn build_material_light() -> Map<String, Value> {
         ("accent", "#E0F2F1"),
         ("accent-foreground", "#263238"),
         ("border", "#E0E0E0"),
-        ("input", "#B0BEC5"),
-        ("ring", "#00897B"),
+        ("input", "#78909C"),
+        ("ring", "#00796B"),
         ("sidebar", "#F3F3F3"),
         ("sidebar-foreground", "#263238"),
         ("sidebar-accent", "#E0F2F1"),
         ("sidebar-accent-foreground", "#263238"),
         ("sidebar-border", "#E0E0E0"),
-        ("sidebar-primary", "#00897B"),
+        ("sidebar-primary", "#00796B"),
         ("sidebar-primary-foreground", "#FFFFFF"),
-        ("sidebar-ring", "#00897B"),
+        ("sidebar-ring", "#00796B"),
         ("destructive", "#D32F2F"),
         ("destructive-foreground", "#FFFFFF"),
         ("tab-bar", "#ECECEC"),
@@ -885,7 +885,7 @@ fn build_tokyo_night_dark() -> Map<String, Value> {
         ("accent", "#292E42"),
         ("accent-foreground", "#C0CAF5"),
         ("border", "#292E42"),
-        ("input", "#414868"),
+        ("input", "#626C99"),
         ("ring", "#7AA2F7"),
         ("sidebar", "#16161E"),
         ("sidebar-foreground", "#C0CAF5"),
@@ -925,11 +925,11 @@ fn build_tokyo_night_light() -> Map<String, Value> {
         ("secondary", "#D5D6DB"),
         ("secondary-foreground", "#343B58"),
         ("muted", "#D5D6DB"),
-        ("muted-foreground", "#565A6E"),
+        ("muted-foreground", "#4E5266"),
         ("accent", "#C4C8DA"),
         ("accent-foreground", "#343B58"),
         ("border", "#C4C8DA"),
-        ("input", "#9699A3"),
+        ("input", "#6C7080"),
         ("ring", "#3760BF"),
         ("sidebar", "#D5D6DB"),
         ("sidebar-foreground", "#343B58"),
@@ -969,11 +969,11 @@ fn build_catppuccin_dark() -> Map<String, Value> {
         ("secondary", "#313244"),
         ("secondary-foreground", "#CDD6F4"),
         ("muted", "#313244"),
-        ("muted-foreground", "#A6ADC8"),
+        ("muted-foreground", "#B2B8D2"),
         ("accent", "#45475A"),
         ("accent-foreground", "#CDD6F4"),
         ("border", "#45475A"),
-        ("input", "#585B70"),
+        ("input", "#6E738D"),
         ("ring", "#CBA6F7"),
         ("sidebar", "#181825"),
         ("sidebar-foreground", "#CDD6F4"),
@@ -1013,11 +1013,11 @@ fn build_catppuccin_light() -> Map<String, Value> {
         ("secondary", "#E6E9EF"),
         ("secondary-foreground", "#4C4F69"),
         ("muted", "#E6E9EF"),
-        ("muted-foreground", "#5C5F77"),
+        ("muted-foreground", "#52556C"),
         ("accent", "#CCD0DA"),
         ("accent-foreground", "#4C4F69"),
         ("border", "#CCD0DA"),
-        ("input", "#ACB0BE"),
+        ("input", "#7C7F93"),
         ("ring", "#8839EF"),
         ("sidebar", "#E6E9EF"),
         ("sidebar-foreground", "#4C4F69"),
@@ -1031,8 +1031,8 @@ fn build_catppuccin_light() -> Map<String, Value> {
         ("destructive-foreground", "#FFFFFF"),
         ("tab-bar", "#DCE0E8"),
         ("editor-bg", "#EFF1F5"),
-        ("success", "#40A02B"),
-        ("warning", "#DF8E1D"),
+        ("success", "#2E7D20"),
+        ("warning", "#9A5B06"),
         ("info", "#1E66F5"),
         ("typst-accent", "#179299"),
     ];
@@ -1076,6 +1076,7 @@ pub fn theme_json(choice: ThemeChoice) -> String {
         "cssVars": {
             "theme": {
                 "radius": format!("{radius:.1}px"),
+                "high-contrast": if high_contrast { "1" } else { "0" },
                 "font-sans": "Inter, \"Segoe UI Variable\", -apple-system, BlinkMacSystemFont, system-ui, sans-serif",
                 "font-mono": DEFAULT_CODE_FONT_STACK
             },
@@ -1084,6 +1085,14 @@ pub fn theme_json(choice: ThemeChoice) -> String {
         }
     });
     doc.to_string()
+}
+
+/// Returns `true` when the active theme tokens use the High-Contrast AAA ladder (`Contrast::High`).
+#[must_use]
+pub fn is_high_contrast() -> bool {
+    nsh_base::theme()
+        .number("high-contrast")
+        .is_some_and(|v| v > 0.5)
 }
 
 /// Builds NSH [`Tokens`] for `choice`.
@@ -1154,7 +1163,8 @@ mod tests {
         };
         let accent_c = family.chroma * levels.primary_chroma;
 
-        let pairs: [(&str, Oklch, Oklch, f64); 10] = [
+        let min_control = if high_contrast { 4.5 } else { 3.0 };
+        let pairs: [(&str, Oklch, Oklch, f64); 15] = [
             (
                 "foreground/background",
                 Oklch {
@@ -1193,6 +1203,34 @@ mod tests {
                 Oklch {
                     l: levels.background,
                     c: surface_c,
+                    h: family.hue,
+                },
+                min_text,
+            ),
+            (
+                "muted-foreground/accent",
+                Oklch {
+                    l: levels.muted_foreground,
+                    c: surface_c * 0.6,
+                    h: family.hue,
+                },
+                Oklch {
+                    l: levels.accent,
+                    c: surface_c * 1.5,
+                    h: family.hue,
+                },
+                min_text,
+            ),
+            (
+                "muted-foreground/tab-bar",
+                Oklch {
+                    l: levels.muted_foreground,
+                    c: surface_c * 0.6,
+                    h: family.hue,
+                },
+                Oklch {
+                    l: levels.tab_bar,
+                    c: surface_c * 1.2,
                     h: family.hue,
                 },
                 min_text,
@@ -1268,6 +1306,34 @@ mod tests {
                 min_text,
             ),
             (
+                "input/background",
+                Oklch {
+                    l: levels.input,
+                    c: surface_c,
+                    h: family.hue,
+                },
+                Oklch {
+                    l: levels.background,
+                    c: surface_c,
+                    h: family.hue,
+                },
+                min_control,
+            ),
+            (
+                "input/card",
+                Oklch {
+                    l: levels.input,
+                    c: surface_c,
+                    h: family.hue,
+                },
+                Oklch {
+                    l: levels.card,
+                    c: surface_c,
+                    h: family.hue,
+                },
+                min_control,
+            ),
+            (
                 "success/editor-bg",
                 Oklch {
                     l: levels.success,
@@ -1279,7 +1345,21 @@ mod tests {
                     c: surface_c * 0.5,
                     h: family.hue,
                 },
-                if high_contrast { 4.5 } else { 3.0 },
+                min_control,
+            ),
+            (
+                "warning/editor-bg",
+                Oklch {
+                    l: levels.warning,
+                    c: 0.14,
+                    h: HUE_WARNING,
+                },
+                Oklch {
+                    l: levels.editor_bg,
+                    c: surface_c * 0.5,
+                    h: family.hue,
+                },
+                min_control,
             ),
             (
                 "typst-accent/editor-bg",
@@ -1293,7 +1373,7 @@ mod tests {
                     c: surface_c * 0.5,
                     h: family.hue,
                 },
-                if high_contrast { 4.5 } else { 3.0 },
+                min_control,
             ),
         ];
 
@@ -1314,6 +1394,27 @@ mod tests {
             assert_side_passes_contrast(family, DARK, false, "dark-standard");
             assert_side_passes_contrast(family, HIGH_CONTRAST_LIGHT, true, "light-high");
             assert_side_passes_contrast(family, HIGH_CONTRAST_DARK, true, "dark-high");
+        }
+
+        // Also audit all 7 curated hex presets against WCAG AA text (4.5:1) and non-text UI (3.0:1).
+        for (family_id, sides) in [
+            ("dracula", &["dark"][..]),
+            ("material", &["light", "dark"][..]),
+            ("tokyo-night", &["light", "dark"][..]),
+            ("catppuccin", &["light", "dark"][..]),
+        ] {
+            let raw = theme_json(ThemeChoice {
+                family_id,
+                contrast: Contrast::Standard,
+                ..Default::default()
+            });
+            let parsed: Value = serde_json::from_str(&raw).expect("valid preset JSON");
+            for &side in sides {
+                assert_hex_variant_contrast(
+                    &parsed["cssVars"][side],
+                    &format!("{family_id} {side}"),
+                );
+            }
         }
     }
 
@@ -1361,7 +1462,7 @@ mod tests {
         assert_eq!(material["cssVars"]["dark"]["sidebar"], "#1A1A1A");
         assert_eq!(material["cssVars"]["light"]["background"], "#FAFAFA");
         assert_eq!(material["cssVars"]["light"]["foreground"], "#263238");
-        assert_eq!(material["cssVars"]["light"]["primary"], "#00897B");
+        assert_eq!(material["cssVars"]["light"]["primary"], "#00796B");
     }
 
     fn hex_relative_luminance(hex: &str) -> f64 {
@@ -1390,11 +1491,17 @@ mod tests {
             ("foreground", "background", 4.5),
             ("foreground", "editor-bg", 4.5),
             ("muted-foreground", "background", 4.5),
+            ("muted-foreground", "accent", 4.5),
+            ("muted-foreground", "tab-bar", 4.5),
             ("sidebar-foreground", "sidebar", 4.5),
             ("primary-foreground", "primary", 4.5),
             ("accent-foreground", "accent", 4.5),
             ("secondary-foreground", "secondary", 4.5),
             ("destructive-foreground", "destructive", 4.5),
+            ("input", "background", 3.0),
+            ("input", "card", 3.0),
+            ("success", "editor-bg", 3.0),
+            ("warning", "editor-bg", 3.0),
             ("typst-accent", "editor-bg", 3.0),
         ];
         for (fg_key, bg_key, required) in pairs {

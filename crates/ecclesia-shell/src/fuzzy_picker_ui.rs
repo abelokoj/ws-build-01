@@ -10,11 +10,13 @@
 use std::path::PathBuf;
 
 use ecclesia_ui::controls::{
-    ButtonVariant, action_button, close_action_button, keycap, pill_badge, search_input_with_focus,
+    ButtonVariant, action_button, bar_tooltip, close_action_button, keycap, pill_badge,
+    search_input_with_focus,
 };
-use ecclesia_ui::icons::{Icon, icon_view};
+use ecclesia_ui::icons::{Icon, icon_view, icon_view_tinted};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, theme};
+use nsh_core::element::AdaptiveColor;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
@@ -284,7 +286,6 @@ pub(crate) fn fuzzy_picker_modal_view(
         .right_0()
         .items_center()
         .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.32))
         .child(
             button()
                 .accessibility_label("Dismiss Fuzzy Picker")
@@ -305,6 +306,7 @@ pub(crate) fn fuzzy_picker_modal_view(
                 .bg(move || theme().popover)
                 .border_1()
                 .border_color(move || theme().border)
+                .shadow_lg()
                 .flex_col()
                 .overflow_hidden()
                 // 1. Top Bar: Mode Tabs + Match Count Badge + Close Button
@@ -365,7 +367,7 @@ pub(crate) fn fuzzy_picker_modal_view(
                         .flex_1()
                         .min_h(px(0.0))
                         .overflow_hidden()
-                        .child(fuzzy_results_column(state, on_highlight, on_open))
+                        .child(fuzzy_results_column(state, query, on_highlight, on_open))
                         .child(fuzzy_preview_column(state, on_open)),
                 )
                 // 4. Footer Keybinding Hint Strip
@@ -407,10 +409,15 @@ fn fuzzy_mode_tabs_bar(
 ) -> impl IntoElement {
     let mut row = view().flex_row().items_center().gap_1();
     for tab in FuzzyPickerTab::ALL {
+        let hovered = signal(false);
+        let is_active = move || state.with(|s| s.tab == tab);
         row = row.child(
             button()
                 .accessibility_label(tab.label())
-                .selected(move || state.with(|s| s.tab == tab))
+                .tooltip(bar_tooltip(format!("Switch to {} mode", tab.label())))
+                .selected(is_active)
+                .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                 .on_press(move || {
                     state.update(|s| {
                         s.tab = tab;
@@ -418,37 +425,57 @@ fn fuzzy_mode_tabs_bar(
                     });
                     on_select_tab(tab);
                 })
+                .cursor(Cursor::Pointer)
                 .h(px(26.0))
                 .px(px(8.0))
                 .rounded(move || theme().radius * 0.7)
                 .border_1()
                 .border_color(move || {
-                    if state.with(|s| s.tab == tab) {
+                    if is_active() {
                         theme().primary
                     } else {
                         theme().border
                     }
                 })
                 .bg(move || {
-                    if state.with(|s| s.tab == tab) {
+                    if is_active() {
                         theme().primary
                     } else {
                         theme().secondary
                     }
                 })
-                .hover(|s| s.bg(move || theme().accent))
-                .active(|s| s.opacity(0.85))
+                .hover(move |s| {
+                    s.bg(move || {
+                        if is_active() {
+                            theme().primary.opacity(0.88)
+                        } else {
+                            theme().accent
+                        }
+                    })
+                })
+                .active(|s| s.opacity(0.84))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .child(icon_view(tab.icon(), 12.0))
+                .child(icon_view_tinted(tab.icon(), 12.0, move || {
+                    if is_active() {
+                        theme().primary_foreground
+                    } else if hovered.get() {
+                        theme().accent_foreground
+                    } else {
+                        theme().secondary_foreground
+                    }
+                }))
                 .child(
                     text(tab.label())
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
-                            if state.with(|s| s.tab == tab) {
+                            if is_active() {
                                 theme().primary_foreground
+                            } else if hovered.get() {
+                                theme().accent_foreground
                             } else {
                                 theme().secondary_foreground
                             }
@@ -462,6 +489,7 @@ fn fuzzy_mode_tabs_bar(
 /// Renders the left `360 px` scrollable fuzzy entry list.
 fn fuzzy_results_column(
     state: Signal<FuzzyPickerState>,
+    query: Signal<String>,
     on_highlight: impl Fn(usize) + Copy + 'static,
     on_open: impl Fn(FuzzyPickerEntry) + Copy + 'static,
 ) -> impl IntoElement {
@@ -480,11 +508,26 @@ fn fuzzy_results_column(
                 .child(when(
                     move || state.with(|s| s.entries.is_empty()),
                     move || {
-                        view().p_3().child(
-                            text(move || state.with(|s| s.tab.empty_hint()))
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
-                        )
+                        view()
+                            .p_3()
+                            .flex_col()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                text(move || state.with(|s| s.tab.empty_hint()))
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(when(
+                                move || state.with(|s| !s.query.trim().is_empty()),
+                                move || {
+                                    action_button(
+                                        "Clear Query",
+                                        ButtonVariant::Secondary,
+                                        move || query.set(String::new()),
+                                    )
+                                },
+                            ))
                     },
                 ))
                 .child(each(
@@ -518,8 +561,15 @@ fn fuzzy_results_column(
                         let has_subtitle = !subtitle_text.is_empty();
                         let has_badge = !entry.badge.is_empty();
                         let badge_text = entry.badge.clone();
+                        let row_a11y = if subtitle_text.is_empty() {
+                            format!("Open {}", entry.title)
+                        } else {
+                            format!("Open {} ({subtitle_text})", entry.title)
+                        };
 
                         button()
+                            .accessibility_label(row_a11y)
+                            .cursor(Cursor::Pointer)
                             .selected(move || state.with(|s| s.selected_idx == idx))
                             .on_press(move || {
                                 state.update(|s| s.selected_idx = idx);
@@ -535,7 +585,7 @@ fn fuzzy_results_column(
                                 if state.with(|s| s.selected_idx == idx) {
                                     theme().primary
                                 } else {
-                                    theme().popover
+                                    AdaptiveColor::TRANSPARENT
                                 }
                             })
                             .flex_col()
@@ -543,7 +593,10 @@ fn fuzzy_results_column(
                             .gap(px(2.0))
                             .hover(|s| s.bg(move || theme().accent))
                             .selected_style(|s| s.bg(move || theme().secondary))
-                            .active(|s| s.opacity(0.86))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(
                                 view()
                                     .w_full()
@@ -554,6 +607,7 @@ fn fuzzy_results_column(
                                         view().flex_1().min_w(px(0.0)).overflow_hidden().child(
                                             text(entry.title.clone())
                                                 .text_xs()
+                                                .number_of_lines(1)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(move || theme().foreground),
                                         ),
@@ -566,9 +620,10 @@ fn fuzzy_results_column(
                             .child(when(
                                 move || has_subtitle,
                                 move || {
-                                    view().w_full().overflow_hidden().child(
+                                    view().w_full().min_w(px(0.0)).overflow_hidden().child(
                                         text(subtitle_text.clone())
                                             .text_size(px(11.0))
+                                            .number_of_lines(1)
                                             .text_color(move || theme().muted_foreground),
                                     )
                                 },
@@ -614,6 +669,7 @@ fn fuzzy_preview_column(
                             })
                         })
                         .text_xs()
+                        .number_of_lines(1)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                     ),
@@ -691,7 +747,7 @@ fn fuzzy_preview_column(
                                     if is_highlight {
                                         theme().primary
                                     } else {
-                                        theme().background
+                                        AdaptiveColor::TRANSPARENT
                                     }
                                 })
                                 .bg(move || {

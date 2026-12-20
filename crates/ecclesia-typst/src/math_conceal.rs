@@ -59,6 +59,10 @@ pub enum MathSpanStyle {
     /// Standard inline Unicode symbol replacement.
     #[default]
     Normal,
+    /// Tall n-ary big operator (`∫`, `∬`, `∭`, `∮`, `∑`, `∏`, `⋃`, `⋂`, etc.).
+    BigOperator,
+    /// Differential symbol (`dif` -> upright `d` with tight optical kerning toward its variable).
+    Differential,
     /// Superscript attachment (`^...`).
     Superscript,
     /// Subscript attachment (`_...`).
@@ -67,6 +71,92 @@ pub enum MathSpanStyle {
     SpacePill,
     /// Hidden delimiter or quote rendered with an empty replacement string.
     Hidden,
+}
+
+/// Nesting depth and vertical placement tier of a math conceal span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub enum MathScriptLevel {
+    /// Main baseline expression (`1.0x`).
+    #[default]
+    Baseline,
+    /// Level-1 superscript (`x^2`, `e^(-x)`, `integral^infinity`).
+    Sup1,
+    /// Level-1 subscript (`x_0`, `integral_0`, `sum_(i=1)`).
+    Sub1,
+    /// Level-2 superscript inside a superscript (`2` in `e^(-x^2)`, `n` in `2^(2^n)`).
+    SupSup,
+    /// Level-2 subscript inside a superscript (`1` in `e^(a_1)`).
+    SupSub,
+    /// Level-2 superscript inside a subscript (`2` in `x_(a^2)`).
+    SubSup,
+    /// Level-2 subscript inside a subscript (`k` in `x_(i_k)`).
+    SubSub,
+}
+
+impl MathScriptLevel {
+    /// Transitions into a child superscript (`is_sup = true`) or subscript (`is_sup = false`).
+    #[must_use]
+    pub const fn push(self, is_sup: bool) -> Self {
+        match (self, is_sup) {
+            (Self::Baseline, true) => Self::Sup1,
+            (Self::Baseline, false) => Self::Sub1,
+            (Self::Sup1 | Self::SupSup | Self::SupSub, true) => Self::SupSup,
+            (Self::Sup1 | Self::SupSup | Self::SupSub, false) => Self::SupSub,
+            (Self::Sub1 | Self::SubSup | Self::SubSub, true) => Self::SubSup,
+            (Self::Sub1 | Self::SubSup | Self::SubSub, false) => Self::SubSub,
+        }
+    }
+
+    /// Returns `true` when this level sits on the superscript side of its parent.
+    #[must_use]
+    pub const fn is_superscript(self) -> bool {
+        matches!(self, Self::Sup1 | Self::SupSup | Self::SubSup)
+    }
+
+    /// Returns `true` when this level is a second-order nested script (`SupSup`/`SupSub`/`SubSup`/`SubSub`).
+    #[must_use]
+    pub const fn is_nested(self) -> bool {
+        matches!(
+            self,
+            Self::SupSup | Self::SupSub | Self::SubSup | Self::SubSub
+        )
+    }
+}
+
+/// Kind of mathematical base to which a script attaches, guiding limit elevation and kerning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub enum MathLimitBase {
+    /// Regular variable, symbol, or parenthesized base (`x_i^2`, `e^(-x^2)`).
+    #[default]
+    Normal,
+    /// Slanted integral operator (`∫`, `∬`, `∭`, `∮`, ...): lower limit tucks left and upper limit
+    /// shifts slightly right to hug the italic hooks.
+    SlantedIntegral,
+    /// Tall upright n-ary operator (`∑`, `∏`, `⋃`, `⋂`, `⋀`, `⋁`, ...): tall limit elevation with
+    /// horizontal centering for paired limits.
+    UprightBigOp,
+}
+
+/// Typographic positioning metadata attached to a [`MathConcealSpan`] for GPU script layout,
+/// nested exponents (`e^(-x^2)`), and paired vertical limit stacking (`integral_0^infinity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub struct MathScriptLayout {
+    /// Nesting tier (`Baseline`, `Sup1`, `Sub1`, `SupSup`, `SupSub`, `SubSup`, `SubSub`).
+    pub level: MathScriptLevel,
+    /// Kind of base the script attaches to (`Normal`, `SlantedIntegral`, `UprightBigOp`).
+    pub base: MathLimitBase,
+    /// `true` on the first span of the second half of a paired `_sub^sup` / `^sup_sub` attachment
+    /// so the renderer pulls it horizontally back over its peer limit.
+    pub paired_stack_start: bool,
+    /// `true` on the last span of a paired second limit when it may need right-margin padding to
+    /// clear a wider first limit.
+    pub paired_stack_end: bool,
+    /// Estimated advance width in milli-ems (`1000 = 1.0 em` of base editor font) of the first
+    /// limit when `paired_stack_start` or `paired_stack_end` is `true`.
+    pub peer_width_milli_em: u16,
+    /// Estimated advance width in milli-ems (`1000 = 1.0 em` of base editor font) of this second
+    /// limit when `paired_stack_start` or `paired_stack_end` is `true`.
+    pub own_width_milli_em: u16,
 }
 
 /// User-defined custom symbol override checked prior to the built-in Typst `sym.*` table.
@@ -138,6 +228,9 @@ pub struct MathConcealSpan {
     pub category: MathSymCategory,
     /// Visual presentation style for the replacement label.
     pub style: MathSpanStyle,
+    /// Multi-level script elevation and paired limit stacking layout metadata.
+    #[serde(default)]
+    pub script: MathScriptLayout,
 }
 
 /// A parsed Typst color literal (`rgb`, `luma`, `oklch`) with its single-line UTF-16 span.
@@ -1521,6 +1614,28 @@ impl<'a> LineIndex<'a> {
         category: MathSymCategory,
         style: MathSpanStyle,
     ) {
+        self.push_span_with_script(
+            out,
+            byte_start,
+            byte_end,
+            replacement,
+            category,
+            style,
+            MathScriptLayout::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_span_with_script(
+        &self,
+        out: &mut Vec<MathConcealSpan>,
+        byte_start: usize,
+        byte_end: usize,
+        replacement: String,
+        category: MathSymCategory,
+        style: MathSpanStyle,
+        script: MathScriptLayout,
+    ) {
         if byte_start >= byte_end || byte_end > self.source.len() {
             return;
         }
@@ -1542,6 +1657,7 @@ impl<'a> LineIndex<'a> {
             replacement,
             category,
             style,
+            script,
         });
     }
 }
@@ -1796,8 +1912,84 @@ fn combining_accent_for(func_name: &str) -> Option<char> {
     }
 }
 
+/// Classify a Typst symbol identifier as a tall n-ary big operator for elevated limit layout.
+fn classify_big_operator(name: &str) -> MathLimitBase {
+    if name == "integral" || name.starts_with("integral.") || name == "sum.integral" {
+        MathLimitBase::SlantedIntegral
+    } else if matches!(name, "sum" | "product" | "product.co" | "co") || name.ends_with(".big") {
+        MathLimitBase::UprightBigOp
+    } else {
+        MathLimitBase::Normal
+    }
+}
+
+/// Returns `true` when `s` contains a script operator (`^` or `_`) outside string literals and
+/// backslash escapes.
+fn contains_nested_script(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => pos = skip_escape(s, pos),
+            b'"' => {
+                pos = find_string_end(s, pos, bytes.len()).unwrap_or(bytes.len());
+            }
+            b'^' | b'_' => return true,
+            _ => pos += 1,
+        }
+    }
+    false
+}
+
+/// Approximate character advance width in `em` of its own font for paired limit stacking.
+fn approx_char_em_width(ch: char) -> f32 {
+    match ch {
+        ' ' => 0.28,
+        'i' | 'j' | 'l' | '1' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '′' => 0.36,
+        '(' | ')' | '[' | ']' | '/' => 0.38,
+        '∞' | '∑' | '∏' | '∀' | '∃' | '→' | '←' | '↔' | '⇒' | '⇔' | '⟶' | '⟵' | '⟺' => {
+            0.86
+        }
+        '+' | '−' | '-' | '=' | '<' | '>' | '≤' | '≥' | '≠' | '≈' | '≃' | '≡' | '∈' | '∉' => {
+            0.70
+        }
+        'm' | 'w' | 'M' | 'W' | 'Ω' | 'Φ' | 'Ψ' | 'Σ' | 'Π' => 0.78,
+        _ => 0.56,
+    }
+}
+
+/// Font scale multiplier matching `ecclesia-shell`'s script sizing for `level` on `base`.
+fn script_level_font_scale(level: MathScriptLevel, base: MathLimitBase) -> f32 {
+    match level {
+        MathScriptLevel::Baseline => 1.0,
+        MathScriptLevel::Sup1 | MathScriptLevel::Sub1 => match base {
+            MathLimitBase::SlantedIntegral | MathLimitBase::UprightBigOp => 0.66,
+            MathLimitBase::Normal => 0.70,
+        },
+        MathScriptLevel::SupSup
+        | MathScriptLevel::SupSub
+        | MathScriptLevel::SubSup
+        | MathScriptLevel::SubSub => 0.54,
+    }
+}
+
+/// Estimate the rendered advance width (in milli-ems of the `1.0x` base font) of a slice of
+/// emitted script spans so paired upper/lower limits stack cleanly without drift or overlap.
+fn estimate_spans_width_milli_em(spans: &[MathConcealSpan]) -> u16 {
+    let mut total_em = 0.0_f32;
+    for sp in spans {
+        if sp.style == MathSpanStyle::Hidden || sp.replacement.is_empty() {
+            continue;
+        }
+        let scale = script_level_font_scale(sp.script.level, sp.script.base);
+        let text_em: f32 = sp.replacement.chars().map(approx_char_em_width).sum();
+        total_em += text_em * scale;
+    }
+    (total_em * 1000.0).round().clamp(0.0, 60_000.0) as u16
+}
+
 /// Render an inner math expression slice into a concealed plain string (used inside `abs(...)`,
-/// `norm(...)`, `sqrt(...)`, `^(...)`, and `_(...)`).
+/// `norm(...)`, `sqrt(...)`, and non-nested `^(...)` / `_(...)` groups).
 fn render_inline_math_expr(expr: &str, cfg: &MathConcealConfig) -> String {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -1848,11 +2040,11 @@ fn render_inline_math_expr(expr: &str, cfg: &MathConcealConfig) -> String {
             continue;
         }
 
-        // Nested superscript / subscript inside inner expressions (e.g. `sqrt(x^2)` -> `√x²`).
+        // Nested superscript / subscript inside flat inner expressions (e.g. `abs(x^2)`).
         if cfg.mode >= MathConcealMode::Medium && (bytes[pos] == b'^' || bytes[pos] == b'_') {
             let is_sup = bytes[pos] == b'^';
             if let Some((end, rendered, _)) =
-                parse_script_attachment(trimmed, pos, bytes.len(), is_sup, cfg)
+                parse_flat_script_fallback(trimmed, pos, bytes.len(), is_sup, cfg)
             {
                 out.push_str(&rendered);
                 pos = end;
@@ -1860,7 +2052,7 @@ fn render_inline_math_expr(expr: &str, cfg: &MathConcealConfig) -> String {
             }
         }
 
-        // Shorthands inside inner expressions.
+        // Shorthands inside inner expressions (matched longest-first before standalone `-`).
         let mut matched_shorthand = false;
         for &(pattern, glyph, _) in MATH_SHORTHANDS {
             if trimmed[pos..].starts_with(pattern) && !is_blacklisted(pattern, cfg) {
@@ -1874,6 +2066,13 @@ fn render_inline_math_expr(expr: &str, cfg: &MathConcealConfig) -> String {
             continue;
         }
 
+        // Replace ASCII hyphen-minus with true mathematical minus (`U+2212`).
+        if bytes[pos] == b'-' {
+            out.push('−');
+            pos += 1;
+            continue;
+        }
+
         if let Some(ch) = trimmed[pos..].chars().next() {
             out.push(ch);
             pos += ch.len_utf8();
@@ -1883,6 +2082,25 @@ fn render_inline_math_expr(expr: &str, cfg: &MathConcealConfig) -> String {
     }
 
     out
+}
+
+/// Flat-string fallback used only inside single-span calls like `abs(...)` / `norm(...)` where
+/// Unicode super/subscripts are substituted when every character has a Unicode form.
+fn parse_flat_script_fallback(
+    source: &str,
+    pos: usize,
+    limit: usize,
+    is_sup: bool,
+    cfg: &MathConcealConfig,
+) -> Option<(usize, String, MathSymCategory)> {
+    let (byte_end, resolved_inner, inferred_cat) =
+        parse_script_atom_plain(source, pos, limit, cfg)?;
+    let replacement = if is_sup {
+        to_unicode_superscript(&resolved_inner).unwrap_or(resolved_inner)
+    } else {
+        to_unicode_subscript(&resolved_inner).unwrap_or(resolved_inner)
+    };
+    Some((byte_end, replacement, inferred_cat))
 }
 
 /// Try rendering a single-argument math function call (`cal`, `frak`, `bb`, combining accents,
@@ -2014,14 +2232,13 @@ fn strip_redundant_outer_parens(mut s: &str) -> &str {
     }
 }
 
-/// Parse a superscript (`^...`) or subscript (`_...`) attachment starting at `pos`.
-///
-/// Returns `(byte_end, replacement_text, category)` when a valid single-line attachment is parsed.
-fn parse_script_attachment(
+/// Parse a single-line non-nested superscript (`^...`) or subscript (`_...`) argument starting at
+/// `pos`, returning `(byte_end, plain_rendered_text, category)` in normal glyph form (never mangled
+/// into incomplete Unicode super/subscript fallback characters).
+fn parse_script_atom_plain(
     source: &str,
     pos: usize,
     limit: usize,
-    is_sup: bool,
     cfg: &MathConcealConfig,
 ) -> Option<(usize, String, MathSymCategory)> {
     let bytes = source.as_bytes();
@@ -2087,13 +2304,349 @@ fn parse_script_attachment(
         _ => return None,
     };
 
-    let replacement = if is_sup {
-        to_unicode_superscript(&resolved_inner).unwrap_or(resolved_inner)
+    Some((byte_end, resolved_inner, inferred_cat))
+}
+
+/// Emit spans for the interior `[start, end)` of a parenthesized script group (`^(...)` / `_(...)`)
+/// at `level` (e.g. `Sup1` for `-x^2` inside `e^(-x^2)`), recursively promoting nested `^` / `_`
+/// attachments to `SupSup` / `SupSub` / `SubSup` / `SubSub` so exponents never drop to baseline.
+#[allow(clippy::too_many_arguments)]
+fn emit_script_group_interior(
+    source: &str,
+    start: usize,
+    end: usize,
+    level: MathScriptLevel,
+    base: MathLimitBase,
+    cfg: &MathConcealConfig,
+    line_index: &LineIndex<'_>,
+    out: &mut Vec<MathConcealSpan>,
+) {
+    let bytes = source.as_bytes();
+    let style = if level.is_superscript() {
+        MathSpanStyle::Superscript
     } else {
-        to_unicode_subscript(&resolved_inner).unwrap_or(resolved_inner)
+        MathSpanStyle::Subscript
+    };
+    let script_layout = MathScriptLayout {
+        level,
+        base,
+        ..MathScriptLayout::default()
     };
 
-    Some((byte_end, replacement, inferred_cat))
+    let mut pos = start;
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = start;
+    let mut run_text = String::new();
+
+    let flush_run = |run_start: &mut Option<usize>,
+                     run_end: usize,
+                     run_text: &mut String,
+                     out: &mut Vec<MathConcealSpan>| {
+        if let Some(rs) = run_start.take() {
+            if !run_text.is_empty() && rs < run_end {
+                let cat = if run_text.chars().all(|c| c.is_ascii_digit()) {
+                    MathSymCategory::Number
+                } else {
+                    MathSymCategory::Letter
+                };
+                line_index.push_span_with_script(
+                    out,
+                    rs,
+                    run_end,
+                    std::mem::take(run_text),
+                    cat,
+                    style,
+                    script_layout,
+                );
+            } else {
+                run_text.clear();
+            }
+        }
+    };
+
+    while pos < end {
+        // String literal inside script: preserve cleanly at this script level.
+        if bytes[pos] == b'"'
+            && let Some(str_end) = find_string_end(source, pos, end)
+        {
+            if run_start.is_none() {
+                run_start = Some(pos);
+            }
+            if cfg.hide_string_quotes && str_end >= pos + 2 {
+                run_text.push_str(&source[pos + 1..str_end - 1]);
+            } else {
+                run_text.push_str(&source[pos..str_end]);
+            }
+            run_end = str_end;
+            pos = str_end;
+            continue;
+        }
+
+        // Nested superscript (`^`) or subscript (`_`) inside this script group!
+        if bytes[pos] == b'^' || bytes[pos] == b'_' {
+            flush_run(&mut run_start, run_end, &mut run_text, out);
+            if let Some(after_nested) = emit_script_attachment_chain(
+                source,
+                pos,
+                end,
+                level,
+                MathLimitBase::Normal,
+                cfg,
+                line_index,
+                out,
+            ) {
+                pos = after_nested;
+                continue;
+            }
+            // Fallback: preserve stray sigil inside script run so it stays elevated.
+            if run_start.is_none() {
+                run_start = Some(pos);
+            }
+            run_text.push(bytes[pos] as char);
+            pos += 1;
+            run_end = pos;
+            continue;
+        }
+
+        // Function call or symbol inside script group.
+        if bytes[pos].is_ascii_alphabetic() {
+            let ident_end = scan_dotted_ident(bytes, pos, end, false);
+            let ident = &source[pos..ident_end];
+            if ident_end < end
+                && bytes[ident_end] == b'('
+                && let Some(close) = find_single_line_paren_close(source, ident_end, end)
+                && let Some((rendered, _)) =
+                    try_render_math_call(ident, &source[ident_end + 1..close], cfg)
+            {
+                if run_start.is_none() {
+                    run_start = Some(pos);
+                }
+                run_text.push_str(&rendered);
+                pos = close + 1;
+                run_end = pos;
+                continue;
+            }
+            let lookup_name = ident.strip_prefix("sym.").unwrap_or(ident);
+            if run_start.is_none() {
+                run_start = Some(pos);
+            }
+            if let Some((glyph, cat)) = resolve_symbol(lookup_name, cfg)
+                && (cat != MathSymCategory::Space || cfg.render_spaces)
+            {
+                run_text.push_str(glyph);
+            } else {
+                run_text.push_str(ident);
+            }
+            pos = ident_end;
+            run_end = pos;
+            continue;
+        }
+
+        // Shorthands inside script group.
+        let mut matched_shorthand = false;
+        let rem = &source[pos..end];
+        for &(pattern, glyph, _) in MATH_SHORTHANDS {
+            if rem.starts_with(pattern) && !is_blacklisted(pattern, cfg) {
+                if run_start.is_none() {
+                    run_start = Some(pos);
+                }
+                run_text.push_str(glyph);
+                pos += pattern.len();
+                run_end = pos;
+                matched_shorthand = true;
+                break;
+            }
+        }
+        if matched_shorthand {
+            continue;
+        }
+
+        // Mathematical minus (`-` -> `−`) inside script expressions (e.g. `e^(-x^2)`).
+        if bytes[pos] == b'-' {
+            if run_start.is_none() {
+                run_start = Some(pos);
+            }
+            run_text.push('−');
+            pos += 1;
+            run_end = pos;
+            continue;
+        }
+
+        if let Some(ch) = source[pos..end].chars().next() {
+            if run_start.is_none() {
+                run_start = Some(pos);
+            }
+            run_text.push(ch);
+            pos += ch.len_utf8();
+            run_end = pos;
+        } else {
+            break;
+        }
+    }
+
+    flush_run(&mut run_start, run_end, &mut run_text, out);
+}
+
+/// Emit spans for one script attachment (`^...` or `_...`) starting at `pos` under `parent_level`
+/// and `base`. Returns the byte offset immediately after the attachment on success.
+#[allow(clippy::too_many_arguments)]
+fn emit_single_script_attachment(
+    source: &str,
+    pos: usize,
+    limit: usize,
+    parent_level: MathScriptLevel,
+    base: MathLimitBase,
+    cfg: &MathConcealConfig,
+    line_index: &LineIndex<'_>,
+    out: &mut Vec<MathConcealSpan>,
+) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let is_sup = bytes[pos] == b'^';
+    let child_level = parent_level.push(is_sup);
+    let style = if is_sup {
+        MathSpanStyle::Superscript
+    } else {
+        MathSpanStyle::Subscript
+    };
+    let arg_start = pos + 1;
+    if arg_start >= limit {
+        return None;
+    }
+
+    // Parenthesized script group `^(...)` / `_(...)` that contains a nested `^` or `_`:
+    // hide `^(` and `)` and emit true multi-level recursive script spans so expressions like
+    // `e^(-x^2)`, `exp^(x^2)`, and `e^(-(x - mu)^2 / (2 sigma^2))` preserve nested heights!
+    if bytes[arg_start] == b'('
+        && let Some(close) = find_single_line_paren_close(source, arg_start, limit)
+    {
+        let raw_inner = &source[arg_start + 1..close];
+        if !raw_inner.trim().is_empty() && contains_nested_script(raw_inner) {
+            let mut inner_start = arg_start + 1;
+            let mut inner_end = close;
+            // Trim leading/trailing whitespace into the hidden delimiters so there is no gap
+            // between `e` and `−x²` in `e^( -x^2 )`.
+            while inner_start < inner_end && bytes[inner_start].is_ascii_whitespace() {
+                inner_start += 1;
+            }
+            while inner_end > inner_start && bytes[inner_end - 1].is_ascii_whitespace() {
+                inner_end -= 1;
+            }
+            line_index.push_span(
+                out,
+                pos,
+                inner_start,
+                String::new(),
+                MathSymCategory::Default,
+                MathSpanStyle::Hidden,
+            );
+            emit_script_group_interior(
+                source,
+                inner_start,
+                inner_end,
+                child_level,
+                base,
+                cfg,
+                line_index,
+                out,
+            );
+            line_index.push_span(
+                out,
+                inner_end,
+                close + 1,
+                String::new(),
+                MathSymCategory::Default,
+                MathSpanStyle::Hidden,
+            );
+            return Some(close + 1);
+        }
+    }
+
+    let (byte_end, resolved_inner, cat) = parse_script_atom_plain(source, pos, limit, cfg)?;
+    line_index.push_span_with_script(
+        out,
+        pos,
+        byte_end,
+        resolved_inner,
+        cat,
+        style,
+        MathScriptLayout {
+            level: child_level,
+            base,
+            ..MathScriptLayout::default()
+        },
+    );
+    Some(byte_end)
+}
+
+/// Emit a script attachment starting at `pos` AND, when immediately followed by the opposite script
+/// sigil (`_sub^sup` or `^sup_sub`), pair both scripts with vertical stacking width metadata so
+/// limits like `integral_0^infinity`, `sum_(i=1)^n`, and `x_i^2` stack cleanly.
+#[allow(clippy::too_many_arguments)]
+fn emit_script_attachment_chain(
+    source: &str,
+    pos: usize,
+    limit: usize,
+    parent_level: MathScriptLevel,
+    base: MathLimitBase,
+    cfg: &MathConcealConfig,
+    line_index: &LineIndex<'_>,
+    out: &mut Vec<MathConcealSpan>,
+) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let first_sigil = bytes[pos];
+    let opposite_sigil = if first_sigil == b'^' { b'_' } else { b'^' };
+
+    let first_span_start = out.len();
+    let first_end = emit_single_script_attachment(
+        source,
+        pos,
+        limit,
+        parent_level,
+        base,
+        cfg,
+        line_index,
+        out,
+    )?;
+    let first_span_end = out.len();
+
+    // Check for an immediately adjacent opposite script (`_0^infinity`, `^infinity_0`, `_(i=1)^n`, `x_i^2`).
+    if first_end < limit && bytes[first_end] == opposite_sigil {
+        let peer_width_milli_em =
+            estimate_spans_width_milli_em(&out[first_span_start..first_span_end]);
+        let second_span_start = out.len();
+        if let Some(second_end) = emit_single_script_attachment(
+            source,
+            first_end,
+            limit,
+            parent_level,
+            base,
+            cfg,
+            line_index,
+            out,
+        ) {
+            let second_span_end = out.len();
+            let own_width_milli_em =
+                estimate_spans_width_milli_em(&out[second_span_start..second_span_end]);
+            let first_visible = (second_span_start..second_span_end)
+                .find(|&i| out[i].style != MathSpanStyle::Hidden);
+            let last_visible = (second_span_start..second_span_end)
+                .rev()
+                .find(|&i| out[i].style != MathSpanStyle::Hidden);
+            if let Some(fi) = first_visible {
+                out[fi].script.paired_stack_start = true;
+                out[fi].script.peer_width_milli_em = peer_width_milli_em;
+                out[fi].script.own_width_milli_em = own_width_milli_em;
+            }
+            if let Some(li) = last_visible {
+                out[li].script.paired_stack_end = true;
+                out[li].script.peer_width_milli_em = peer_width_milli_em;
+                out[li].script.own_width_milli_em = own_width_milli_em;
+            }
+            return Some(second_end);
+        }
+    }
+
+    Some(first_end)
 }
 
 /// Check if a grouping `(` at `open_paren` .. `close_paren` is an unnecessary precedence delimiter
@@ -2136,6 +2689,10 @@ fn process_math_region(
 ) {
     let bytes = source.as_bytes();
     let mut pos = start;
+    // Tracks the byte offset & limit-base classification of the immediately preceding big operator
+    // (`integral`, `sum`, `product`, etc.) so immediately adjacent `_...^...` scripts know to use
+    // tall limit elevation and optical integral/big-op kerning.
+    let mut prev_big_op: Option<(usize, MathLimitBase)> = None;
 
     while pos < end {
         // Line comment inside math.
@@ -2228,18 +2785,24 @@ fn process_math_region(
             continue;
         }
 
-        // Superscript (`^`) and subscript (`_`) attachments (Medium+).
+        // Superscript (`^`) and subscript (`_`) attachments (Medium+), including paired limits
+        // (`integral_0^infinity`, `sum_(i=1)^n`, `x_i^2`) and nested scripts (`e^(-x^2)`).
         if cfg.mode >= MathConcealMode::Medium && (bytes[pos] == b'^' || bytes[pos] == b'_') {
-            let is_sup = bytes[pos] == b'^';
-            if let Some((attach_end, replacement, cat)) =
-                parse_script_attachment(source, pos, end, is_sup, cfg)
-            {
-                let style = if is_sup {
-                    MathSpanStyle::Superscript
-                } else {
-                    MathSpanStyle::Subscript
-                };
-                line_index.push_span(out, pos, attach_end, replacement, cat, style);
+            let limit_base = match prev_big_op {
+                Some((op_end, base)) if op_end == pos => base,
+                _ => MathLimitBase::Normal,
+            };
+            prev_big_op = None;
+            if let Some(attach_end) = emit_script_attachment_chain(
+                source,
+                pos,
+                end,
+                MathScriptLevel::Baseline,
+                limit_base,
+                cfg,
+                line_index,
+                out,
+            ) {
                 pos = attach_end;
                 continue;
             }
@@ -2247,8 +2810,8 @@ fn process_math_region(
             continue;
         }
 
-        // Dotted identifier: either a function call (`cal(...)`, `hat(x)`, `abs(x)`, ...) or a
-        // symbol (`alpha`, `arrow.r.double`, `RR`, `sym.alpha`).
+        // Dotted identifier: either a function call (`cal(...)`, `hat(x)`, `abs(x)`, `sqrt(...)`)
+        // or a symbol (`alpha`, `arrow.r.double`, `RR`, `integral`, `sum`, `dif`, `sym.alpha`).
         if bytes[pos].is_ascii_alphabetic() {
             let ident_end = scan_dotted_ident(bytes, pos, end, false);
             let ident = &source[pos..ident_end];
@@ -2258,12 +2821,63 @@ fn process_math_region(
                 && ident_end < end
                 && bytes[ident_end] == b'('
                 && let Some(close) = find_single_line_paren_close(source, ident_end, end)
-                && let Some((replacement, cat)) =
-                    try_render_math_call(ident, &source[ident_end + 1..close], cfg)
             {
-                line_index.push_span(out, pos, close + 1, replacement, cat, MathSpanStyle::Normal);
-                pos = close + 1;
-                continue;
+                let inner_slice = &source[ident_end + 1..close];
+                // Recursive `sqrt(...)` when the radicand contains nested scripts (e.g.
+                // `sqrt(1 - x^2)`, `sqrt(e^(-x^2))`), so scripts stay GPU-elevated instead of
+                // dropping to flat Unicode!
+                if cfg.mode >= MathConcealMode::Complex
+                    && ident == "sqrt"
+                    && !is_blacklisted("sqrt", cfg)
+                    && !inner_slice.trim().is_empty()
+                    && !has_top_level_comma(inner_slice)
+                    && contains_nested_script(inner_slice)
+                {
+                    let trimmed = inner_slice.trim();
+                    let needs_parens = trimmed
+                        .chars()
+                        .any(|c| matches!(c, ' ' | '+' | '-' | '−' | '/'));
+                    line_index.push_span(
+                        out,
+                        pos,
+                        ident_end + 1,
+                        if needs_parens {
+                            "√(".to_owned()
+                        } else {
+                            "√".to_owned()
+                        },
+                        MathSymCategory::Operator,
+                        MathSpanStyle::Normal,
+                    );
+                    process_math_region(source, ident_end + 1, close, cfg, line_index, out);
+                    if !needs_parens {
+                        line_index.push_span(
+                            out,
+                            close,
+                            close + 1,
+                            String::new(),
+                            MathSymCategory::Default,
+                            MathSpanStyle::Hidden,
+                        );
+                    }
+                    prev_big_op = None;
+                    pos = close + 1;
+                    continue;
+                }
+
+                if let Some((replacement, cat)) = try_render_math_call(ident, inner_slice, cfg) {
+                    line_index.push_span(
+                        out,
+                        pos,
+                        close + 1,
+                        replacement,
+                        cat,
+                        MathSpanStyle::Normal,
+                    );
+                    prev_big_op = None;
+                    pos = close + 1;
+                    continue;
+                }
             }
 
             // Symbol lookup (`Basic`+): supports both `alpha` and `sym.alpha` in math mode.
@@ -2280,16 +2894,23 @@ fn process_math_region(
                             MathSpanStyle::SpacePill,
                         );
                     }
+                    prev_big_op = None;
                 } else {
-                    line_index.push_span(
-                        out,
-                        pos,
-                        ident_end,
-                        glyph.to_owned(),
-                        cat,
-                        MathSpanStyle::Normal,
-                    );
+                    let big_op_base = classify_big_operator(lookup_name);
+                    let span_style = if big_op_base != MathLimitBase::Normal {
+                        prev_big_op = Some((ident_end, big_op_base));
+                        MathSpanStyle::BigOperator
+                    } else if lookup_name == "dif" {
+                        prev_big_op = None;
+                        MathSpanStyle::Differential
+                    } else {
+                        prev_big_op = None;
+                        MathSpanStyle::Normal
+                    };
+                    line_index.push_span(out, pos, ident_end, glyph.to_owned(), cat, span_style);
                 }
+            } else {
+                prev_big_op = None;
             }
 
             pos = ident_end;
@@ -2298,6 +2919,7 @@ fn process_math_region(
 
         // Skip numeric runs intact so digits never split accidentally.
         if bytes[pos].is_ascii_digit() {
+            prev_big_op = None;
             while pos < end && bytes[pos].is_ascii_digit() {
                 pos += 1;
             }
@@ -2319,6 +2941,7 @@ fn process_math_region(
                         MathSpanStyle::Normal,
                     );
                 }
+                prev_big_op = None;
                 pos += pattern.len();
                 matched_shorthand = true;
                 break;
@@ -2328,7 +2951,23 @@ fn process_math_region(
             continue;
         }
 
+        // Replace standalone ASCII `-` with true mathematical minus (`U+2212`) in Complex mode.
+        if cfg.mode >= MathConcealMode::Complex && bytes[pos] == b'-' && !is_blacklisted("-", cfg) {
+            line_index.push_span(
+                out,
+                pos,
+                pos + 1,
+                "−".to_owned(),
+                MathSymCategory::Operator,
+                MathSpanStyle::Normal,
+            );
+            prev_big_op = None;
+            pos += 1;
+            continue;
+        }
+
         // Advance one UTF-8 scalar value.
+        prev_big_op = None;
         if let Some(ch) = source[pos..end].chars().next() {
             pos += ch.len_utf8();
         } else {
@@ -3164,29 +3803,197 @@ $ "alpha -> beta" + alpha -> beta $
             ..Default::default()
         };
         let spans = compute_math_conceals(src, &cfg);
-        let summary: Vec<(&str, &str, MathSpanStyle)> = spans
+        let summary: Vec<(&str, &str, MathSpanStyle, MathScriptLevel)> = spans
             .iter()
             .map(|s| {
                 (
                     &src[s.byte_start..s.byte_end],
                     s.replacement.as_str(),
                     s.style,
+                    s.script.level,
                 )
             })
             .collect();
         assert_eq!(
             summary,
             vec![
-                ("cal(L)", "ℒ", MathSpanStyle::Normal),
-                ("frak(g)", "𝔤", MathSpanStyle::Normal),
-                ("bb(R)", "ℝ", MathSpanStyle::Normal),
-                ("^2", "²", MathSpanStyle::Superscript),
-                ("_i", "ᵢ", MathSpanStyle::Subscript),
-                ("^(-alpha)", "⁻ᵅ", MathSpanStyle::Superscript),
-                ("^(n+1)", "ⁿ⁺¹", MathSpanStyle::Superscript),
-                ("_(alpha)", "α", MathSpanStyle::Subscript),
+                (
+                    "cal(L)",
+                    "ℒ",
+                    MathSpanStyle::Normal,
+                    MathScriptLevel::Baseline
+                ),
+                (
+                    "frak(g)",
+                    "𝔤",
+                    MathSpanStyle::Normal,
+                    MathScriptLevel::Baseline
+                ),
+                (
+                    "bb(R)",
+                    "ℝ",
+                    MathSpanStyle::Normal,
+                    MathScriptLevel::Baseline
+                ),
+                ("^2", "2", MathSpanStyle::Superscript, MathScriptLevel::Sup1),
+                ("_i", "i", MathSpanStyle::Subscript, MathScriptLevel::Sub1),
+                (
+                    "^(-alpha)",
+                    "−α",
+                    MathSpanStyle::Superscript,
+                    MathScriptLevel::Sup1
+                ),
+                (
+                    "^(n+1)",
+                    "n+1",
+                    MathSpanStyle::Superscript,
+                    MathScriptLevel::Sup1
+                ),
+                (
+                    "_(alpha)",
+                    "α",
+                    MathSpanStyle::Subscript,
+                    MathScriptLevel::Sub1
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn gaussian_integral_stacks_limits_and_preserves_nested_exponents() {
+        let src = "$ integral_0^infinity e^(-x^2) dif x = sqrt(pi) / 2 $";
+        let spans = compute_math_conceals(src, &MathConcealConfig::default());
+        let summary: Vec<(&str, &str, MathSpanStyle, MathScriptLevel, MathLimitBase)> = spans
+            .iter()
+            .map(|s| {
+                (
+                    &src[s.byte_start..s.byte_end],
+                    s.replacement.as_str(),
+                    s.style,
+                    s.script.level,
+                    s.script.base,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "integral",
+                    "∫",
+                    MathSpanStyle::BigOperator,
+                    MathScriptLevel::Baseline,
+                    MathLimitBase::Normal
+                ),
+                (
+                    "_0",
+                    "0",
+                    MathSpanStyle::Subscript,
+                    MathScriptLevel::Sub1,
+                    MathLimitBase::SlantedIntegral
+                ),
+                (
+                    "^infinity",
+                    "∞",
+                    MathSpanStyle::Superscript,
+                    MathScriptLevel::Sup1,
+                    MathLimitBase::SlantedIntegral
+                ),
+                (
+                    "^(",
+                    "",
+                    MathSpanStyle::Hidden,
+                    MathScriptLevel::Baseline,
+                    MathLimitBase::Normal
+                ),
+                (
+                    "-x",
+                    "−x",
+                    MathSpanStyle::Superscript,
+                    MathScriptLevel::Sup1,
+                    MathLimitBase::Normal
+                ),
+                (
+                    "^2",
+                    "2",
+                    MathSpanStyle::Superscript,
+                    MathScriptLevel::SupSup,
+                    MathLimitBase::Normal
+                ),
+                (
+                    ")",
+                    "",
+                    MathSpanStyle::Hidden,
+                    MathScriptLevel::Baseline,
+                    MathLimitBase::Normal
+                ),
+                (
+                    "dif",
+                    "d",
+                    MathSpanStyle::Differential,
+                    MathScriptLevel::Baseline,
+                    MathLimitBase::Normal
+                ),
+                (
+                    "sqrt(pi)",
+                    "√π",
+                    MathSpanStyle::Normal,
+                    MathScriptLevel::Baseline,
+                    MathLimitBase::Normal
+                ),
+            ]
+        );
+
+        // `^infinity` is paired with `_0` for vertical limit stacking right beside `∫`.
+        assert!(!spans[1].script.paired_stack_start);
+        assert!(spans[2].script.paired_stack_start);
+        assert!(spans[2].script.paired_stack_end);
+        assert!(spans[2].script.peer_width_milli_em > 0);
+        assert!(spans[2].script.own_width_milli_em > spans[2].script.peer_width_milli_em);
+    }
+
+    #[test]
+    fn nested_scripts_and_paired_big_operators_all_preserve_hierarchy() {
+        let src =
+            "$ exp^(x^2) + integral^infinity_(-infinity) + sum_(i=1)^n x_(i_k)^2 + sqrt(1 - x^2) $";
+        let spans = compute_math_conceals(src, &MathConcealConfig::default());
+
+        // `exp^(x^2)` produces Sup1 `"x"` followed by SupSup `"2"`.
+        assert!(spans.iter().any(|s| {
+            s.replacement == "x"
+                && s.style == MathSpanStyle::Superscript
+                && s.script.level == MathScriptLevel::Sup1
+        }));
+        assert!(spans.iter().any(|s| {
+            s.replacement == "2"
+                && s.style == MathSpanStyle::Superscript
+                && s.script.level == MathScriptLevel::SupSup
+        }));
+        // Reverse-order integral limits `integral^infinity_(-infinity)` pair cleanly too.
+        assert!(spans.iter().any(|s| {
+            s.replacement == "−∞"
+                && s.style == MathSpanStyle::Subscript
+                && s.script.base == MathLimitBase::SlantedIntegral
+                && s.script.paired_stack_start
+        }));
+        // `sum_(i=1)^n` marks `^n` as UprightBigOp paired over wider `i=1`.
+        assert!(spans.iter().any(|s| {
+            s.replacement == "n"
+                && s.style == MathSpanStyle::Superscript
+                && s.script.base == MathLimitBase::UprightBigOp
+                && s.script.paired_stack_start
+                && s.script.peer_width_milli_em > s.script.own_width_milli_em
+        }));
+        // `x_(i_k)^2` emits nested SubSub `"k"` and pairs `^2` over `i_k`.
+        assert!(spans.iter().any(|s| {
+            s.replacement == "k"
+                && s.style == MathSpanStyle::Subscript
+                && s.script.level == MathScriptLevel::SubSub
+        }));
+        // Single-line, sorted, non-overlapping invariants hold across every complex formula.
+        for w in spans.windows(2) {
+            assert!(w[0].byte_end <= w[1].byte_start, "overlapping: {w:?}");
+        }
     }
 
     #[test]

@@ -16,8 +16,11 @@ use ecclesia_ui::controls::{
 use ecclesia_ui::icons::{Icon, icon_view};
 use ecclesia_ui::theme::DEFAULT_CODE_FONT_STACK;
 use nsh_base::{button, theme};
+use nsh_core::element::AdaptiveColor;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
+
+use crate::mini_animate::{MotionMode, modal_enter_motion};
 
 /// Number of context lines included before the target definition line in a peek excerpt.
 const EXCERPT_LINES_BEFORE: usize = 3;
@@ -308,6 +311,8 @@ pub(crate) fn peek_definition_view(
         }
     });
 
+    let modal_motion = modal_enter_motion(MotionMode::resolve(true, false, reduce_motion()));
+
     view()
         .absolute()
         .inset_0()
@@ -323,13 +328,15 @@ pub(crate) fn peek_definition_view(
         )
         .child(
             view()
+                .bind_motion(&modal_motion)
                 .test_id("peek-definition-overlay")
                 .w(px(820.0))
                 .h(px(340.0))
-                .rounded(px(10.0))
+                .rounded(px(12.0))
                 .bg(move || theme().popover)
                 .border_1()
-                .border_color(move || theme().primary.opacity(0.65))
+                .border_color(move || theme().border)
+                .shadow_lg()
                 .flex_col()
                 .overflow_hidden()
                 // 1. Header Bar
@@ -356,6 +363,7 @@ pub(crate) fn peek_definition_view(
                                     })
                                 })
                                 .text_xs()
+                                .number_of_lines(1)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().popover_foreground),
                             ),
@@ -383,7 +391,7 @@ pub(crate) fn peek_definition_view(
                             },
                         ))
                         .child(close_action_button(
-                            "Close (Esc)",
+                            "Close",
                             "Close Peek Definition (Esc)",
                             move || on_action(PeekAction::Close),
                         )),
@@ -422,21 +430,28 @@ pub(crate) fn peek_definition_view(
                         .child(footer_label("Close"))
                         .child(view().flex_1())
                         .child(
-                            text(move || {
-                                state.with(|s| {
-                                    s.selected_location().map_or_else(String::new, |loc| {
-                                        format!(
-                                            "{}:{}:{}",
-                                            loc.display_path,
-                                            loc.line_0 + 1,
-                                            loc.col_0 + 1
-                                        )
+                            view()
+                                .min_w(px(0.0))
+                                .max_w(px(300.0))
+                                .overflow_hidden()
+                                .child(
+                                    text(move || {
+                                        state.with(|s| {
+                                            s.selected_location().map_or_else(String::new, |loc| {
+                                                format!(
+                                                    "{}:{}:{}",
+                                                    loc.display_path,
+                                                    loc.line_0 + 1,
+                                                    loc.col_0 + 1
+                                                )
+                                            })
+                                        })
                                     })
-                                })
-                            })
-                            .text_xs()
-                            .font_family(DEFAULT_CODE_FONT_STACK)
-                            .text_color(move || theme().muted_foreground),
+                                    .text_xs()
+                                    .number_of_lines(1)
+                                    .font_family(DEFAULT_CODE_FONT_STACK)
+                                    .text_color(move || theme().muted_foreground),
+                                ),
                         ),
                 ),
         )
@@ -476,9 +491,15 @@ fn peek_locations_sidebar(
                 let line_badge = format!("Ln {}", loc.line_0 + 1);
                 let kind_label = loc.kind.clone();
                 let display_path = loc.display_path.clone();
+                let row_a11y = format!(
+                    "Select {} at {}:{}",
+                    kind_label,
+                    display_path,
+                    loc.line_0 + 1
+                );
 
                 button()
-                    .accessibility_label("Select peek definition location")
+                    .accessibility_label(row_a11y)
                     .selected(move || state.with(|s| s.clamped_selected_idx() == Some(idx)))
                     .on_press(move || on_action(PeekAction::SelectLocation(idx)))
                     .cursor(Cursor::Pointer)
@@ -491,7 +512,7 @@ fn peek_locations_sidebar(
                         if state.with(|s| s.clamped_selected_idx() == Some(idx)) {
                             theme().primary
                         } else {
-                            theme().sidebar
+                            AdaptiveColor::TRANSPARENT
                         }
                     })
                     .flex_col()
@@ -499,7 +520,8 @@ fn peek_locations_sidebar(
                     .gap(px(2.0))
                     .hover(|s| s.bg(move || theme().accent))
                     .selected_style(|s| s.bg(move || theme().secondary))
-                    .active(|s| s.opacity(0.86))
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .child(
                         view()
                             .w_full()
@@ -510,6 +532,7 @@ fn peek_locations_sidebar(
                                 view().flex_1().min_w(px(0.0)).overflow_hidden().child(
                                     text(display_path)
                                         .text_xs()
+                                        .number_of_lines(1)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(move || theme().foreground),
                                 ),
@@ -558,6 +581,7 @@ fn peek_code_viewer(state: Signal<PeekDefinitionState>) -> impl IntoElement {
                                 })
                             })
                             .text_xs()
+                            .number_of_lines(1)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || theme().foreground),
                         ),
@@ -644,7 +668,7 @@ fn peek_code_viewer(state: Signal<PeekDefinitionState>) -> impl IntoElement {
                                     if is_target {
                                         theme().primary
                                     } else {
-                                        theme().background
+                                        AdaptiveColor::TRANSPARENT
                                     }
                                 })
                                 .bg(move || {

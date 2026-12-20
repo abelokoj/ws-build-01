@@ -427,14 +427,14 @@ mod tests {
         h.wait_for("23 words").expect("live O(log N) word count");
 
         // 2. Switch to Typst sample -> triggers Smart Typst Auto-Tile + real system `typst` preview!
-        h.press("▸ Sample Files & Tools")
+        h.press("Sample Files & Tools")
             .expect("expand collapsible Sample Files & Tools");
         h.press("paper.typ (Typst + Live Preview)")
             .expect("open typst sample");
         h.wait_for("typst").expect("typst language badge");
         h.wait_for("#set page(paper: \"a4\", margin: 2cm)")
             .expect("typst source synced into editor");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("tiled Typst live preview pane");
 
         // 2a-i. Toggle Output Document Dark Mode icon on the Typst preview toolbar!
@@ -470,7 +470,7 @@ mod tests {
         h.press("Export").expect("switch to export tab");
         h.wait_for("PDF 1.7").expect("export hub pdf preset");
         h.press("Explorer").expect("return to explorer sidebar");
-        h.press("▸ Sample Files & Tools")
+        h.press("Sample Files & Tools")
             .expect("expand Sample Files & Tools in Explorer");
 
         // 2b. Switch to Markdown sample -> triggers native NSH `TextView` live preview!
@@ -573,7 +573,7 @@ mod tests {
         h.press_key("escape").expect("Escape closes Word Summary");
 
         h.press_key("ctrl+`").expect("Ctrl+` opens Terminal drawer");
-        h.wait_for("INTEGRATED TERMINAL (VT100 | OSC 133)")
+        h.wait_for("INTEGRATED TERMINAL")
             .expect("terminal drawer via Ctrl+`");
         h.press_key("ctrl+`")
             .expect("Ctrl+` closes Terminal drawer");
@@ -606,7 +606,7 @@ mod tests {
         h.press_key("escape").expect("Escape closes Find bar");
 
         h.press_key("ctrl+shift+e").expect("Ctrl+Shift+E Explorer");
-        h.wait_for("▸ Sample Files & Tools")
+        h.wait_for("Sample Files & Tools")
             .expect("Explorer via Ctrl+Shift+E");
 
         h.press_key("ctrl+h")
@@ -635,7 +635,7 @@ mod tests {
             .expect("Outline via Ctrl+Shift+O");
         h.press_key("ctrl+shift+n")
             .expect("Ctrl+Shift+N Buffer Notes");
-        h.wait_for("INDESTRUCTIBLE NOTES (SQLITE WAL)")
+        h.wait_for("PERSISTENT NOTES")
             .expect("Buffer Notes via Ctrl+Shift+N");
         h.press_key("ctrl+shift+f")
             .expect("Ctrl+Shift+F Workspace Search");
@@ -716,7 +716,7 @@ mod tests {
 
         // --- 7. Markdown Preview Shortcuts (`Ctrl+Shift+M`, `Ctrl+Shift+V`) ---
         h.press_key("ctrl+shift+e").expect("Explorer");
-        h.press("▸ Sample Files & Tools")
+        h.press("Sample Files & Tools")
             .expect("expand Sample Files & Tools");
         h.press("guide.md (Markdown + NSH Preview)")
             .expect("open guide.md");
@@ -740,7 +740,7 @@ mod tests {
         // --- 8. Complete Typst & Tinymist Shortcut + Chord Suite ---
         h.press("paper.typ (Typst + Live Preview)")
             .expect("open paper.typ");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("typst preview active");
 
         // Icon size (`Ctrl+Alt+]`, `Ctrl+Alt+[`, `Ctrl+Alt+0`) & All 1,189 official Tinymist symbols rendered
@@ -784,7 +784,7 @@ mod tests {
         h.press_key("u").expect("Ctrl+K U untiles");
         h.press_key("ctrl+k").expect("Ctrl+K prefix");
         h.press_key("v").expect("Ctrl+K V opens preview to side");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("preview opened via Ctrl+K V");
         // Export PDF (`Ctrl+Alt+E`), Clear Cache (`Ctrl+K C`), Format (`Alt+Shift+F`), Compile (`Ctrl+Shift+B`, `F5`)
         h.press_key("ctrl+alt+e")
@@ -950,7 +950,7 @@ mod tests {
         h.press("thesis.typ").expect("open nested thesis.typ");
         h.wait_for("= Dropped Typst Thesis")
             .expect("nested thesis.typ opened in editor");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("Typst live preview auto-tiled for nested .typ");
     }
 
@@ -995,7 +995,7 @@ mod tests {
 
         // 3. Ctrl+J -> Standard VS Code Toggle Bottom Terminal Panel
         h.press_key("ctrl+j").expect("Ctrl+J opens bottom panel");
-        h.wait_for("INTEGRATED TERMINAL (VT100 | OSC 133)")
+        h.wait_for("INTEGRATED TERMINAL")
             .expect("terminal drawer visible via Ctrl+J");
         h.press_key("ctrl+j").expect("Ctrl+J closes bottom panel");
 
@@ -1323,7 +1323,7 @@ mod tests {
         h.press("thesis.typ").expect("open thesis.typ");
         h.wait_for("Preview thesis.typ")
             .expect("Typst preview tab created");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("Typst live preview header visible");
         h.press("Close Preview thesis.typ")
             .expect("close Typst preview tab");
@@ -1333,7 +1333,7 @@ mod tests {
         h.press_key("v").expect("V opens Typst preview tab");
         h.wait_for("Preview thesis.typ")
             .expect("Ctrl+K V reopened Typst preview tab");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("Typst preview body visible after Ctrl+K V");
 
         // 2. Open `notes.md` from Explorer, verify BOTH preview tabs exist simultaneously in the
@@ -1368,7 +1368,7 @@ mod tests {
         // 3. Switch between preview tabs directly in the Preview Tab Bar (0ms cached switch!).
         h.press("Preview thesis.typ")
             .expect("click Typst preview tab in preview bar");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("switched back to Typst preview instantly");
         h.press("Preview notes.md")
             .expect("click Markdown preview tab in preview bar");
@@ -1381,7 +1381,7 @@ mod tests {
             .expect("focus inside editor");
         h.press_key("ctrl+j")
             .expect("Ctrl+J toggles terminal while editor is focused");
-        h.wait_for("INTEGRATED TERMINAL (VT100 | OSC 133)")
+        h.wait_for("INTEGRATED TERMINAL")
             .expect("terminal drawer opened via Ctrl+J with editor focus");
         h.press_key("ctrl+j")
             .expect("Ctrl+J closes terminal while editor is focused");
@@ -1457,7 +1457,7 @@ mod tests {
         // 3. Bottom status bar (5) carries moved Row (4) status, Paths, and Untile.
         h.wait_for("id:typst-bottom-status")
             .expect("Typst status strip in bottom status bar");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("Typst status label in bottom bar");
         h.wait_for("Paths").expect("Paths control in bottom bar");
         h.wait_for("Untile").expect("Untile control in bottom bar");
@@ -1868,7 +1868,7 @@ mod tests {
             h.wait_for("chapter1.typ").expect("restored active doc tab");
             h.wait_for("= Unique Thesis Resume Marker")
                 .expect("restored active doc content");
-            h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+            h.wait_for("id:typst-bottom-status")
                 .expect("restored typst live preview");
             h.wait_for("Pg 1 / 1")
                 .expect("restored preview rendered cleanly");
@@ -2488,7 +2488,7 @@ mod tests {
         h.press_key("ctrl+f").expect("Ctrl+F opens inline Find bar");
         h.wait_for("id:editor-find-bar")
             .expect("inline Find bar visible");
-        h.wait_for("▸ Sample Files & Tools")
+        h.wait_for("Sample Files & Tools")
             .expect("Explorer sidebar stays intact (not hijacked by Ctrl+F)");
         h.wait_for_gone("helper.exe", std::time::Duration::from_millis(200))
             .expect("binary .exe files must be hidden from Explorer by default");
@@ -2496,7 +2496,7 @@ mod tests {
             .expect("installer .dat files must be hidden from Explorer by default");
         h.type_text("id:editor-find-input", "alpha")
             .expect("type search query in Find bar");
-        h.wait_for("4 match(es)")
+        h.wait_for("4 matches")
             .expect("live match count updates from native NSH EditorSearch");
 
         // 2. `F3` selects/steps to the first match (`1 of 4`), `Ctrl+H` expands Replace, and Replace All works.
@@ -3754,7 +3754,7 @@ mod tests {
         h.press("report.typ").expect("open report.typ");
         h.wait_for("Preview report.typ")
             .expect("Typst preview tab opened in Typst Papers");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("live Typst preview active in Typst Papers");
 
         // Default Workspace MUST now be strictly Hibernated while Typst Papers is Active.
@@ -3772,7 +3772,7 @@ mod tests {
         h.wait_for("main.rs")
             .expect("Default Workspace tab restored");
         h.wait_for_gone(
-            "TYPST LIVE PREVIEW (TINYMIST SYNC)",
+            "id:typst-bottom-status",
             std::time::Duration::from_millis(600),
         )
         .expect("Typst Papers preview pane torn down when hibernated");
@@ -3797,7 +3797,7 @@ mod tests {
             .expect("wake Typst Papers");
         h.wait_for("Preview report.typ")
             .expect("Preview report.typ restored on waking Typst Papers");
-        h.wait_for("TYPST LIVE PREVIEW (TINYMIST SYNC)")
+        h.wait_for("id:typst-bottom-status")
             .expect("live Typst preview cleanly restarted for active Typst Papers");
     }
 }

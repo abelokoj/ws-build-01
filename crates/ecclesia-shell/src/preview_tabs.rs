@@ -1,12 +1,14 @@
+#![forbid(unsafe_code)]
 //! Tabbed right-side Preview Area (`Ctrl+K V` / `Ctrl+K Ctrl+V` / `Ctrl+Shift+V`) supporting
 //! simultaneous per-tab Typst (incremental `typst watch`) and Markdown (`nsh_base::text_view`)
 //! previews with 0 ms cached tab switching and per-tab close controls.
 
 use std::collections::{HashMap, HashSet};
 
-use ecclesia_ui::controls::{bar_tooltip, close_x_button};
+use ecclesia_ui::controls::close_x_button;
 use ecclesia_ui::icons::{Icon, icon_view};
-use nsh_base::{button, theme};
+use nsh_base::{TooltipElement, button, theme, tooltip};
+use nsh_core::element::BorderCurve;
 use nsh_core::prelude::*;
 
 use crate::markdown::is_markdown_language;
@@ -314,6 +316,27 @@ pub fn detect_preview_kind(lang: &str, title: &str, is_buffer_note: bool) -> Opt
     }
 }
 
+fn reactive_bar_tooltip(label: impl IntoReactive<SharedString>) -> TooltipElement {
+    tooltip()
+        .placement(Placement::Bottom)
+        .delay(180.0)
+        .offset(px(6.0))
+        .px_2()
+        .py_1()
+        .rounded(move || px((theme().radius.0 * 0.75).clamp(0.0, 8.0)))
+        .border_curve(BorderCurve::Continuous)
+        .bg(move || theme().popover)
+        .border_1()
+        .border_color(move || theme().border)
+        .shadow_md()
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().popover_foreground),
+        )
+}
+
 /// Renders the compact inline preview tab pills inside the unified top breadcrumbs row `(3)`
 /// (moved from `(2)` so preview pages begin immediately beneath the top strip).
 pub(crate) fn preview_tab_bar_view(
@@ -333,14 +356,17 @@ pub(crate) fn preview_tab_bar_view(
             |t| t.source_tab_id,
             move |tab_sig, _idx| {
                 let source_id = tab_sig.get_untracked().source_tab_id;
-                let kind = tab_sig.get_untracked().kind;
                 let is_active =
                     move || preview_area.with(|p| p.active_source_id == Some(source_id));
                 view()
                     .h(px(22.0))
+                    .min_w(px(0.0))
+                    .max_w(px(210.0))
+                    .overflow_hidden()
                     .flex_row()
                     .items_center()
                     .rounded(px(5.0))
+                    .border_curve(BorderCurve::Continuous)
                     .bg(move || {
                         if is_active() {
                             theme().secondary
@@ -358,15 +384,21 @@ pub(crate) fn preview_tab_bar_view(
                     })
                     .child(
                         button()
-                            .accessibility_label(format!(
-                                "Focus preview {}",
-                                tab_sig.get_untracked().title
-                            ))
-                            .tooltip(bar_tooltip(format!(
-                                "Switch to preview {}",
-                                tab_sig.get_untracked().title
-                            )))
+                            .accessibility_label(move || {
+                                Some(SharedString::from(format!(
+                                    "Focus preview {}",
+                                    tab_sig.get().title
+                                )))
+                            })
+                            .tooltip(reactive_bar_tooltip(move || {
+                                format!("Switch to preview {}", tab_sig.get().title)
+                            }))
+                            .cursor(Cursor::Pointer)
+                            .selected(is_active)
                             .on_press(move || on_select(source_id))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .h(px(22.0))
                             .pl(px(7.0))
                             .pr(px(4.0))
@@ -374,27 +406,44 @@ pub(crate) fn preview_tab_bar_view(
                             .items_center()
                             .gap_1()
                             .hover(|s| s.bg(move || theme().accent))
-                            .child(icon_view(
-                                match kind {
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
+                            .child(view().flex_shrink(0.0).child(dynamic(move || {
+                                let icon = match tab_sig.get().kind {
                                     PreviewKind::Typst => Icon::BookOpen,
                                     PreviewKind::Markdown => Icon::FileText,
-                                },
-                                12.0,
-                            ))
+                                };
+                                icon_view(icon, 12.0).into_element()
+                            })))
                             .child(
                                 text(move || format!("Preview {}", tab_sig.get().title))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().foreground),
+                                    .font_weight(FontWeight::NORMAL)
+                                    .style_when(is_active, |s| s.font_weight(FontWeight::SEMIBOLD))
+                                    .text_color(move || {
+                                        if is_active() {
+                                            theme().foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
                             ),
                     )
-                    .child(view().mr(px(2.0)).child(close_x_button(
-                        format!("Close Preview {}", tab_sig.get_untracked().title),
-                        17.0,
-                        10.0,
-                        4.0,
-                        move || on_close(source_id),
-                    )))
+                    .child(view().mr(px(2.0)).flex_shrink(0.0).child(dynamic(move || {
+                        close_x_button(
+                            format!("Close Preview {}", tab_sig.get().title),
+                            17.0,
+                            10.0,
+                            4.0,
+                            move || on_close(source_id),
+                        )
+                        .into_element()
+                    })))
             },
         ))
 }
