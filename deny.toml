@@ -1,4 +1,4 @@
-# cargo-deny configuration for Ecclesia Editor (AGENTS.md D9, §4).
+# cargo-deny configuration for Ecclesia Editor.
 # Run: cargo deny check
 
 [graph]
@@ -7,15 +7,15 @@ all-features = true
 [advisories]
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive via nsh-core / nsh-base (D2)" },
-    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3 unmaintained; transitive via typst 0.15.1 -> syntect (D5)" },
-    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; transitive via typst 0.15.1 -> hayagriva/comemo (D5)" },
-    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38 duplicate-attr quadratic DoS; transitive via typst 0.15.1 XML/CSL parser, local-only documents (D5)" },
-    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.38 NsReader DoS; transitive via typst 0.15.1 XML/CSL parser, local-only documents (D5)" },
-    { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained; transitive via typst 0.15.1 text shaping (D5)" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; transitive via typst 0.15.1 / fontdb (D5)" },
-    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained; transitive via typst 0.15.1 -> serde_yaml (D5)" },
-    { id = "RUSTSEC-2024-0320", reason = "yaml-rust unmaintained; transitive via typst 0.15.1 -> syntect (D5)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive via nsh-core / nsh-base" },
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3 unmaintained; transitive via typst 0.15.1 -> syntect" },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; transitive via typst 0.15.1 -> hayagriva/comemo" },
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38 duplicate-attr quadratic DoS; transitive via typst 0.15.1 XML/CSL parser, local-only documents" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.38 NsReader DoS; transitive via typst 0.15.1 XML/CSL parser, local-only documents" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained; transitive via typst 0.15.1 text shaping" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; transitive via typst 0.15.1 / fontdb" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained; transitive via typst 0.15.1 -> serde_yaml" },
+    { id = "RUSTSEC-2024-0320", reason = "yaml-rust unmaintained; transitive via typst 0.15.1 -> syntect" },
 ]
 
 [licenses]
@@ -40,7 +40,7 @@ exceptions = [
 ]
 
 [licenses.private]
-# Our own workspace crates carry no LICENSE until the maintainer selects one (D9).
+# Workspace crates remain private until a public license is selected.
 ignore = true
 
 [bans]
@@ -56,6 +56,5 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    "https://github.com/abelokoj/pygments-rs",
     "https://github.com/longbridge/nsh",
 ]

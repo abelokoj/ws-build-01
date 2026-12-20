@@ -1,0 +1,31 @@
+[package]
+name = "ecclesia-typst"
+description = "Native embedded Typst and Tinymist core engine for Ecclesia Editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+ecclesia-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex = "1"
+log.workspace = true
+png = "0.18"
+flate2 = "1"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip", "platform-verifier"] }
+typst.workspace = true
+typst-ide.workspace = true
+typst-layout.workspace = true
+typst-render.workspace = true
+typst-html.workspace = true
+typst-pdf.workspace = true
+typst-svg.workspace = true
+typst-kit.workspace = true
+dirs.workspace = true

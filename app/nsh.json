@@ -1,0 +1,15 @@
+{
+  "name": "Ecclesia Editor",
+  "id": "dev.ecclesia.editor",
+  "version": "0.1.0",
+  "rust": "../crates/app",
+  "root": "App",
+  "appearance": "dark",
+  "singleInstance": true,
+  "schemes": ["ecclesia-editor"],
+  "window": {
+    "titleBar": {
+      "style": "hidden"
+    }
+  }
+}

@@ -1,0 +1,6 @@
+# Keep vendored sources and binary assets byte-identical across platforms.
+vendor/** -text
+*.ico -text
+*.png -text
+*.ttf -text
+*.otf -text

@@ -1,0 +1,17 @@
+[package]
+name = "ecclesia-ext"
+description = "WASM extension capability sandbox, declarative UI tree IR, JSONC color theme & TextMate snippet importers, Emmet expander, .editorconfig resolver, Lua config bridge spec, and strictly disabled-by-default AI slot for Ecclesia Editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ecclesia-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex = "1"

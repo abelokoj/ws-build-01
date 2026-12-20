@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Ecclesia Editor"
+      Manufacturer="Ecclesia Editor Contributors"
+      Version="0.1.0.0"
+      UpgradeCode="{5B7A149E-9A41-4C5E-8B2F-71E04C8D9A20}"
+      Scope="perUserOrMachine"
+      InstallerVersion="500">
+
+    <SummaryInformation
+        Description="Ecclesia Editor: Native High-Performance Code, Prose, and Typst Editor" />
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of Ecclesia Editor is already installed."
+        AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="EcclesiaAppIcon.ico" SourceFile="Assets\ecclesia.ico" />
+    <Property Id="ARPPRODUCTICON" Value="EcclesiaAppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://ecclesia.dev/docs" />
+    <Property Id="ARPURLINFOABOUT" Value="https://ecclesia.dev" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Ecclesia Editor">
+        <Directory Id="BinFolder" Name="bin" />
+        <Directory Id="FontsFolder" Name="fonts" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Ecclesia Editor" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="CoreBinaries" Directory="INSTALLFOLDER">
+      <Component Id="EcclesiaMainExe" Guid="{2C4F6A10-3E92-48D7-A442-09B2F1D53C01}">
+        <File Id="EcclesiaExeFile" Source="dist\ecclesia-editor.exe" KeyPath="yes" />
+        <Shortcut
+            Id="StartMenuShortcut"
+            Directory="ApplicationProgramsFolder"
+            Name="Ecclesia Editor"
+            Description="Launch Ecclesia Editor"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="EcclesiaAppIcon.ico"
+            Advertise="yes" />
+
+        <!-- Register App Paths so `Start -> Run -> ecclesia-editor` resolves automatically -->
+        <RegistryKey Root="HKMU" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\ecclesia-editor.exe">
+          <RegistryValue Type="string" Value="[#EcclesiaExeFile]" />
+          <RegistryValue Name="Path" Type="string" Value="[INSTALLFOLDER]" />
+        </RegistryKey>
+      </Component>
+
+      <Component Id="EcclesiaShellExtDll" Guid="{91C50D22-8F03-4A61-B2A7-4D621E88F402}">
+        <File Id="ShellExtDllFile" Source="dist\EcclesiaShellExt.dll" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="StartMenuComponents" Directory="ApplicationProgramsFolder">
+      <Component Id="ApplicationProgramsFolderCleanup" Guid="{8D3B7A21-6C4E-4B19-A9D2-1F5E8C3A4B05}">
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+            Root="HKMU"
+            Key="Software\Ecclesia Editor"
+            Name="StartMenuFolder"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="CliComponents" Directory="BinFolder">
+      <Component Id="EcclesiaCliExe" Guid="{6E8A2341-7B5D-4F19-9D8C-55342A1B7E03}">
+        <File Id="EcclesiaCliFile" Source="dist\ecclesia-editor-cli.exe" KeyPath="yes" />
+        <Environment
+            Id="AddEcclesiaToPath"
+            Name="PATH"
+            Value="[BinFolder]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="no" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="BundledFonts" Directory="FontsFolder">
+      <Component Id="MapleMonoNfRegular" Guid="{4C31A2D0-8E11-4A7B-9A10-1B2C3D4E5F01}">
+        <File Id="MapleMonoNfRegularFile" Source="Assets\fonts\MapleMono-NF-Regular.ttf" KeyPath="yes" />
+      </Component>
+      <Component Id="MapleMonoNfBold" Guid="{4C31A2D0-8E11-4A7B-9A10-1B2C3D4E5F02}">
+        <File Id="MapleMonoNfBoldFile" Source="Assets\fonts\MapleMono-NF-Bold.ttf" KeyPath="yes" />
+      </Component>
+      <Component Id="MapleMonoNfItalic" Guid="{4C31A2D0-8E11-4A7B-9A10-1B2C3D4E5F03}">
+        <File Id="MapleMonoNfItalicFile" Source="Assets\fonts\MapleMono-NF-Italic.ttf" KeyPath="yes" />
+      </Component>
+      <Component Id="MapleMonoNfBoldItalic" Guid="{4C31A2D0-8E11-4A7B-9A10-1B2C3D4E5F04}">
+        <File Id="MapleMonoNfBoldItalicFile" Source="Assets\fonts\MapleMono-NF-BoldItalic.ttf" KeyPath="yes" />
+      </Component>
+      <Component Id="MapleMonoOfl" Guid="{4C31A2D0-8E11-4A7B-9A10-1B2C3D4E5F05}">
+        <File Id="MapleMonoOflFile" Source="Assets\fonts\MapleMono-OFL.txt" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ShellIntegrationComponents" Directory="INSTALLFOLDER">
+      <Component Id="ExplorerContextMenus" Guid="{4F9E3C12-1D24-4B78-8E55-908A2F76C204}">
+        <RegistryKey Root="HKMU" Key="Software\Classes\*\shell\OpenWithEcclesia">
+          <RegistryValue Type="string" Value="Open with Ecclesia" KeyPath="yes" />
+          <RegistryValue Name="Icon" Type="string" Value="[#EcclesiaExeFile],0" />
+        </RegistryKey>
+        <RegistryKey Root="HKMU" Key="Software\Classes\*\shell\OpenWithEcclesia\command">
+          <RegistryValue Type="string" Value="&quot;[#EcclesiaExeFile]&quot; &quot;%1&quot;" />
+        </RegistryKey>
+
+        <RegistryKey Root="HKMU" Key="Software\Classes\Directory\shell\OpenWithEcclesia">
+          <RegistryValue Type="string" Value="Open with Ecclesia" />
+          <RegistryValue Name="Icon" Type="string" Value="[#EcclesiaExeFile],0" />
+        </RegistryKey>
+        <RegistryKey Root="HKMU" Key="Software\Classes\Directory\shell\OpenWithEcclesia\command">
+          <RegistryValue Type="string" Value="&quot;[#EcclesiaExeFile]&quot; &quot;%V&quot;" />
+        </RegistryKey>
+
+        <RegistryKey Root="HKMU" Key="Software\Classes\Directory\Background\shell\OpenWithEcclesia">
+          <RegistryValue Type="string" Value="Open with Ecclesia" />
+          <RegistryValue Name="Icon" Type="string" Value="[#EcclesiaExeFile],0" />
+        </RegistryKey>
+        <RegistryKey Root="HKMU" Key="Software\Classes\Directory\Background\shell\OpenWithEcclesia\command">
+          <RegistryValue Type="string" Value="&quot;[#EcclesiaExeFile]&quot; &quot;%V&quot;" />
+        </RegistryKey>
+      </Component>
+
+      <!-- Register OpenWithProgids so Ecclesia appears in "Open with" without hijacking defaults -->
+      <Component Id="FileAssociations" Guid="{7A2E9C41-3B58-4D16-9F82-6C1D4E7A9B06}">
+        <RegistryKey Root="HKMU" Key="Software\Classes\Ecclesia.Document">
+          <RegistryValue Type="string" Value="Ecclesia Source Document" KeyPath="yes" />
+        </RegistryKey>
+        <RegistryKey Root="HKMU" Key="Software\Classes\Ecclesia.Document\DefaultIcon">
+          <RegistryValue Type="string" Value="[#EcclesiaExeFile],0" />
+        </RegistryKey>
+        <RegistryKey Root="HKMU" Key="Software\Classes\Ecclesia.Document\shell\open\command">
+          <RegistryValue Type="string" Value="&quot;[#EcclesiaExeFile]&quot; &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKMU" Key="Software\Classes\.typ\OpenWithProgids">
+          <RegistryValue Name="Ecclesia.Document" Type="string" Value="" />
+        </RegistryKey>
+        <RegistryKey Root="HKMU" Key="Software\Classes\.md\OpenWithProgids">
+          <RegistryValue Name="Ecclesia.Document" Type="string" Value="" />
+        </RegistryKey>
+        <RegistryKey Root="HKMU" Key="Software\Classes\.rs\OpenWithProgids">
+          <RegistryValue Name="Ecclesia.Document" Type="string" Value="" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainApplication" Title="Ecclesia Editor" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="CoreBinaries" />
+      <ComponentGroupRef Id="BundledFonts" />
+      <ComponentGroupRef Id="StartMenuComponents" />
+      <Feature Id="CliPathFeature" Title="Add ecclesia-editor-cli to PATH" Level="1">
+        <ComponentGroupRef Id="CliComponents" />
+      </Feature>
+      <Feature Id="ShellIntegrationFeature" Title="Windows Explorer Context Menu &amp; File Associations" Level="1">
+        <ComponentGroupRef Id="ShellIntegrationComponents" />
+      </Feature>
+    </Feature>
+  </Package>
+</Wix>

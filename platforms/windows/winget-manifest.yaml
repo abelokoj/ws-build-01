@@ -1,0 +1,60 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: dev.ecclesia.editor
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Ecclesia Editor Contributors
+PublisherUrl: https://ecclesia.dev
+PublisherSupportUrl: https://ecclesia.dev/docs
+PackageName: Ecclesia Editor
+PackageUrl: https://ecclesia.dev
+License: Proprietary
+Copyright: Copyright (c) Ecclesia Editor Contributors
+ShortDescription: Native, high-performance Windows-first code, prose, and Typst editor.
+Description: >-
+  Ecclesia Editor is a pure-Rust, Windows-first native text, code, and Typst editor featuring
+  a dual-tier text engine (SumTree rope + 10 GiB lazy piece-tree), branching undo DAG,
+  two-way MultiBuffer editing, and first-class Windows 11 shell integration.
+Moniker: ecclesia-editor
+Tags:
+  - editor
+  - ide
+  - code
+  - text-editor
+  - typst
+  - markdown
+  - rust
+  - developer-tools
+Commands:
+  - ecclesia-editor-cli
+FileExtensions:
+  - txt
+  - md
+  - rs
+  - toml
+  - json
+  - yaml
+  - yml
+  - typ
+  - log
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    Scope: user
+    InstallerUrl: https://github.com/ecclesia-editor/ecclesia/releases/download/v0.1.0/EcclesiaEditor-Setup-0.1.0-x64.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSwitches:
+      Silent: /VERYSILENT /NORESTART
+      SilentWithProgress: /SILENT /NORESTART
+  - Architecture: x64
+    InstallerType: wix
+    Scope: machine
+    InstallerUrl: https://github.com/ecclesia-editor/ecclesia/releases/download/v0.1.0/EcclesiaEditor-0.1.0-x64.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - Architecture: arm64
+    InstallerType: msix
+    Scope: user
+    InstallerUrl: https://github.com/ecclesia-editor/ecclesia/releases/download/v0.1.0/EcclesiaEditor-0.1.0-arm64.msix
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    PackageFamilyName: Dev.Ecclesia.Editor_0000000000000
+ManifestType: singleton
+ManifestVersion: 1.6.0
