@@ -27,7 +27,9 @@ use nsh_base::{PopoverEvent, button, input, popover, theme, toggle};
 use nsh_core::element::{ClaimRequest, TouchClaim, View};
 use nsh_core::prelude::*;
 
-use crate::cursor_motion::{CursorMotionStyle, MotionMode, modal_enter_motion};
+use crate::cursor_motion::{
+    CursorMotionStyle, MotionMode, cursor_trail_gallery_view, modal_enter_motion,
+};
 use crate::settings::{
     CurrentLineStyle, MAX_UI_FONT_SIZE_PX, MAX_UI_ZOOM_PCT, MIN_UI_FONT_SIZE_PX, MIN_UI_ZOOM_PCT,
     SCROLL_BEYOND_LINES_MAX, SCROLL_BEYOND_LINES_MIN, START_PAGE_FONT_SIZE_MAX,
@@ -2822,19 +2824,47 @@ fn typst_experience_cards(
     on_change: impl Fn() + Copy + 'static,
     on_editor_change: impl Fn() + Copy + 'static,
 ) -> Vec<View> {
-    let cursor_style_seg = CursorMotionStyle::ALL
-        .into_iter()
-        .fold(segmented(), |bar, style| {
+    let preview_trigger: Signal<u64> = signal(0);
+    let cursor_style_seg = CursorMotionStyle::ALL.into_iter().fold(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .p(px(3.0))
+            .rounded(px(9.0))
+            .border_curve(BorderCurve::Continuous)
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().secondary.opacity(0.65)),
+        |bar, style| {
             bar.child(segment_item(
                 style.label(),
-                None,
+                Some(style.settings_test_id()),
                 move || exp.cursor_motion_style.get() == style,
                 move || {
                     exp.cursor_motion_style.set(style);
+                    preview_trigger.update(|n| *n = n.wrapping_add(1));
                     on_change();
                 },
             ))
-        });
+        },
+    );
+
+    let cursor_trail_control = view()
+        .flex_col()
+        .gap(px(10.0))
+        .w_full()
+        .child(cursor_style_seg)
+        .child(cursor_trail_gallery_view(
+            exp.cursor_motion_style,
+            exp.cursor_motion_enabled,
+            preview_trigger,
+            move |style| {
+                exp.cursor_motion_style.set(style);
+                on_change();
+            },
+        ));
 
     let initial_active_conceal_mode = {
         let cur = exp.math_conceal_mode.get_untracked();
@@ -2934,10 +2964,11 @@ fn typst_experience_cards(
         ),
         SettingRow::new(
             "Cursor Trail Style",
-            "Choose between Comet, Path Line, and Glow Pulse caret trail renderers",
-            "cursor trail style smooth motion comet path line glow pulse",
-            cursor_style_seg,
+            "Choose from Off or 13 live GPU cursor trails: Elastic, Meteor, Ember, Stardust, Afterglow, Ripple, Ink, Laser, Crosshair, Pulse, Breeze, Dust, and Tornado",
+            "cursor trail style smooth motion off elastic warp meteor comet ember blaze stardust sparks afterglow echo ripple ink laser crosshair pulse breeze wind dust tornado vortex",
+            cursor_trail_control,
         )
+        .stacked()
         .enabled_by(exp.cursor_motion_enabled),
     ];
 

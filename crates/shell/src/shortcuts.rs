@@ -96,6 +96,15 @@ const ALWAYS_OVERRIDE: KeyOptions = KeyOptions {
     over_focused: OverFocused::Always,
 };
 
+const ALWAYS_OVERRIDE_REPEAT: KeyOptions = KeyOptions {
+    scope: KeyScope::App,
+    when: When::Always,
+    repeat: true,
+    pass_through: false,
+    for_focus: false,
+    over_focused: OverFocused::Always,
+};
+
 const ESCAPE_PASS_THROUGH: KeyOptions = KeyOptions {
     scope: KeyScope::App,
     when: When::Always,
@@ -425,13 +434,20 @@ pub(crate) fn register_shell_shortcuts(
     bind("mod+shift+v", CommandId::OpenPreviewToSide);
 
     // --- 5. Zoom (`Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0`) & Typst Icon Size ---
-    bind("mod+=", CommandId::TypstPreviewZoomIn);
-    bind("mod+shift+=", CommandId::TypstPreviewZoomIn);
-    bind("mod+-", CommandId::TypstPreviewZoomOut);
-    bind("mod+shift+-", CommandId::TypstPreviewZoomOut);
+    // Zoom in/out enable native key repeat so holding `Ctrl+=` or `Ctrl+-` zooms continuously.
+    let bind_repeat = move |key: &'static str, cmd: CommandId| {
+        on_key_with(key, ALWAYS_OVERRIDE_REPEAT, move |_| {
+            handles.chord_pending.set(false);
+            dispatch(cmd);
+        });
+    };
+    bind_repeat("mod+=", CommandId::TypstPreviewZoomIn);
+    bind_repeat("mod+shift+=", CommandId::TypstPreviewZoomIn);
+    bind_repeat("mod+-", CommandId::TypstPreviewZoomOut);
+    bind_repeat("mod+shift+-", CommandId::TypstPreviewZoomOut);
     bind("mod+0", CommandId::TypstPreviewZoomReset);
-    bind("mod+alt+]", CommandId::IncreaseTypstIconSize);
-    bind("mod+alt+[", CommandId::DecreaseTypstIconSize);
+    bind_repeat("mod+alt+]", CommandId::IncreaseTypstIconSize);
+    bind_repeat("mod+alt+[", CommandId::DecreaseTypstIconSize);
     bind("mod+alt+0", CommandId::ResetTypstIconSize);
 
     // --- 5b. Workbench Power Tools (Fuzzy Picker, Workspace Replace, Diagnostics, Flash Jump, Zen Dim, Git Blame) ---

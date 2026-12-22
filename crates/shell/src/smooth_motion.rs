@@ -50,6 +50,68 @@ pub const EDITOR_ZOOM_SNAP_PT: f32 = 0.04;
 /// Snap threshold in percentage points for preview zoom convergence.
 pub const PREVIEW_ZOOM_SNAP_PCT: f32 = 0.25;
 
+/// Idle window (ms) after the last zoom input (`Ctrl+=`, `Ctrl+-`, `Ctrl+Wheel`) before the
+/// 120 Hz GPU compositor scale transform commits into a single crisp vector/font relayout.
+pub const GPU_ZOOM_SETTLE_DEBOUNCE_MS: u64 = 140;
+
+/// Upper live GPU-scale ratio before an intermediate crisp commit refreshes text/pages during
+/// long continuous zoom-in gestures (keeps text and pages sharp without stalling mid-gesture).
+pub const GPU_ZOOM_COMMIT_RATIO_HIGH: f32 = 1.65;
+
+/// Lower live GPU-scale ratio before an intermediate crisp commit refreshes text/pages during
+/// long continuous zoom-out gestures.
+pub const GPU_ZOOM_COMMIT_RATIO_LOW: f32 = 0.62;
+
+/// Critically damped GPU compositor spring (`zeta ~= 1.0`, `frame_rate: None` = full display
+/// 120/144/240 Hz refresh rate) used to animate live zoom scale transforms on the compositor
+/// thread with zero main-thread layout or text re-shaping work per frame.
+#[must_use]
+pub const fn gpu_zoom_spring() -> nsh_core::prelude::Spring {
+    nsh_core::prelude::Spring {
+        stiffness: 420.0,
+        damping: 41.0,
+        mass: 1.0,
+        velocity: None,
+        frame_rate: None,
+    }
+}
+
+/// Converts a platform [`nsh_core::WheelDelta`] from `Ctrl + Wheel` (notched mouse wheel,
+/// high-resolution free-spin wheel, or precision touchpad pinch) into signed zoom notches
+/// (`+1.0` = one standard notch zooming in, `-1.0` = one standard notch zooming out).
+///
+/// Preserves exact proportional magnitude for high-resolution `Points` deltas so precision
+/// wheels and touchpads glide smoothly instead of slamming to min/max zoom.
+#[must_use]
+pub fn wheel_delta_to_zoom_notches(delta: nsh_core::WheelDelta) -> f32 {
+    let (_, dy) = delta.xy();
+    if !dy.is_finite() || dy.abs() < 0.01 {
+        return 0.0;
+    }
+    match delta {
+        nsh_core::WheelDelta::Lines(_) => {
+            let raw = -dy / 3.0;
+            if raw.abs() < 0.5 {
+                raw.signum() * 0.5
+            } else {
+                raw.clamp(-4.0, 4.0)
+            }
+        }
+        nsh_core::WheelDelta::Points(_) => (-dy / 48.0).clamp(-3.0, 3.0),
+    }
+}
+
+/// Computes the vertical GPU translation (`ty`) that keeps content coordinate `anchor_cy`
+/// visually pinned at the exact same viewport pixel while scaling by `scale` around a
+/// top-center (`y = 0`) transform origin: `scale * anchor_cy + ty == anchor_cy`.
+#[must_use]
+pub fn compute_gpu_zoom_translate_y(scale: f32, anchor_cy: f32) -> f32 {
+    if !scale.is_finite() || !anchor_cy.is_finite() {
+        return 0.0;
+    }
+    (1.0 - scale) * anchor_cy.max(0.0)
+}
+
 /// Pure-Rust smooth vertical scroll controller supporting the "Rewind-and-Ease" algorithm
 /// for `nsh_base::editor()` as well as programmatic smooth glides (Go to Line, Outline, SyncTeX).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -977,5 +1039,59 @@ mod tests {
         }
         assert_eq!(s.visual_y, 0.0);
         assert_eq!(s.suppress_next_scroll_events, 0);
+    }
+
+    #[test]
+    fn wheel_delta_to_zoom_notches_scales_proportionally_for_notched_and_high_res_wheels() {
+        use nsh_core::WheelDelta;
+        use nsh_core::geometry::{point, px};
+
+        // Standard 3-line mouse wheel notch -> exact +/-1.0 notch.
+        assert!(
+            (wheel_delta_to_zoom_notches(WheelDelta::Lines(point(0.0, -3.0))) - 1.0).abs() < 1e-5
+        );
+        assert!(
+            (wheel_delta_to_zoom_notches(WheelDelta::Lines(point(0.0, 3.0))) + 1.0).abs() < 1e-5
+        );
+        // High-resolution wheel / precision touchpad pinch (proportional micro-deltas, never slammed).
+        let micro = wheel_delta_to_zoom_notches(WheelDelta::Points(point(px(0.0), px(-4.8))));
+        assert!(
+            (micro - 0.1).abs() < 1e-4,
+            "expected 0.1 notch, got {micro}"
+        );
+        let full_pt = wheel_delta_to_zoom_notches(WheelDelta::Points(point(px(0.0), px(-48.0))));
+        assert!((full_pt - 1.0).abs() < 1e-4);
+        // Zero / NaN deltas produce 0.0.
+        assert_eq!(
+            wheel_delta_to_zoom_notches(WheelDelta::Points(point(px(0.0), px(0.0)))),
+            0.0
+        );
+        assert_eq!(
+            wheel_delta_to_zoom_notches(WheelDelta::Lines(point(0.0, f32::NAN))),
+            0.0
+        );
+    }
+
+    #[test]
+    fn gpu_zoom_translate_y_pins_viewport_center_exactly() {
+        let anchor_cy = 4_400.0_f32;
+        for scale in [0.5_f32, 0.85, 1.0, 1.15, 1.5, 2.0] {
+            let ty = compute_gpu_zoom_translate_y(scale, anchor_cy);
+            let mapped = scale * anchor_cy + ty;
+            assert!(
+                (mapped - anchor_cy).abs() < 1e-3,
+                "anchor_cy drifted at scale={scale}: mapped={mapped} vs {anchor_cy}"
+            );
+        }
+        let sp = gpu_zoom_spring();
+        let zeta = sp.damping / (2.0 * (sp.stiffness * sp.mass).sqrt());
+        assert!(
+            (0.95..=1.08).contains(&zeta),
+            "zoom spring should be critically damped (zeta={zeta})"
+        );
+        assert!(
+            sp.frame_rate.is_none(),
+            "must run at native 120/240Hz refresh rate"
+        );
     }
 }

@@ -1644,12 +1644,16 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
         precise: event.precise,
         time,
     };
-    let scrolling = input.wheel.borrow().is_some()
-        || input
-            .latch
-            .borrow()
-            .as_ref()
-            .is_some_and(|(view, h, last)| latch_holds(*h, *last, horizontal, time) && shown(view));
+    let ctrl_zoom = event.modifiers.ctrl && !horizontal;
+    let scrolling = !ctrl_zoom
+        && (input.wheel.borrow().is_some()
+            || input
+                .latch
+                .borrow()
+                .as_ref()
+                .is_some_and(|(view, h, last)| {
+                    latch_holds(*h, *last, horizontal, time) && shown(view)
+                }));
     let routed = input.wheel_listener.borrow_mut().route(
         step,
         true,
@@ -1691,6 +1695,13 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     );
     let id = view.state().id;
     surface.event(id, EventKind::Wheel, EventPayload::Wheel(wheel));
+    if ctrl_zoom {
+        // Ctrl + vertical wheel was delivered to an explicit wheel zoom handler:
+        // consume it and drop any vertical scroll latch so NSH never starts a
+        // competing vertical scroll glide during zoom.
+        input.latch.borrow_mut().take();
+        return true;
+    }
     takes
 }
 
@@ -4780,5 +4791,45 @@ mod tests {
         );
         surface.tick();
         assert_eq!(scroll.state().scroll.as_ref().unwrap().zoom, 2.0);
+    }
+
+    #[test]
+    fn ctrl_wheel_with_listener_on_scroll_consumes_vertical_scroll() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        let scroll = view(
+            &surface.root,
+            40,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 300.0, 300.0),
+        );
+        scroll.state_mut().events.set(EventKind::Wheel, true);
+        crate::scroll::content(
+            &surface,
+            &scroll,
+            nsh_core::Size::new(Points(300.0), Points(2000.0)),
+        );
+
+        let mut mods = Modifiers::default();
+        mods.ctrl = true;
+        wheel(
+            &surface,
+            WheelEvent {
+                x: 150.0,
+                y: 150.0,
+                dx: 0.0,
+                dy: -48.0,
+                precise: false,
+                modifiers: mods,
+                time: 0.1,
+            },
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        surface.tick();
+        assert_eq!(
+            scroll.state().scroll.as_ref().unwrap().y.0,
+            0.0,
+            "Ctrl+Wheel handled by on_wheel must not trigger a competing vertical scroll glide"
+        );
     }
 }

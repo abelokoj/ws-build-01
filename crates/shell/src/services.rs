@@ -859,6 +859,23 @@ impl ShellServices {
         clamped
     }
 
+    /// Updates the in-memory Typst icon & math symbol size and returns a snapshot
+    /// `(clamped_px, settings, workspace_root, use_global)` for off-thread debounced
+    /// persistence without blocking the UI thread during rapid `Ctrl+=`/`Ctrl+-` zoom.
+    pub fn stage_typst_icon_size(&mut self, size_px: u16) -> (u16, UserSettings, PathBuf, bool) {
+        let clamped = size_px.clamp(
+            crate::settings::TYPST_ICON_SIZE_MIN,
+            crate::settings::TYPST_ICON_SIZE_MAX,
+        );
+        self.user_settings.typst_icon_size_px = clamped;
+        (
+            clamped,
+            self.user_settings.clone(),
+            self.workspace_root.clone(),
+            self.use_global_settings,
+        )
+    }
+
     /// Clamps and persists the user's Home / Start Page icon size (`14..=40` px, default `24`).
     pub fn save_start_page_icon_size(&mut self, size_px: u16) -> u16 {
         let clamped = size_px.clamp(

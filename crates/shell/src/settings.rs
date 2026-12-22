@@ -311,7 +311,9 @@ pub struct UserSettings {
     pub remember_last_session: bool,
     /// Enable smooth GPU cursor trail, panel resize, and modal entrance animations.
     pub cursor_motion_enabled: bool,
-    /// Visual style of the GPU cursor animation (`"comet" | "line" | "glow"`).
+    /// Visual style of the GPU cursor trail (`"off"`, `"elastic"` default, `"meteor"`, `"ember"`,
+    /// `"stardust"`, `"afterglow"`, `"ripple"`, `"ink"`, `"laser"`, `"crosshair"`, `"pulse"`,
+    /// `"breeze"`, `"dust"`, `"tornado"`).
     pub cursor_motion_style: String,
     /// Default format string used for Quick Insert Date & Time (`Ctrl+Shift+Alt+D`).
     pub datetime_default_format: String,
@@ -409,7 +411,7 @@ impl Default for UserSettings {
             typst_on_paste_dir: "$root/assets".to_owned(),
             remember_last_session: true,
             cursor_motion_enabled: true,
-            cursor_motion_style: "comet".to_owned(),
+            cursor_motion_style: "elastic".to_owned(),
             datetime_default_format: DEFAULT_DATETIME_FORMAT.to_owned(),
             datetime_use_utc: false,
             datetime_custom_presets: Vec::new(),
@@ -1025,7 +1027,7 @@ mod tests {
             typst_on_paste_dir: "$root/images".to_owned(),
             remember_last_session: false,
             cursor_motion_enabled: false,
-            cursor_motion_style: "line".to_owned(),
+            cursor_motion_style: "tornado".to_owned(),
             datetime_default_format: "GGGG-[W]WW-E HH:mm".to_owned(),
             datetime_use_utc: true,
             datetime_custom_presets: vec![SavedDateTimePreset {

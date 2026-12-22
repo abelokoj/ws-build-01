@@ -2033,14 +2033,44 @@ mod tests {
             .expect("switch to Typst & Preview section");
         h.wait_for("Smooth Cursor & UI Motion")
             .expect("Smooth Cursor & UI Motion toggle row in Settings");
-        h.wait_for("Comet")
-            .expect("default Comet cursor animation segment");
-        h.press("Path Line")
-            .expect("select Path Line cursor style segment");
-        h.press("Glow Pulse")
-            .expect("select Glow Pulse cursor style segment");
-        h.press("Comet")
-            .expect("restore Comet cursor style segment");
+        h.wait_for("Elastic")
+            .expect("default Elastic cursor trail segment");
+        h.wait_for("id:cursor-trail-live-preview")
+            .expect("live interactive 2x7 cursor trail gallery in Settings");
+        h.wait_for("id:cursor-trail-card-elastic")
+            .expect("Elastic card mounted in Settings live gallery");
+        h.press("id:cursor-trail-card-meteor")
+            .expect("select Meteor via Settings live gallery card");
+        h.press("id:cursor-trail-card-ember")
+            .expect("select Ember via Settings live gallery card");
+        h.press("id:cursor-trail-card-stardust")
+            .expect("select Stardust via Settings live gallery card");
+        h.press("id:cursor-trail-card-afterglow")
+            .expect("select Afterglow via Settings live gallery card");
+        h.press("id:cursor-trail-card-ripple")
+            .expect("select Ripple via Settings live gallery card");
+        h.press("id:cursor-trail-card-ink")
+            .expect("select Ink via Settings live gallery card");
+        h.press("id:cursor-trail-card-laser")
+            .expect("select Laser via Settings live gallery card");
+        h.press("id:cursor-trail-card-crosshair")
+            .expect("select Crosshair via Settings live gallery card");
+        h.press("id:cursor-trail-card-pulse")
+            .expect("select Pulse via Settings live gallery card");
+        h.press("id:cursor-trail-card-breeze")
+            .expect("select Breeze via Settings live gallery card");
+        h.press("id:cursor-trail-card-dust")
+            .expect("select Dust via Settings live gallery card");
+        h.press("id:cursor-trail-card-tornado")
+            .expect("select Tornado via Settings live gallery card");
+        h.press("id:cursor-trail-style-off")
+            .expect("select Off cursor trail segment");
+        h.press("id:cursor-trail-card-elastic")
+            .expect("restore default Elastic via Settings live gallery card");
+        h.press("id:cursor-trail-preview-jump-btn")
+            .expect("trigger synchronized Jump All across all 14 gallery cards");
+        h.press("id:cursor-trail-preview-auto-btn")
+            .expect("toggle Auto demo in Settings live gallery");
         h.press_key("escape").expect("Escape closes settings");
     }
 

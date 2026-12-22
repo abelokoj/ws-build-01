@@ -585,10 +585,20 @@ pub(crate) fn wheel_notch(
     Some((d.x.0, d.y.0))
 }
 
-/// A mouse wheel's notch, `(dx, dy)` points: an animated scroll, which
-/// later notches retarget.
+/// A mouse wheel's notch, `(dx, dy)` points: uses velocity-preserving smooth
+/// wheel glide for regular scroll views (so rapid notches flow into a single
+/// continuous 120 Hz+ curve without restarting from zero velocity), falling
+/// back to discrete stepping for snapping, paging, or zooming views.
 pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
-    shared::wheel_step(&Host::new(surface, view), point(Points(dx), Points(dy)));
+    let host = Host::new(surface, view);
+    let can_glide = host
+        .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
+        .unwrap_or(false);
+    if can_glide {
+        shared::wheel_smooth(&host, point(Points(dx), Points(dy)));
+    } else {
+        shared::wheel_step(&host, point(Points(dx), Points(dy)));
+    }
 }
 
 /// The touchpad scroll ended, its system glide spent: a snapping view

@@ -38,17 +38,24 @@ use ecclesia_ui::controls::{
 use ecclesia_ui::icons::{Icon, icon_view, icon_view_sized};
 use nsh_base::{MarkdownOptions, button, input, text_view, theme};
 use nsh_core::element::{AdaptiveColor, BorderCurve, ImageSrc, TouchClaim};
-use nsh_core::geometry::{deg, point};
+use nsh_core::geometry::{Percentage, deg, point};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
+use crate::smooth_motion::{
+    GPU_ZOOM_COMMIT_RATIO_HIGH, GPU_ZOOM_COMMIT_RATIO_LOW, GPU_ZOOM_SETTLE_DEBOUNCE_MS,
+    gpu_zoom_spring, wheel_delta_to_zoom_notches,
+};
+
 /// Per-frame exponential ease factor for 60Hz smooth preview zoom (mirrors `smooth_motion`).
+#[cfg(test)]
 const PREVIEW_ZOOM_EASE_FACTOR: f32 = 0.28;
 
 /// Snap threshold in percentage points for smooth preview zoom convergence.
 const PREVIEW_ZOOM_SNAP_PCT: f32 = 0.25;
 
 /// Self-contained preview zoom easing state aligned with `smooth_motion::SmoothZoomState`.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PreviewZoomEasier {
     current_pct: f32,
@@ -56,6 +63,7 @@ struct PreviewZoomEasier {
     animating: bool,
 }
 
+#[cfg(test)]
 impl PreviewZoomEasier {
     fn new(initial_pct: f32) -> Self {
         let clamped = if initial_pct.is_finite() {
@@ -79,13 +87,6 @@ impl PreviewZoomEasier {
         if !self.animating {
             self.current_pct = self.target_pct;
         }
-    }
-
-    fn nudge(&mut self, delta_pct: f32) {
-        if !delta_pct.is_finite() {
-            return;
-        }
-        self.set_target(self.target_pct + delta_pct);
     }
 
     fn step_frame_dt(&mut self, dt_factor: f32) -> (bool, f32) {
@@ -2094,71 +2095,95 @@ fn render_preview_viewport_core(
         });
     }
 
-    // Smooth 60Hz zoom controller driving continuous fractional `zoom_f32` transitions with
-    // viewport-centered scroll anchoring.
-    let smooth_zoom = Rc::new(RefCell::new(PreviewZoomEasier::new(
-        zoom_f32.get_untracked(),
-    )));
-    let zoom_pump_running = Rc::new(Cell::new(false));
+    // True 120/240 Hz compositor-thread GPU zoom rig for the Typst preview:
+    // During active `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel` zoom gestures, `gpu_zoom_scale`
+    // springs smoothly on NSH's native `DwmFlush` compositor thread while `gpu_zoom_ty` pins the
+    // viewport center in exact lockstep (`(scale - 1.0) * -anchor_cy`), performing ZERO per-frame
+    // layout passes, ZERO `on_scroll` storms, and ZERO mid-zoom CPU rasterization. Once the
+    // gesture settles (`GPU_ZOOM_SETTLE_DEBOUNCE_MS`), we commit `zoom_f32`, anchored scroll, and
+    // a single crisp 1:1 HiDPI sharpen pass atomically.
+    let gpu_zoom_scale = animated_value(1.0_f32);
+    let gpu_zoom_neg_anchor_cy = animated_value(0.0_f32);
+    let gpu_zoom_ty = gpu_zoom_scale.sub(1.0_f32).mul(&gpu_zoom_neg_anchor_cy);
+    let target_zoom_pct = Rc::new(Cell::new(zoom_f32.get_untracked().clamp(50.0, 300.0)));
+    let zoom_gesture_seq = Rc::new(Cell::new(0_u64));
+    let zoom_gesture_active = Rc::new(Cell::new(false));
 
-    let kick_zoom_pump = {
-        let smooth_ref = Rc::clone(&smooth_zoom);
-        let running_ref = Rc::clone(&zoom_pump_running);
+    let commit_preview_zoom_now = {
         let sy_ref = Rc::clone(&last_scroll_y);
         let virtual_sy_ref = Rc::clone(&zoom_virtual_scroll_y);
         let vh_ref = Rc::clone(&last_viewport_h);
-        let build_req_pump = build_raster_req.clone();
-        move || {
-            if virtual_sy_ref.get().is_none() {
-                virtual_sy_ref.set(Some(sy_ref.get()));
+        let active_ref = Rc::clone(&zoom_gesture_active);
+        let target_ref = Rc::clone(&target_zoom_pct);
+        let build_req_commit = build_raster_req.clone();
+        move |final_pct: f32| {
+            let clamped = final_pct.clamp(50.0, 300.0);
+            target_ref.set(clamped);
+            let prev_pct = zoom_f32.get_untracked();
+            gpu_zoom_scale.set(1.0);
+            if (clamped - prev_pct).abs() >= 0.05 {
+                let base_sy = virtual_sy_ref.get().unwrap_or_else(|| sy_ref.get());
+                let anchored = anchor_preview_scroll_y(base_sy, prev_pct, clamped, vh_ref.get());
+                zoom_f32.set(clamped);
+                sy_ref.set(anchored);
+                scroll_ref.scroll_to(point(px(0.0), px(anchored)), false);
+                if (anchored - preview_scroll_y.get_untracked()).abs() > 2.0 {
+                    preview_scroll_y.set(anchored);
+                }
             }
-            if running_ref.get() {
+            virtual_sy_ref.set(None);
+            active_ref.set(false);
+            let settled_pct = zoom_f32.get_untracked();
+            let (lo, hi) = visible_window.get_untracked();
+            on_zoom_settled(build_req_commit(lo, hi, settled_pct));
+        }
+    };
+
+    let animate_preview_zoom_to = {
+        let sy_ref = Rc::clone(&last_scroll_y);
+        let virtual_sy_ref = Rc::clone(&zoom_virtual_scroll_y);
+        let vh_ref = Rc::clone(&last_viewport_h);
+        let target_ref = Rc::clone(&target_zoom_pct);
+        let seq_ref = Rc::clone(&zoom_gesture_seq);
+        let active_ref = Rc::clone(&zoom_gesture_active);
+        let commit_fn = commit_preview_zoom_now.clone();
+        move |raw_target_pct: f32| {
+            let target = raw_target_pct.clamp(50.0, 300.0);
+            target_ref.set(target);
+            if !active_ref.get() {
+                let base_sy = sy_ref.get();
+                virtual_sy_ref.set(Some(base_sy));
+                let anchor_cy = (base_sy + vh_ref.get() * 0.5 - PREVIEW_OUTER_PAD_PX).max(0.0);
+                gpu_zoom_neg_anchor_cy.set(-anchor_cy);
+                active_ref.set(true);
+            }
+            let committed = zoom_f32.get_untracked().max(1.0);
+            let ratio = (target / committed).clamp(0.45, 2.25);
+            let seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(seq);
+
+            if (target - committed).abs() < PREVIEW_ZOOM_SNAP_PCT {
+                gpu_zoom_scale.set(1.0);
+                virtual_sy_ref.set(None);
+                active_ref.set(false);
                 return;
             }
-            running_ref.set(true);
-            let smooth = Rc::clone(&smooth_ref);
-            let running = Rc::clone(&running_ref);
-            let sy_cell = Rc::clone(&sy_ref);
-            let virtual_sy = Rc::clone(&virtual_sy_ref);
-            let vh_cell = Rc::clone(&vh_ref);
-            let build_req = build_req_pump.clone();
-            spawn(async move {
-                let mut last_tick = std::time::Instant::now();
-                loop {
-                    next_frame().await;
-                    let now = std::time::Instant::now();
-                    let dt_secs = now.saturating_duration_since(last_tick).as_secs_f32();
-                    last_tick = now;
-                    let dt_factor = (dt_secs * 60.0).clamp(0.1, 4.0);
 
-                    let prev_pct = zoom_f32.get_untracked();
-                    let (updated, next_pct) = smooth.borrow_mut().step_frame_dt(dt_factor);
-                    if !updated {
-                        break;
-                    }
-                    if (next_pct - prev_pct).abs() > 0.001 {
-                        zoom_f32.set(next_pct);
-                        let base_sy = virtual_sy.get().unwrap_or_else(|| sy_cell.get());
-                        let anchored =
-                            anchor_preview_scroll_y(base_sy, prev_pct, next_pct, vh_cell.get());
-                        virtual_sy.set(Some(anchored));
-                        sy_cell.set(anchored);
-                        scroll_ref.scroll_to(point(px(0.0), px(anchored)), false);
-                        if (anchored - preview_scroll_y.get_untracked()).abs() > 2.0 {
-                            preview_scroll_y.set(anchored);
-                        }
-                    }
-                    if !smooth.borrow().animating {
-                        break;
-                    }
+            if ratio >= GPU_ZOOM_COMMIT_RATIO_HIGH || ratio <= GPU_ZOOM_COMMIT_RATIO_LOW {
+                commit_fn(target);
+                return;
+            }
+
+            let _ = gpu_zoom_scale.spring(ratio, gpu_zoom_spring());
+            let seq_check = Rc::clone(&seq_ref);
+            let target_read = Rc::clone(&target_ref);
+            let commit_settle = commit_fn.clone();
+            spawn(async move {
+                timer(Duration::from_millis(GPU_ZOOM_SETTLE_DEBOUNCE_MS)).await;
+                if seq_check.get() != seq {
+                    return;
                 }
-                virtual_sy.set(None);
-                running.set(false);
-                // Trigger exact-1:1 HiDPI vector re-rasterization (full base + cropped viewport
-                // band at high zoom) once the smooth zoom transition settles.
-                let settled_pct = zoom_f32.get_untracked();
-                let (lo, hi) = visible_window.get_untracked();
-                on_zoom_settled(build_req(lo, hi, settled_pct));
+                commit_settle(target_read.get());
             });
         }
     };
@@ -2170,7 +2195,9 @@ fn render_preview_viewport_core(
     // scroll-anchoring pump so the page never bounces, and memoizing `has_pages` so lazy
     // off-screen page rasterization never wakes this effect during scrolling.
     {
-        let smooth_fit = Rc::clone(&smooth_zoom);
+        let target_fit = Rc::clone(&target_zoom_pct);
+        let seq_fit = Rc::clone(&zoom_gesture_seq);
+        let active_fit = Rc::clone(&zoom_gesture_active);
         let virtual_sy_fit = Rc::clone(&zoom_virtual_scroll_y);
         let build_req_fit = build_raster_req.clone();
         effect(move || {
@@ -2185,12 +2212,10 @@ fn render_preview_viewport_core(
             let target = compute_fit_width_zoom_for_viewport(vw, sm);
             let cur = zoom_f32.get_untracked();
             if (target - cur).abs() >= 1.5 {
-                {
-                    let mut st = smooth_fit.borrow_mut();
-                    st.current_pct = target;
-                    st.target_pct = target;
-                    st.animating = false;
-                }
+                seq_fit.set(seq_fit.get().wrapping_add(1));
+                target_fit.set(target);
+                active_fit.set(false);
+                gpu_zoom_scale.set(1.0);
                 virtual_sy_fit.set(None);
                 zoom_f32.set(target);
                 let rounded = target.round().clamp(50.0, 300.0) as u32;
@@ -2204,31 +2229,25 @@ fn render_preview_viewport_core(
     }
 
     // Whenever discrete `zoom_percent` changes (toolbar +/- / Fit Page / shortcuts) while
-    // Fit-Width is inactive, smoothly ease `zoom_f32` toward the new target without fighting
-    // fractional Fit-Width targets or active `Ctrl + Wheel` nudges.
+    // Fit-Width is inactive, smoothly spring the GPU zoom scale toward the new target without
+    // fighting fractional Fit-Width targets or active `Ctrl + Wheel` nudges.
     {
-        let smooth_eff = Rc::clone(&smooth_zoom);
-        let kick_eff = kick_zoom_pump.clone();
+        let target_eff = Rc::clone(&target_zoom_pct);
+        let active_eff = Rc::clone(&zoom_gesture_active);
+        let animate_eff = animate_preview_zoom_to.clone();
         effect(move || {
             let target = zoom_percent.get() as f32;
             if fit_width_active.get_untracked() {
                 return;
             }
-            let already_headed_there = {
-                let st = smooth_eff.borrow();
-                st.animating && (st.target_pct.round() - target).abs() < 0.5
-            };
+            let already_headed_there =
+                active_eff.get() && (target_eff.get().round() - target).abs() < 0.5;
             if already_headed_there {
                 return;
             }
             let cur = zoom_f32.get_untracked();
             if (target - cur).abs() >= PREVIEW_ZOOM_SNAP_PCT {
-                {
-                    let mut st = smooth_eff.borrow_mut();
-                    st.current_pct = cur;
-                    st.set_target(target);
-                }
-                kick_eff();
+                animate_eff(target);
             }
         });
     }
@@ -2323,8 +2342,12 @@ fn render_preview_viewport_core(
     // the root-owned single-flight worker so effect re-runs never cancel in-flight rasterization!
     {
         let build_req_lazy = build_raster_req.clone();
+        let active_lazy = Rc::clone(&zoom_gesture_active);
         effect(move || {
             let (lo, hi) = visible_window.get();
+            if active_lazy.get() {
+                return;
+            }
             let z = zoom_f32.get_untracked();
             let req = build_req_lazy(lo, hi, z);
             let target_band_bucket = (req.exact_scale * 100.0).round() as u32;
@@ -2387,10 +2410,14 @@ fn render_preview_viewport_core(
     let dpr_on_layout = Rc::clone(&last_dpr_x100);
     let build_req_on_layout = build_raster_req;
     let refresh_on_layout = refresh_window;
-    let smooth_on_wheel = Rc::clone(&smooth_zoom);
+    let target_on_wheel = Rc::clone(&target_zoom_pct);
+    let active_on_wheel = Rc::clone(&zoom_gesture_active);
+    let seq_on_wheel = Rc::clone(&zoom_gesture_seq);
     let sy_on_wheel = Rc::clone(&last_scroll_y);
     let virtual_sy_on_wheel = Rc::clone(&zoom_virtual_scroll_y);
-    let kick_on_wheel = kick_zoom_pump;
+    let animate_on_wheel = animate_preview_zoom_to;
+    let commit_on_wheel = commit_preview_zoom_now;
+    let active_on_scroll = Rc::clone(&zoom_gesture_active);
 
     view()
         .test_id("typst-preview-viewport")
@@ -2668,6 +2695,9 @@ fn render_preview_viewport_core(
                         vh_on_scroll.set(e.size.height.0);
                     }
                     refresh_on_scroll();
+                    if active_on_scroll.get() {
+                        return;
+                    }
                     // Coalesced 80ms scroll-settle refresh for high-zoom 1:1 HiDPI viewport bands:
                     // at most ONE timer task exists during continuous wheel scrolling, and micro-
                     // scrolls inside the ±180 DIP cushion trigger zero re-rasterization.
@@ -2736,33 +2766,32 @@ fn render_preview_viewport_core(
                 .on_wheel(move |e: &WheelEvent| {
                     let (_, dy) = e.delta.xy();
                     if e.modifiers.ctrl || e.modifiers.cmd {
-                        let delta_pct = if dy < 0.0 {
-                            10.0_f32
-                        } else if dy > 0.0 {
-                            -10.0_f32
-                        } else {
-                            0.0_f32
-                        };
-                        if delta_pct.abs() > 0.0 {
+                        let notches = wheel_delta_to_zoom_notches(e.delta);
+                        if notches.abs() > 0.001 {
                             let hold_sy =
                                 virtual_sy_on_wheel.get().unwrap_or_else(|| sy_on_wheel.get());
                             virtual_sy_on_wheel.set(Some(hold_sy));
-                            // Interrupt NSH's concurrent vertical wheel step in the same mount
-                            // flush so `Ctrl + Wheel` zooms cleanly around the viewport center.
+                            // Cross-platform safety hold (Windows already consumes Ctrl+Wheel
+                            // before wheel_input runs).
                             scroll_ref.scroll_to(point(px(0.0), px(hold_sy)), false);
                             fit_width_active.set(false);
-                            let target_u32 = {
-                                let mut st = smooth_on_wheel.borrow_mut();
-                                st.current_pct = zoom_f32.get_untracked();
-                                st.nudge(delta_pct);
-                                st.target_pct.round().clamp(50.0, 300.0) as u32
+                            let base_target = if active_on_wheel.get() {
+                                target_on_wheel.get()
+                            } else {
+                                zoom_f32.get_untracked()
                             };
+                            let next_target = (base_target + notches * 10.0).clamp(50.0, 300.0);
+                            animate_on_wheel(next_target);
+                            let target_u32 = next_target.round().clamp(50.0, 300.0) as u32;
                             if zoom_percent.get_untracked() != target_u32 {
                                 zoom_percent.set(target_u32);
                             }
-                            kick_on_wheel();
                         }
                     } else if dy.abs() > 0.0 {
+                        if active_on_wheel.get() {
+                            seq_on_wheel.set(seq_on_wheel.get().wrapping_add(1));
+                            commit_on_wheel(target_on_wheel.get());
+                        }
                         last_user_scroll_at.set(Some(std::time::Instant::now()));
                     }
                 })
@@ -2963,6 +2992,13 @@ fn render_preview_viewport_core(
                                     .flex_col()
                                     .items_center()
                                     .gap(px(PREVIEW_PAGE_GAP_PX))
+                                    .transform_origin(nsh_core::TransformOrigin {
+                                        x: DefiniteLength::Fraction(Percentage(0.5)),
+                                        y: DefiniteLength::Fraction(Percentage(0.0)),
+                                        z: px(0.0),
+                                    })
+                                    .bind_translate_y(&gpu_zoom_ty)
+                                    .bind_scale(&gpu_zoom_scale)
                                     .child(each(
                                         move || live_state.with(|s| s.pages.clone()),
                                         |p: &RenderedTypstPage| p.page_index,

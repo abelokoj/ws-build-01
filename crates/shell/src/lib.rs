@@ -225,7 +225,11 @@ use settings_ui::{
     SettingsModalState, TypstExperienceSettings, settings_modal_fallback_view,
     settings_window_body_view,
 };
-use smooth_motion::{SmoothScrollState, SmoothZoomState, compute_anchored_scroll_y};
+use smooth_motion::{
+    DEFAULT_EDITOR_FONT_PT, GPU_ZOOM_COMMIT_RATIO_HIGH, GPU_ZOOM_COMMIT_RATIO_LOW,
+    GPU_ZOOM_SETTLE_DEBOUNCE_MS, MAX_EDITOR_FONT_PT, MIN_EDITOR_FONT_PT, SmoothScrollState,
+    compute_anchored_scroll_y, gpu_zoom_spring, wheel_delta_to_zoom_notches,
+};
 use split_diff::{
     SplitDiffAction, SplitDiffModalState, SplitDiffSource, compute_split_diff,
     split_diff_modal_view,
@@ -658,9 +662,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let cursor_rig = CursorTrailRig::new();
     let smooth_scroll = signal(SmoothScrollState::new());
     let smooth_scroll_pumping = signal(false);
-    let smooth_zoom = signal(SmoothZoomState::new());
-    let smooth_zoom_pumping = signal(false);
+    let editor_target_font_pt = signal(editor_font_size.get_untracked());
+    let editor_zoom_scale = animated_value(1.0_f32);
+    let editor_zoom_seq = signal(0_u64);
     let editor_zoom_anchor_y = signal(None::<f32>);
+    let typst_icon_size_save_seq = signal(0_u64);
+    let session_save_seq = signal(0_u64);
     let editor_scroll_x = signal(0.0_f32);
     let editor_scroll_max_y = signal(0.0_f32);
     let editor_viewport_h = signal(640.0_f32);
@@ -1337,7 +1344,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             next.preview_bg_theme = Some(typst_preview_bg_theme.get_untracked().id().to_owned());
             next.preview_html_mode = typst_live.with_untracked(|s| s.html_preview_mode);
             next.editor_font_size_x10 =
-                Some((editor_font_size.get_untracked() * 10.0).round() as u32);
+                Some((editor_target_font_pt.get_untracked() * 10.0).round() as u32);
             next.markdown_view_mode = Some(md_mode_to_key(md_mode.get_untracked()));
             next.terminal_open = terminal_open.get_untracked();
             next.hex_mode = hex_mode.get_untracked();
@@ -1351,6 +1358,94 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             session_summary.set(next.summary_label());
             if let Some(path) = target_path {
                 let _ = next.save_to_path(&path);
+            }
+        }
+    };
+
+    // Debounced off-thread session saver: updates the in-memory close-flush snapshot immediately
+    // so closing the app even 1ms after zooming still persists the exact latest state, while
+    // moving actual JSON disk writes off the UI thread after a 250ms quiet window (0 disk I/O
+    // stalls during 120 Hz zoom or rapid UI interactions).
+    let persist_session_state_debounced = move || {
+        let remember = remember_last_session.get_untracked();
+        let prev = last_session_state.get_untracked();
+        let mut next = prev.clone();
+        next.remember_last_session = remember;
+        if remember {
+            let ws = services.with(|s| s.workspace_root.clone());
+            next.last_workspace_root = Some(ws.clone());
+            let cur_line0 = current_cursor_line.get_untracked().saturating_sub(1);
+            let cur_col0 = current_cursor_col.get_untracked();
+            let active_tid = active_tab_id.get_untracked();
+
+            let mut open_tabs: Vec<SavedSessionTab> = Vec::new();
+            let mut active_disk_path: Option<PathBuf> = None;
+            wb.with_untracked(|w| {
+                for tab in &w.tabs {
+                    if let TabKind::File { path: Some(p) } = &tab.kind {
+                        let pb = PathBuf::from(p);
+                        let is_active = Some(tab.id) == active_tid;
+                        let (c_line, c_col) = if is_active {
+                            (cur_line0, cur_col0)
+                        } else {
+                            prev.open_tabs
+                                .iter()
+                                .find(|st| st.path == pb)
+                                .map_or((0, 0), |st| (st.cursor_line, st.cursor_col))
+                        };
+                        let preview_open = preview_area.with_untracked(|pa| pa.has_tab(tab.id));
+                        if is_active {
+                            active_disk_path = Some(pb.clone());
+                        }
+                        open_tabs.push(SavedSessionTab {
+                            path: pb,
+                            cursor_line: c_line,
+                            cursor_col: c_col,
+                            preview_open,
+                        });
+                    }
+                }
+            });
+
+            next.open_tabs = open_tabs;
+            if let Some(doc) = active_disk_path {
+                next.last_document_path = Some(doc);
+                next.last_cursor_line = cur_line0;
+                next.last_cursor_col = cur_col0;
+            }
+            next.sidebar_panel = Some(side_panel_to_key(active_panel.get_untracked()));
+            next.preview_zoom_percent = Some(typst_zoom.get_untracked());
+            next.preview_fit_width = Some(preview_fit_width.get_untracked());
+            next.preview_dark_mode = Some(typst_preview_dark.get_untracked());
+            next.preview_bg_theme = Some(typst_preview_bg_theme.get_untracked().id().to_owned());
+            next.preview_html_mode = typst_live.with_untracked(|s| s.html_preview_mode);
+            next.editor_font_size_x10 =
+                Some((editor_target_font_pt.get_untracked() * 10.0).round() as u32);
+            next.markdown_view_mode = Some(md_mode_to_key(md_mode.get_untracked()));
+            next.terminal_open = terminal_open.get_untracked();
+            next.hex_mode = hex_mode.get_untracked();
+            next.start_page_open = home_open.get_untracked();
+        }
+        let target_path = session_file_sig.get_untracked();
+        update_close_flush_snapshot(target_path.as_ref(), &next);
+        let needs_initial_write = target_path.as_ref().is_some_and(|p| !p.exists());
+        if next != prev || needs_initial_write {
+            last_session_state.set(next.clone());
+            session_summary.set(next.summary_label());
+            if let Some(path) = target_path {
+                let seq = session_save_seq.get_untracked().wrapping_add(1);
+                session_save_seq.set(seq);
+                spawn(async move {
+                    timer(Duration::from_millis(250)).await;
+                    if session_save_seq.get_untracked() != seq {
+                        return;
+                    }
+                    let snapshot = last_session_state.get_untracked();
+                    let _ = blocking(move || {
+                        let _ = snapshot.save_to_path(&path);
+                    })
+                    .await;
+                });
             }
         }
     };
@@ -1461,62 +1556,104 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         });
     };
 
-    // 60/120 Hz silky-smooth editor zoom pump with lossless floating-point viewport-center scroll
-    // anchoring (preview zoom is driven exclusively by `typst_preview.rs`'s single pump so two
-    // competing loops never fight over `typst_zoom_f32`).
-    let pump_smooth_zoom = move || {
-        if smooth_zoom_pumping.get_untracked() {
-            return;
+    // Zero-lag reactive update + 250ms debounced off-thread disk persistence for toolbar/rail
+    // icon sizing so rapid `Ctrl+=` / `Ctrl+-` zoom steps never block the UI thread on disk I/O.
+    let set_typst_icon_size_debounced = move |next_px: u16| -> u16 {
+        let clamped = next_px.clamp(settings::TYPST_ICON_SIZE_MIN, settings::TYPST_ICON_SIZE_MAX);
+        if typst_icon_size_px.get_untracked() != clamped {
+            typst_icon_size_px.set(clamped);
         }
-        smooth_zoom_pumping.set(true);
+        let next_seq = typst_icon_size_save_seq.get_untracked().wrapping_add(1);
+        typst_icon_size_save_seq.set(next_seq);
         spawn(async move {
-            let mut last_tick = std::time::Instant::now();
-            loop {
-                next_frame().await;
-                let now = std::time::Instant::now();
-                let dt_secs = now.saturating_duration_since(last_tick).as_secs_f32();
-                last_tick = now;
-                let dt_factor = (dt_secs * 60.0).clamp(0.1, 4.0);
-
-                let old_pt = editor_font_size.get_untracked();
-                let mut updated = false;
-                let mut next_pt = old_pt;
-                let mut still_animating = false;
-                smooth_zoom.update(|z| {
-                    let (u, pt, _) = z.step_frame_dt(dt_factor);
-                    updated = u;
-                    next_pt = pt;
-                    still_animating = z.animating;
-                });
-                if updated && (next_pt - old_pt).abs() > 0.001 {
-                    let base_y = editor_zoom_anchor_y.get_untracked().unwrap_or_else(|| {
-                        editor_ref
-                            .api::<EditorApi>()
-                            .map_or(0.0, |api| api.scroll_offset().y.0)
-                    });
-                    let vh = editor_viewport_h.get_untracked();
-                    let anchored_y = compute_anchored_scroll_y(base_y, old_pt, next_pt, vh);
-                    editor_zoom_anchor_y.set(Some(anchored_y));
-                    editor_font_size.set(next_pt);
-                    if let Some(api) = editor_ref.api::<EditorApi>() {
-                        let x = editor_scroll_x.get_untracked();
-                        let max_y = editor_scroll_max_y.get_untracked().max(anchored_y);
-                        smooth_scroll.update(|st| {
-                            st.record_programmatic_scroll(anchored_y, max_y);
-                            st.visual_y = anchored_y;
-                            st.target_y = anchored_y;
-                            st.animating = false;
-                        });
-                        api.set_scroll_offset(nsh_core::geometry::point(px(x), px(anchored_y)));
-                    }
-                }
-                if !still_animating {
-                    break;
-                }
+            timer(Duration::from_millis(250)).await;
+            if typst_icon_size_save_seq.get_untracked() != next_seq {
+                return;
             }
-            editor_zoom_anchor_y.set(None);
-            smooth_zoom_pumping.set(false);
+            let target = typst_icon_size_px.get_untracked();
+            let (_, snapshot, ws_root, save_global) =
+                services.with_mut(|mut s| s.stage_typst_icon_size(target));
+            let _ = blocking(move || {
+                let _ = snapshot.save(&ws_root);
+                if save_global {
+                    let _ = snapshot.save_global();
+                }
+            })
+            .await;
         });
+        clamped
+    };
+
+    // Atomically commits the live GPU-scaled editor zoom into a single crisp DirectWrite font
+    // size update with exact viewport-center scroll anchoring (eliminating per-frame editor
+    // relayout, syntax re-highlighting, and decoration rescans during 120 Hz zoom gestures).
+    let commit_editor_zoom_now = move |final_pt: f32| {
+        let clamped_pt = final_pt.clamp(MIN_EDITOR_FONT_PT, MAX_EDITOR_FONT_PT);
+        let old_pt = editor_font_size.get_untracked();
+        editor_zoom_scale.set(1.0);
+        if (clamped_pt - old_pt).abs() >= 0.01 {
+            let base_y = editor_zoom_anchor_y.get_untracked().unwrap_or_else(|| {
+                editor_ref
+                    .api::<EditorApi>()
+                    .map_or(0.0, |api| api.scroll_offset().y.0)
+            });
+            let vh = editor_viewport_h.get_untracked();
+            let anchored_y = compute_anchored_scroll_y(base_y, old_pt, clamped_pt, vh);
+            editor_font_size.set(clamped_pt);
+            if let Some(api) = editor_ref.api::<EditorApi>() {
+                let x = editor_scroll_x.get_untracked();
+                let max_y = editor_scroll_max_y.get_untracked().max(anchored_y);
+                smooth_scroll.update(|st| {
+                    st.record_programmatic_scroll(anchored_y, max_y);
+                    st.visual_y = anchored_y;
+                    st.target_y = anchored_y;
+                    st.animating = false;
+                });
+                api.set_scroll_offset(nsh_core::geometry::point(px(x), px(anchored_y)));
+            }
+            cursor_rig.reset();
+        }
+        editor_zoom_anchor_y.set(None);
+    };
+
+    // True 120/240 Hz compositor-thread GPU zoom for the code editor: drives a critically damped
+    // GPU scale spring (`AnimatedValue::spring`) during active `Ctrl+=`/`Ctrl+-`/`Ctrl+Wheel`
+    // input with zero per-frame layout, syntax re-highlighting, or disk I/O, then commits crisp
+    // vector text once after the gesture settles (`GPU_ZOOM_SETTLE_DEBOUNCE_MS`).
+    let animate_editor_zoom_to = move |raw_target_pt: f32| -> f32 {
+        let target_pt = raw_target_pt.clamp(MIN_EDITOR_FONT_PT, MAX_EDITOR_FONT_PT);
+        editor_target_font_pt.set(target_pt);
+        if editor_zoom_anchor_y.get_untracked().is_none()
+            && let Some(api) = editor_ref.api::<EditorApi>()
+        {
+            editor_zoom_anchor_y.set(Some(api.scroll_offset().y.0));
+        }
+        let committed_pt = editor_font_size.get_untracked().max(1.0);
+        let ratio = (target_pt / committed_pt).clamp(0.45, 2.25);
+        let seq = editor_zoom_seq.get_untracked().wrapping_add(1);
+        editor_zoom_seq.set(seq);
+
+        if (target_pt - committed_pt).abs() < 0.02 {
+            editor_zoom_scale.set(1.0);
+            editor_zoom_anchor_y.set(None);
+            return target_pt;
+        }
+
+        if ratio >= GPU_ZOOM_COMMIT_RATIO_HIGH || ratio <= GPU_ZOOM_COMMIT_RATIO_LOW {
+            // Intermediate crisp commit during very large continuous zoom sweeps so text stays sharp.
+            commit_editor_zoom_now(target_pt);
+            return target_pt;
+        }
+
+        let _ = editor_zoom_scale.spring(ratio, gpu_zoom_spring());
+        spawn(async move {
+            timer(Duration::from_millis(GPU_ZOOM_SETTLE_DEBOUNCE_MS)).await;
+            if editor_zoom_seq.get_untracked() != seq {
+                return;
+            }
+            commit_editor_zoom_now(editor_target_font_pt.get_untracked());
+        });
+        target_pt
     };
 
     let make_preview_signals = move || TypstPreviewSignals {
@@ -3053,9 +3190,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 big_file_status.with_untracked(|b| b.is_big_file),
                 reduce_motion(),
             );
+            let style = cursor_motion_style.get_untracked();
             spawn(async move {
                 next_frame().await;
-                cursor_rig.sync_from_editor(ed_anim, mode);
+                cursor_rig.sync_from_editor(ed_anim, style, mode);
             });
             toast_status.set(SharedString::from(format!(
                 "Jumped to line {}, col {}",
@@ -5795,22 +5933,18 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             let next = typst_icon_size_px
                 .get_untracked()
                 .saturating_add(settings::TYPST_ICON_SIZE_STEP);
-            let saved = services_dispatch.with_mut(|mut s| s.save_typst_icon_size(next));
-            typst_icon_size_px.set(saved);
+            let saved = set_typst_icon_size_debounced(next);
             toast_status.set(SharedString::from(format!("Typst icon size: {saved}px")));
         }
         CommandId::DecreaseTypstIconSize => {
             let next = typst_icon_size_px
                 .get_untracked()
                 .saturating_sub(settings::TYPST_ICON_SIZE_STEP);
-            let saved = services_dispatch.with_mut(|mut s| s.save_typst_icon_size(next));
-            typst_icon_size_px.set(saved);
+            let saved = set_typst_icon_size_debounced(next);
             toast_status.set(SharedString::from(format!("Typst icon size: {saved}px")));
         }
         CommandId::ResetTypstIconSize => {
-            let saved = services_dispatch
-                .with_mut(|mut s| s.save_typst_icon_size(settings::TYPST_ICON_SIZE_DEFAULT));
-            typst_icon_size_px.set(saved);
+            let saved = set_typst_icon_size_debounced(settings::TYPST_ICON_SIZE_DEFAULT);
             toast_status.set(SharedString::from(format!(
                 "Typst icon size reset: {saved}px"
             )));
@@ -5827,35 +5961,22 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 return;
             }
             // Global keyboard zoom (`Ctrl++` / `Ctrl+=`): zooms interface toolbar/rail icons,
-            // editor typing text, and preview together at once.
+            // editor typing text, and preview smoothly at 120 Hz+ on the GPU compositor with zero
+            // main-thread disk I/O.
             preview_fit_width.set(false);
             let next_pct = typst_zoom.get_untracked().saturating_add(15).clamp(50, 300);
             typst_zoom.set(next_pct);
             if !preview_area.with_untracked(|p| p.is_open()) {
                 typst_zoom_f32.set(next_pct as f32);
             }
-            let mut target_pt = 13.0_f32;
-            smooth_zoom.update(|z| {
-                if !z.animating {
-                    let cur_pt = editor_font_size.get_untracked();
-                    z.current_font_pt = cur_pt;
-                    z.target_font_pt = cur_pt;
-                }
-                z.current_preview_pct = next_pct as f32;
-                z.target_preview_pct = next_pct as f32;
-                z.nudge_editor_zoom(1.5);
-                target_pt = z.target_font_pt;
-            });
+            let target_pt = animate_editor_zoom_to(editor_target_font_pt.get_untracked() + 1.5);
             let next_icon_px = typst_icon_size_px
                 .get_untracked()
                 .saturating_add(2)
                 .clamp(settings::TYPST_ICON_SIZE_MIN, settings::TYPST_ICON_SIZE_MAX);
             if typst_icon_size_px.get_untracked() != next_icon_px {
-                let saved =
-                    services_dispatch.with_mut(|mut s| s.save_typst_icon_size(next_icon_px));
-                typst_icon_size_px.set(saved);
+                let _ = set_typst_icon_size_debounced(next_icon_px);
             }
-            pump_smooth_zoom();
             toast_status.set(SharedString::from(format!(
                 "Zoom: {}% ({:.1}pt)",
                 next_pct, target_pt
@@ -5873,35 +5994,21 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 return;
             }
             // Global keyboard zoom out (`Ctrl+-`): shrinks interface icons, editor text, and
-            // preview together at once.
+            // preview smoothly at 120 Hz+ on the GPU compositor with zero main-thread disk I/O.
             preview_fit_width.set(false);
             let next_pct = typst_zoom.get_untracked().saturating_sub(15).clamp(50, 300);
             typst_zoom.set(next_pct);
             if !preview_area.with_untracked(|p| p.is_open()) {
                 typst_zoom_f32.set(next_pct as f32);
             }
-            let mut target_pt = 13.0_f32;
-            smooth_zoom.update(|z| {
-                if !z.animating {
-                    let cur_pt = editor_font_size.get_untracked();
-                    z.current_font_pt = cur_pt;
-                    z.target_font_pt = cur_pt;
-                }
-                z.current_preview_pct = next_pct as f32;
-                z.target_preview_pct = next_pct as f32;
-                z.nudge_editor_zoom(-1.5);
-                target_pt = z.target_font_pt;
-            });
+            let target_pt = animate_editor_zoom_to(editor_target_font_pt.get_untracked() - 1.5);
             let next_icon_px = typst_icon_size_px
                 .get_untracked()
                 .saturating_sub(2)
                 .clamp(settings::TYPST_ICON_SIZE_MIN, settings::TYPST_ICON_SIZE_MAX);
             if typst_icon_size_px.get_untracked() != next_icon_px {
-                let saved =
-                    services_dispatch.with_mut(|mut s| s.save_typst_icon_size(next_icon_px));
-                typst_icon_size_px.set(saved);
+                let _ = set_typst_icon_size_debounced(next_icon_px);
             }
-            pump_smooth_zoom();
             toast_status.set(SharedString::from(format!(
                 "Zoom: {}% ({:.1}pt)",
                 next_pct, target_pt
@@ -5917,24 +6024,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 return;
             }
             // Global keyboard zoom reset (`Ctrl+0`): resets interface icons, editor text, and
-            // preview back to default scale.
+            // preview smoothly back to default scale.
             preview_fit_width.set(false);
             typst_zoom.set(100);
             if !preview_area.with_untracked(|p| p.is_open()) {
                 typst_zoom_f32.set(100.0);
             }
-            smooth_zoom.update(|z| {
-                z.current_font_pt = editor_font_size.get_untracked();
-                z.current_preview_pct = 100.0;
-                z.target_preview_pct = 100.0;
-                z.reset_editor_zoom();
-            });
+            let _ = animate_editor_zoom_to(DEFAULT_EDITOR_FONT_PT);
             if typst_icon_size_px.get_untracked() != settings::TYPST_ICON_SIZE_DEFAULT {
-                let saved = services_dispatch
-                    .with_mut(|mut s| s.save_typst_icon_size(settings::TYPST_ICON_SIZE_DEFAULT));
-                typst_icon_size_px.set(saved);
+                let _ = set_typst_icon_size_debounced(settings::TYPST_ICON_SIZE_DEFAULT);
             }
-            pump_smooth_zoom();
             toast_status.set(SharedString::from("Zoom reset: 100% (13.0pt)"));
         }
         CommandId::OpenPythonSample => {
@@ -6895,10 +6994,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             }) {
                 typst_zoom_f32.set(pct);
                 typst_zoom.set(pct.round().clamp(50.0, 300.0) as u32);
-                smooth_zoom.update(|z| {
-                    z.current_preview_pct = pct;
-                    z.target_preview_pct = pct;
-                });
                 toast_status.set(SharedString::from(format!("Preview Fit Width ({pct:.0}%)")));
             }
         }
@@ -7698,6 +7793,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             },
             move |pt: f32| {
                 let clamped = pt.clamp(9.0, 28.0);
+                editor_zoom_seq.update(|v| *v = v.wrapping_add(1));
+                editor_zoom_scale.set(1.0);
+                editor_zoom_anchor_y.set(None);
+                editor_target_font_pt.set(clamped);
                 editor_font_size.set(clamped);
                 persist_editor_prefs();
                 toast_status.set(SharedString::from(format!(
@@ -7816,7 +7915,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 typst_symbol_show_names.set(defaults.typst_symbol_show_names);
                 typst_symbol_fill_pct.set(defaults.clamped_typst_symbol_fill_pct());
                 let default_scroll_beyond_count = defaults.clamped_scroll_beyond_last_line_count();
-                editor_font_size.set(defaults.clamped_editor_font_size_pt());
+                let default_font_pt = defaults.clamped_editor_font_size_pt();
+                editor_zoom_seq.update(|v| *v = v.wrapping_add(1));
+                editor_zoom_scale.set(1.0);
+                editor_zoom_anchor_y.set(None);
+                editor_target_font_pt.set(default_font_pt);
+                editor_font_size.set(default_font_pt);
                 editor_font_family.set(defaults.editor_font_family);
                 word_wrap.set(defaults.word_wrap);
                 show_line_numbers.set(defaults.show_line_numbers);
@@ -9188,7 +9292,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 s.save_typst_preview_bg_theme(bg_theme_now.id());
             }
         });
-        let _font = editor_font_size.get();
+        let _font = editor_target_font_pt.get();
         let _md = md_mode.get();
         let _term = terminal_open.get();
         let _hex = hex_mode.get();
@@ -9197,7 +9301,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let _html_mode = typst_live.with(|s| s.html_preview_mode);
         let _tab_count = wb.with(|w| w.tabs.len());
         if session_effect_ready.get_untracked() {
-            persist_session_state(false);
+            persist_session_state_debounced();
         } else {
             session_effect_ready.set(true);
             // Seed the close-flush snapshot immediately with initial state without forcing an early write.
@@ -10858,19 +10962,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                         .flex_col()
                                                         .on_wheel(move |e: &WheelEvent| {
                                                             // Handle ONLY `Ctrl/Cmd + Mouse Wheel` here for independent
-                                                            // editor-only text zoom. Normal wheel and touchpad scrolling
-                                                            // is handled 100% natively by NSH Windows' GPU-paced smooth
-                                                            // wheel glide (`wheel_step`) with zero rewind latency!
+                                                            // editor-only 120 Hz GPU compositor zoom. Normal wheel and
+                                                            // touchpad scrolling is handled 100% natively by NSH's
+                                                            // velocity-preserving smooth wheel glide with zero latency.
                                                             if e.modifiers.ctrl || e.modifiers.cmd {
-                                                                let (_, dy) = e.delta.xy();
-                                                                let delta_pt = if dy < 0.0 {
-                                                                    1.0_f32
-                                                                } else if dy > 0.0 {
-                                                                    -1.0_f32
-                                                                } else {
-                                                                    0.0_f32
-                                                                };
-                                                                if delta_pt.abs() > 0.0 {
+                                                                let notches =
+                                                                    wheel_delta_to_zoom_notches(
+                                                                        e.delta,
+                                                                    );
+                                                                if notches.abs() > 0.001 {
                                                                     if let Some(api) = editor_ref
                                                                         .api::<EditorApi>()
                                                                     {
@@ -10897,8 +10997,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     false;
                                                                             },
                                                                         );
-                                                                        // Interrupt NSH's concurrent vertical wheel step in the
-                                                                        // same mount flush so `Ctrl + Wheel` zooms cleanly in place.
+                                                                        // Cross-platform safety hold (Windows already consumes
+                                                                        // Ctrl+Wheel before wheel_input runs).
                                                                         api.set_scroll_offset(
                                                                             nsh_core::geometry::point(
                                                                                 px(pre.x.0),
@@ -10906,34 +11006,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                             ),
                                                                         );
                                                                     }
-                                                                    let mut target_pt =
-                                                                        editor_font_size
-                                                                            .get_untracked();
-                                                                    let cur_preview_pct =
-                                                                        typst_zoom_f32
-                                                                            .get_untracked();
-                                                                    smooth_zoom.update(|z| {
-                                                                        if !z.animating {
-                                                                            let cur_pt =
-                                                                                editor_font_size
-                                                                                    .get_untracked(
-                                                                                    );
-                                                                            z.current_font_pt =
-                                                                                cur_pt;
-                                                                            z.target_font_pt =
-                                                                                cur_pt;
-                                                                        }
-                                                                        z.current_preview_pct =
-                                                                            cur_preview_pct;
-                                                                        z.target_preview_pct =
-                                                                            cur_preview_pct;
-                                                                        z.nudge_editor_zoom(
-                                                                            delta_pt,
+                                                                    let raw_next =
+                                                                        editor_target_font_pt
+                                                                            .get_untracked()
+                                                                            + notches * 1.0;
+                                                                    let target_pt =
+                                                                        animate_editor_zoom_to(
+                                                                            raw_next,
                                                                         );
-                                                                        target_pt =
-                                                                            z.target_font_pt;
-                                                                    });
-                                                                    pump_smooth_zoom();
                                                                     toast_status.set(
                                                                         SharedString::from(format!(
                                                                             "Editor text zoom: {:.1}pt",
@@ -11119,6 +11199,28 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     .flex_1()
                                                                                     .min_w(px(0.0))
                                                                                     .flex_col()
+                                                                    // GPU-composited 120 Hz+ editor zoom viewport clip + transform layer
+                                                                    // (sticky scroll and find bar remain crisp 1:1 siblings above it).
+                                                                    .child(
+                                                                        view()
+                                                                            .relative()
+                                                                            .flex_1()
+                                                                            .min_h(px(0.0))
+                                                                            .flex_col()
+                                                                            .overflow_hidden()
+                                                                            .bg(move || theme().background)
+                                                                            .child(
+                                                                                view()
+                                                                                    .relative()
+                                                                                    .flex_1()
+                                                                                    .min_h(px(0.0))
+                                                                                    .flex_col()
+                                                                                    .transform_origin(
+                                                                                        nsh_core::TransformOrigin::CENTER,
+                                                                                    )
+                                                                                    .bind_scale(
+                                                                                        &editor_zoom_scale,
+                                                                                    )
                                                                     // Key `editor()` strictly by `active_tab_id` so keystrokes
                                                                     // never re-evaluate `each` and tab switches never leak undo.
                                                                     .child(each(
@@ -11656,6 +11758,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     move |sels: &Vec<EditorSelection>| {
                                                                                         cursor_rig.sync_from_editor(
                                                                                             ed_for_sel,
+                                                                                            cursor_motion_style.get_untracked(),
                                                                                             resolve_motion_mode(),
                                                                                         );
                                                                                         if let Some(api) = ed_for_sel.api::<EditorApi>() {
@@ -12190,9 +12293,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         }
                                                                                         let ed_anim = ed_for_sel;
                                                                                         let mode = resolve_motion_mode();
+                                                                                        let style = cursor_motion_style.get_untracked();
                                                                                         spawn(async move {
                                                                                             next_frame().await;
-                                                                                            cursor_rig.sync_from_editor(ed_anim, mode);
+                                                                                            cursor_rig.sync_from_editor(ed_anim, style, mode);
                                                                                         });
                                                                                     },
                                                                                 )
@@ -12209,6 +12313,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                         },
                                                                         cursor_motion_style,
                                                                     ))
+                                                                            ),
+                                                                    )
                                                                     // Sticky Scroll pinned scope & Markdown/Typst heading overlay
                                                                     // (absolutely positioned inside the editor frame so scope transitions
                                                                     // never reflow or bounce the editor viewport height).
