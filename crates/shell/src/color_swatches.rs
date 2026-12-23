@@ -241,27 +241,24 @@ pub fn build_color_swatch_decorations(source: &str) -> Vec<EditorDecoration> {
     build_color_swatch_decorations_for_font(source, 13.0)
 }
 
-/// Builds clean inline color swatch [`EditorDecoration`]s for every
-/// color literal in `source`, scaling each swatch box to match the height of `(` / `)` and
-/// `[` / `]` at `font_size_pt`:
-///
-/// - When preceded by a space (e.g. `blue1 = rgb("#003366")`, `color: #0d5384`), replaces that
-///   single space with a crisp bordered color swatch square sized via [`inline_swatch_size_px`]
-///   right before the literal while keeping the code text itself clean and syntax-highlighted.
-/// - When not preceded by a space (e.g. `fill:rgb("#003366")` or column 0), emits a crisp `2px`
-///   colored underline and a matching gutter swatch mark with zero fragmented background pills.
+/// Builds clean inline color swatch [`EditorDecoration`]s from pre-extracted [`ColorMatch`]es,
+/// scaling each swatch box to match the height of `(` / `)` and `[` / `]` at `font_size_pt`
+/// without re-scanning the document source text.
 #[must_use]
-pub fn build_color_swatch_decorations_for_font(
-    source: &str,
+pub fn build_color_swatch_decorations_from_matches(
+    matches: &[ColorMatch],
     font_size_pt: f32,
 ) -> Vec<EditorDecoration> {
+    if matches.is_empty() {
+        return Vec::new();
+    }
     let swatch_px = inline_swatch_size_px(font_size_pt);
     let corner_radius = (swatch_px * 0.22).clamp(2.5, 5.0);
     let ml_px = (swatch_px * 0.22).clamp(3.0, 6.0);
     let mr_px = (swatch_px * 0.28).clamp(4.0, 7.0);
 
-    extract_universal_colors(source)
-        .into_iter()
+    matches
+        .iter()
         .map(|m| {
             let mut dec = EditorDecoration::default();
             let fill = m.rgba.to_hsla();
@@ -303,6 +300,24 @@ pub fn build_color_swatch_decorations_for_font(
             dec
         })
         .collect()
+}
+
+/// Builds clean inline color swatch [`EditorDecoration`]s for every
+/// color literal in `source`, scaling each swatch box to match the height of `(` / `)` and
+/// `[` / `]` at `font_size_pt`:
+///
+/// - When preceded by a space (e.g. `blue1 = rgb("#003366")`, `color: #0d5384`), replaces that
+///   single space with a crisp bordered color swatch square sized via [`inline_swatch_size_px`]
+///   right before the literal while keeping the code text itself clean and syntax-highlighted.
+/// - When not preceded by a space (e.g. `fill:rgb("#003366")` or column 0), emits a crisp `2px`
+///   colored underline and a matching gutter swatch mark with zero fragmented background pills.
+#[must_use]
+pub fn build_color_swatch_decorations_for_font(
+    source: &str,
+    font_size_pt: f32,
+) -> Vec<EditorDecoration> {
+    let matches = extract_universal_colors(source);
+    build_color_swatch_decorations_from_matches(&matches, font_size_pt)
 }
 
 /// Finds a color literal whose dedicated inline swatch square was clicked at `(line_0, col_u16)`.

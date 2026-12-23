@@ -57,9 +57,9 @@ use clipboard_img::{
     read_clipboard_image_png, save_clipboard_image_to_assets,
 };
 use color_swatches::{
-    ProjectPaletteAction, ProjectPaletteModalState, build_color_swatch_decorations_for_font,
-    find_color_match_at_byte, find_color_match_at_swatch_click, project_palette_modal_view,
-    scan_project_palette,
+    ProjectPaletteAction, ProjectPaletteModalState, build_color_swatch_decorations_from_matches,
+    extract_universal_colors, find_color_match_at_byte, find_color_match_at_swatch_click,
+    project_palette_modal_view, scan_project_palette,
 };
 use commands::{CommandId, eval_quick_input, filter_commands, parse_go_to_line_query};
 use completion_flow::{
@@ -151,9 +151,8 @@ use ecclesia_ui::ui_scale::{
     apply_os_ui_scale, cross_platform_fallback_scale, platform_handles_native_ui_zoom,
 };
 use editor_visuals::{
-    WordMatchSummary, build_current_line_editor_styles_for_metrics,
+    RainbowBracketCache, WordMatchSummary, build_current_line_editor_styles_for_metrics,
     compute_auto_word_highlight_decorations, compute_gutter_line_number_metrics_for_digits,
-    compute_rainbow_bracket_decorations,
 };
 use file_drop::{
     DroppedFileKind, MAX_DROPPED_FILE_BYTES, classify_dropped_file, format_typst_dropped_asset,
@@ -183,7 +182,8 @@ use markdown_editing::{
     toggle_display_math, toggle_markdown_inline, toggle_task_checkbox,
 };
 use minimap::{
-    MinimapSnapshot, OverviewMark, OverviewMarkKind, centered_minimap_scroll_offset_y, minimap_view,
+    MinimapSnapshot, MinimapViewport, OverviewMark, OverviewMarkKind,
+    centered_minimap_scroll_offset_y, minimap_view,
 };
 use multibuffer_ui::{
     MultibufferAction, MultibufferExcerpt, MultibufferModalState, MultibufferSource,
@@ -226,16 +226,15 @@ use settings_ui::{
     settings_window_body_view,
 };
 use smooth_motion::{
-    DEFAULT_EDITOR_FONT_PT, GPU_ZOOM_COMMIT_RATIO_HIGH, GPU_ZOOM_COMMIT_RATIO_LOW,
-    GPU_ZOOM_SETTLE_DEBOUNCE_MS, MAX_EDITOR_FONT_PT, MIN_EDITOR_FONT_PT, SmoothScrollState,
-    compute_anchored_scroll_y, gpu_zoom_spring, wheel_delta_to_zoom_notches,
+    DEFAULT_EDITOR_FONT_PT, MAX_EDITOR_FONT_PT, MIN_EDITOR_FONT_PT, SmoothScrollState,
+    compute_anchored_scroll_y, wheel_delta_to_zoom_notches,
 };
 use split_diff::{
     SplitDiffAction, SplitDiffModalState, SplitDiffSource, compute_split_diff,
     split_diff_modal_view,
 };
 use start_page::start_page_view;
-use sticky_scroll::{compute_sticky_scopes, sticky_scroll_bar_view};
+use sticky_scroll::{StickyScopeIndex, sticky_scroll_bar_view};
 use tab_list_dropdown::{
     TITLEBAR_DROPDOWN_LEFT_SPACER_PX, duplicate_tab_ids_to_close, tab_list_dropdown_overlay,
     tab_list_trigger_button,
@@ -659,13 +658,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             .parse::<CursorMotionStyle>()
             .unwrap_or_default()
     }));
+    let cursor_motion_speed_pct =
+        signal(services.with(|s| s.user_settings.clamped_cursor_motion_speed_pct()));
     let cursor_rig = CursorTrailRig::new();
     let smooth_scroll = signal(SmoothScrollState::new());
     let smooth_scroll_pumping = signal(false);
     let editor_target_font_pt = signal(editor_font_size.get_untracked());
-    let editor_zoom_scale = animated_value(1.0_f32);
+    let editor_decoration_font_pt = signal(editor_font_size.get_untracked());
+    let editor_zoom_frame_pending = signal(false);
     let editor_zoom_seq = signal(0_u64);
-    let editor_zoom_anchor_y = signal(None::<f32>);
     let typst_icon_size_save_seq = signal(0_u64);
     let session_save_seq = signal(0_u64);
     let editor_scroll_x = signal(0.0_f32);
@@ -1230,6 +1231,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         smooth_scrolling,
         cursor_motion_enabled,
         cursor_motion_style,
+        cursor_motion_speed_pct,
         math_conceal_enabled,
         math_conceal_mode,
         auto_renumber_lists,
@@ -1460,6 +1462,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             s.user_settings.cursor_motion_enabled = cursor_motion_enabled.get_untracked();
             s.user_settings.cursor_motion_style =
                 cursor_motion_style.get_untracked().as_str().to_owned();
+            s.user_settings.cursor_motion_speed_pct =
+                cursor_motion_speed_pct.get_untracked().clamp(
+                    cursor_motion::CURSOR_SPEED_PCT_MIN,
+                    cursor_motion::CURSOR_SPEED_PCT_MAX,
+                );
             s.user_settings.typst_math_conceal_enabled = math_conceal_enabled.get_untracked();
             s.user_settings.typst_math_conceal_mode = math_conceal_mode.get_untracked();
             s.user_settings.typst_auto_renumber_lists = auto_renumber_lists.get_untracked();
@@ -1584,19 +1591,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         clamped
     };
 
-    // Atomically commits the live GPU-scaled editor zoom into a single crisp DirectWrite font
-    // size update with exact viewport-center scroll anchoring (eliminating per-frame editor
-    // relayout, syntax re-highlighting, and decoration rescans during 120 Hz zoom gestures).
+    // Atomically commits a crisp DirectWrite font size update with exact viewport-center scroll
+    // anchoring so the reading line stays visually steady without blurry bitmap scaling.
     let commit_editor_zoom_now = move |final_pt: f32| {
         let clamped_pt = final_pt.clamp(MIN_EDITOR_FONT_PT, MAX_EDITOR_FONT_PT);
         let old_pt = editor_font_size.get_untracked();
-        editor_zoom_scale.set(1.0);
         if (clamped_pt - old_pt).abs() >= 0.01 {
-            let base_y = editor_zoom_anchor_y.get_untracked().unwrap_or_else(|| {
-                editor_ref
-                    .api::<EditorApi>()
-                    .map_or(0.0, |api| api.scroll_offset().y.0)
-            });
+            let base_y = editor_ref
+                .api::<EditorApi>()
+                .map_or(0.0, |api| api.scroll_offset().y.0);
             let vh = editor_viewport_h.get_untracked();
             let anchored_y = compute_anchored_scroll_y(base_y, old_pt, clamped_pt, vh);
             editor_font_size.set(clamped_pt);
@@ -1613,45 +1616,48 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             }
             cursor_rig.reset();
         }
-        editor_zoom_anchor_y.set(None);
     };
 
-    // True 120/240 Hz compositor-thread GPU zoom for the code editor: drives a critically damped
-    // GPU scale spring (`AnimatedValue::spring`) during active `Ctrl+=`/`Ctrl+-`/`Ctrl+Wheel`
-    // input with zero per-frame layout, syntax re-highlighting, or disk I/O, then commits crisp
-    // vector text once after the gesture settles (`GPU_ZOOM_SETTLE_DEBOUNCE_MS`).
-    let animate_editor_zoom_to = move |raw_target_pt: f32| -> f32 {
-        let target_pt = raw_target_pt.clamp(MIN_EDITOR_FONT_PT, MAX_EDITOR_FONT_PT);
-        editor_target_font_pt.set(target_pt);
-        if editor_zoom_anchor_y.get_untracked().is_none()
-            && let Some(api) = editor_ref.api::<EditorApi>()
-        {
-            editor_zoom_anchor_y.set(Some(api.scroll_offset().y.0));
+    // Instant crisp font zoom modeled on standard desktop code editors:
+    // - Commits crisp DirectWrite `editor_font_size` synchronously on Frame 0 (zero blurry GPU
+    //   bitmap scaling and zero 140 ms settle pop).
+    // - Coalesces rapid bursts (high-polling mouse wheels or held key repeat) to at most one
+    //   relayout per display frame via `next_frame()`.
+    // - Defers non-critical decoration font rescaling (`editor_decoration_font_pt`) by 110 ms so
+    //   `.decorations(...)` executes ZERO times during active zoom gestures (eliminating double
+    //   `DisplayMap::rebuild()` work per step).
+    let apply_editor_zoom_to = move |raw_target_pt: f32| -> f32 {
+        let clamped = raw_target_pt.clamp(MIN_EDITOR_FONT_PT, MAX_EDITOR_FONT_PT);
+        let target_pt =
+            ((clamped * 2.0).round() * 0.5).clamp(MIN_EDITOR_FONT_PT, MAX_EDITOR_FONT_PT);
+        if (editor_target_font_pt.get_untracked() - target_pt).abs() >= 0.01 {
+            editor_target_font_pt.set(target_pt);
         }
-        let committed_pt = editor_font_size.get_untracked().max(1.0);
-        let ratio = (target_pt / committed_pt).clamp(0.45, 2.25);
+
+        if !editor_zoom_frame_pending.get_untracked() {
+            commit_editor_zoom_now(target_pt);
+            editor_zoom_frame_pending.set(true);
+            spawn(async move {
+                next_frame().await;
+                editor_zoom_frame_pending.set(false);
+                let latest = editor_target_font_pt.get_untracked();
+                if (latest - editor_font_size.get_untracked()).abs() >= 0.01 {
+                    commit_editor_zoom_now(latest);
+                }
+            });
+        }
+
         let seq = editor_zoom_seq.get_untracked().wrapping_add(1);
         editor_zoom_seq.set(seq);
-
-        if (target_pt - committed_pt).abs() < 0.02 {
-            editor_zoom_scale.set(1.0);
-            editor_zoom_anchor_y.set(None);
-            return target_pt;
-        }
-
-        if ratio >= GPU_ZOOM_COMMIT_RATIO_HIGH || ratio <= GPU_ZOOM_COMMIT_RATIO_LOW {
-            // Intermediate crisp commit during very large continuous zoom sweeps so text stays sharp.
-            commit_editor_zoom_now(target_pt);
-            return target_pt;
-        }
-
-        let _ = editor_zoom_scale.spring(ratio, gpu_zoom_spring());
         spawn(async move {
-            timer(Duration::from_millis(GPU_ZOOM_SETTLE_DEBOUNCE_MS)).await;
+            timer(Duration::from_millis(110)).await;
             if editor_zoom_seq.get_untracked() != seq {
                 return;
             }
-            commit_editor_zoom_now(editor_target_font_pt.get_untracked());
+            let settled_pt = editor_font_size.get_untracked();
+            if (editor_decoration_font_pt.get_untracked() - settled_pt).abs() >= 0.01 {
+                editor_decoration_font_pt.set(settled_pt);
+            }
         });
         target_pt
     };
@@ -3191,9 +3197,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 reduce_motion(),
             );
             let style = cursor_motion_style.get_untracked();
+            let speed_pct = cursor_motion_speed_pct.get_untracked();
             spawn(async move {
                 next_frame().await;
-                cursor_rig.sync_from_editor(ed_anim, style, mode);
+                cursor_rig.sync_from_editor(ed_anim, style, speed_pct, mode);
             });
             toast_status.set(SharedString::from(format!(
                 "Jumped to line {}, col {}",
@@ -4709,18 +4716,27 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
 
     // --- Power Feature Helpers (Sticky Scroll, Minimap, Inline/Split Diff, Local History
     // Timeline, Universal Color Swatches Palette, Editable Multibuffer, Peek Definition & Tasks) ---
+    // Pre-index all sticky-scroll scope intervals once per `(analysis_text, active_lang)` edit
+    // so 120 Hz scroll updates resolve active headers via binary search in microseconds.
+    let sticky_scope_index_memo = computed(move || {
+        if !sticky_scroll_enabled.get() {
+            return StickyScopeIndex::default();
+        }
+        let lang = active_lang.get();
+        analysis_text.with(|src| StickyScopeIndex::build(src, lang.as_str()))
+    });
+
     let sticky_scopes_memo = computed(move || {
         if !sticky_scroll_enabled.get() {
             return Vec::new();
         }
-        let lang = active_lang.get();
         let top = editor_top_line.get();
-        analysis_text.with(|src| compute_sticky_scopes(src, lang.as_str(), top, 4))
+        sticky_scope_index_memo.with(|index| index.scopes_at(top, 4))
     });
 
     // Memoize the O(N) downsampled document silhouette + Overview Ruler markers separately from
-    // scroll/caret lines so scrolling at 60/120 Hz performs O(1) lens updates instead of scanning
-    // the entire file buffer on every scrolled line.
+    // scroll/caret lines so the static 360-bar minimap canvas performs ZERO redraws on scroll or
+    // zoom, while the lightweight 6-rect viewport lens canvas updates with zero `Vec` cloning.
     let minimap_content_memo = computed(move || {
         if !minimap_enabled.get() {
             return MinimapSnapshot::default();
@@ -4763,15 +4779,147 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         analysis_text.with(|src| MinimapSnapshot::build(src, 0, 0, 1, marks))
     });
 
-    let minimap_snapshot_memo = computed(move || {
+    let minimap_viewport_memo = computed(move || {
         if !minimap_enabled.get() {
-            return MinimapSnapshot::default();
+            return MinimapViewport::default();
         }
-        let active_line0 = current_cursor_line.get().saturating_sub(1) as usize;
-        let top_line = editor_top_line.get() as usize;
+        let total_lines = minimap_content_memo.with(|base| base.total_lines);
+        let active_line = current_cursor_line.get().saturating_sub(1) as usize;
+        let viewport_start_line = editor_top_line.get() as usize;
         let line_h = (editor_font_size.get() * 1.54).max(10.0);
-        let vis_lines = ((editor_viewport_h.get() / line_h).ceil() as usize).max(1);
-        minimap_content_memo.with(|base| base.with_viewport(active_line0, top_line, vis_lines))
+        let viewport_visible_lines = ((editor_viewport_h.get() / line_h).ceil() as usize).max(1);
+        MinimapViewport {
+            total_lines,
+            active_line,
+            viewport_start_line,
+            viewport_visible_lines,
+        }
+    });
+
+    // Layered decoration memos: separate document-edit parsing from line/column cursor movement
+    // and defer font-size-dependent decorations to `editor_decoration_font_pt` so active zoom
+    // gestures and typing never re-parse math conceals, rainbow brackets, colors, or TODOs.
+    let math_conceal_all_spans_memo = computed(move || {
+        let big_file = big_file_status.with(|b| b.is_big_file);
+        if big_file || !math_conceal_enabled.get() || active_lang.get().as_str() != "typst" {
+            return Vec::new();
+        }
+        let mode_str = math_conceal_mode.get();
+        analysis_text.with(|src| {
+            if src.len() > 250_000 {
+                return Vec::new();
+            }
+            let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+                "off" => MathConcealMode::Off,
+                "basic" => MathConcealMode::Basic,
+                "medium" => MathConcealMode::Medium,
+                _ => MathConcealMode::Complex,
+            };
+            let cfg = MathConcealConfig {
+                enabled: true,
+                mode,
+                reveal_offset: 0,
+                ..MathConcealConfig::default()
+            };
+            compute_math_conceals(src, &cfg)
+        })
+    });
+
+    let color_swatch_matches_memo = computed(move || {
+        let big_file = big_file_status.with(|b| b.is_big_file);
+        if big_file || !color_swatches_enabled.get() {
+            return Vec::new();
+        }
+        analysis_text.with(|src| extract_universal_colors(src))
+    });
+
+    let color_swatch_decs_memo = computed(move || {
+        let font_pt = editor_decoration_font_pt.get();
+        color_swatch_matches_memo
+            .with(|matches| build_color_swatch_decorations_from_matches(matches, font_pt))
+    });
+
+    let rainbow_bracket_cache_memo = computed(move || {
+        let big_file = big_file_status.with(|b| b.is_big_file);
+        let is_dark_now = dark_mode.get();
+        if big_file || !rainbow_brackets_enabled.get() {
+            return RainbowBracketCache::default();
+        }
+        analysis_text.with(|src| RainbowBracketCache::build(src, is_dark_now))
+    });
+
+    let static_doc_decs_memo = computed(move || {
+        let lang = active_lang.get();
+        let big_file = big_file_status.with(|b| b.is_big_file);
+        let comments = active_review_comments.get();
+        let sem_tokens = lsp_semantic_tokens.get();
+        let hunks = active_git_hunks.get();
+        let _style_rev = style_token_rev.get();
+        analysis_text.with(|src| {
+            let mut decs = build_static_document_decorations(
+                src,
+                lang.as_str(),
+                big_file,
+                &comments,
+                &sem_tokens,
+                &hunks,
+            );
+            if !big_file {
+                let spans = services.with(|s| {
+                    if s.style_tokens.active_slot_count() == 0 {
+                        Vec::new()
+                    } else {
+                        s.style_tokens.find_all_ranges(src)
+                    }
+                });
+                for sp in spans.into_iter().take(400) {
+                    let mut dec = EditorDecoration::default();
+                    dec.range = EditorRange::new(
+                        byte_offset_to_utf16_pos(src, sp.start),
+                        byte_offset_to_utf16_pos(src, sp.end),
+                    );
+                    let cls = match sp.slot {
+                        StyleSlot::One => "bg-cyan-500/30 rounded-sm",
+                        StyleSlot::Two => "bg-amber-500/30 rounded-sm",
+                        StyleSlot::Three => "bg-rose-500/30 rounded-sm",
+                        StyleSlot::Four => "bg-purple-500/30 rounded-sm",
+                        StyleSlot::Five => "bg-emerald-500/30 rounded-sm",
+                    };
+                    dec.class = Some(SharedString::from(cls));
+                    decs.push(dec);
+                }
+            }
+            decs
+        })
+    });
+
+    let line_scoped_decs_memo = computed(move || {
+        let lang = active_lang.get();
+        let big_file = big_file_status.with(|b| b.is_big_file);
+        let caret_lines = active_caret_lines.get();
+        let hints = lsp_inlay_hints.get();
+        let focus_dim = focus_dim_enabled.get();
+        let cursor_line0 = current_cursor_line.get().saturating_sub(1);
+        let font_pt = editor_decoration_font_pt.get();
+        let ui_font_scale = nsh_core::prelude::font_scale().max(0.25);
+        let is_dark_now = dark_mode.get();
+        math_conceal_all_spans_memo.with(|all_spans| {
+            analysis_text.with(|src| {
+                build_line_scoped_decorations(
+                    src,
+                    lang.as_str(),
+                    big_file,
+                    all_spans,
+                    &caret_lines,
+                    &hints,
+                    focus_dim,
+                    cursor_line0,
+                    font_pt,
+                    ui_font_scale,
+                    is_dark_now,
+                )
+            })
+        })
     });
 
     let resolve_active_file_info = move || -> (Option<PathBuf>, String, String) {
@@ -5960,23 +6108,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 toast_status.set(SharedString::from(format!("Symbol boxes: {next_px}px")));
                 return;
             }
-            // Global keyboard zoom (`Ctrl++` / `Ctrl+=`): zooms interface toolbar/rail icons,
-            // editor typing text, and preview smoothly at 120 Hz+ on the GPU compositor with zero
-            // main-thread disk I/O.
+            // Keyboard text & preview zoom in (`Ctrl++` / `Ctrl+=`): commits crisp editor text
+            // synchronously on Frame 0 without re-rasterizing toolbar/sidebar SVG icons.
             preview_fit_width.set(false);
             let next_pct = typst_zoom.get_untracked().saturating_add(15).clamp(50, 300);
             typst_zoom.set(next_pct);
             if !preview_area.with_untracked(|p| p.is_open()) {
                 typst_zoom_f32.set(next_pct as f32);
             }
-            let target_pt = animate_editor_zoom_to(editor_target_font_pt.get_untracked() + 1.5);
-            let next_icon_px = typst_icon_size_px
-                .get_untracked()
-                .saturating_add(2)
-                .clamp(settings::TYPST_ICON_SIZE_MIN, settings::TYPST_ICON_SIZE_MAX);
-            if typst_icon_size_px.get_untracked() != next_icon_px {
-                let _ = set_typst_icon_size_debounced(next_icon_px);
-            }
+            let target_pt = apply_editor_zoom_to(editor_target_font_pt.get_untracked() + 1.5);
             toast_status.set(SharedString::from(format!(
                 "Zoom: {}% ({:.1}pt)",
                 next_pct, target_pt
@@ -5993,22 +6133,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 toast_status.set(SharedString::from(format!("Symbol boxes: {next_px}px")));
                 return;
             }
-            // Global keyboard zoom out (`Ctrl+-`): shrinks interface icons, editor text, and
-            // preview smoothly at 120 Hz+ on the GPU compositor with zero main-thread disk I/O.
+            // Keyboard text & preview zoom out (`Ctrl+-`): commits crisp editor text
+            // synchronously on Frame 0 without re-rasterizing toolbar/sidebar SVG icons.
             preview_fit_width.set(false);
             let next_pct = typst_zoom.get_untracked().saturating_sub(15).clamp(50, 300);
             typst_zoom.set(next_pct);
             if !preview_area.with_untracked(|p| p.is_open()) {
                 typst_zoom_f32.set(next_pct as f32);
             }
-            let target_pt = animate_editor_zoom_to(editor_target_font_pt.get_untracked() - 1.5);
-            let next_icon_px = typst_icon_size_px
-                .get_untracked()
-                .saturating_sub(2)
-                .clamp(settings::TYPST_ICON_SIZE_MIN, settings::TYPST_ICON_SIZE_MAX);
-            if typst_icon_size_px.get_untracked() != next_icon_px {
-                let _ = set_typst_icon_size_debounced(next_icon_px);
-            }
+            let target_pt = apply_editor_zoom_to(editor_target_font_pt.get_untracked() - 1.5);
             toast_status.set(SharedString::from(format!(
                 "Zoom: {}% ({:.1}pt)",
                 next_pct, target_pt
@@ -6023,17 +6156,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 )));
                 return;
             }
-            // Global keyboard zoom reset (`Ctrl+0`): resets interface icons, editor text, and
-            // preview smoothly back to default scale.
+            // Keyboard text & preview zoom reset (`Ctrl+0`): resets editor text and preview
+            // cleanly back to default scale without re-rasterizing toolbar/sidebar icons.
             preview_fit_width.set(false);
             typst_zoom.set(100);
             if !preview_area.with_untracked(|p| p.is_open()) {
                 typst_zoom_f32.set(100.0);
             }
-            let _ = animate_editor_zoom_to(DEFAULT_EDITOR_FONT_PT);
-            if typst_icon_size_px.get_untracked() != settings::TYPST_ICON_SIZE_DEFAULT {
-                let _ = set_typst_icon_size_debounced(settings::TYPST_ICON_SIZE_DEFAULT);
-            }
+            let _ = apply_editor_zoom_to(DEFAULT_EDITOR_FONT_PT);
             toast_status.set(SharedString::from("Zoom reset: 100% (13.0pt)"));
         }
         CommandId::OpenPythonSample => {
@@ -7794,10 +7924,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             move |pt: f32| {
                 let clamped = pt.clamp(9.0, 28.0);
                 editor_zoom_seq.update(|v| *v = v.wrapping_add(1));
-                editor_zoom_scale.set(1.0);
-                editor_zoom_anchor_y.set(None);
                 editor_target_font_pt.set(clamped);
                 editor_font_size.set(clamped);
+                editor_decoration_font_pt.set(clamped);
                 persist_editor_prefs();
                 toast_status.set(SharedString::from(format!(
                     "Editor font size: {clamped:.1}pt"
@@ -7917,10 +8046,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 let default_scroll_beyond_count = defaults.clamped_scroll_beyond_last_line_count();
                 let default_font_pt = defaults.clamped_editor_font_size_pt();
                 editor_zoom_seq.update(|v| *v = v.wrapping_add(1));
-                editor_zoom_scale.set(1.0);
-                editor_zoom_anchor_y.set(None);
                 editor_target_font_pt.set(default_font_pt);
                 editor_font_size.set(default_font_pt);
+                editor_decoration_font_pt.set(default_font_pt);
                 editor_font_family.set(defaults.editor_font_family);
                 word_wrap.set(defaults.word_wrap);
                 show_line_numbers.set(defaults.show_line_numbers);
@@ -7942,6 +8070,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 smooth_scrolling.set(defaults.typst_smooth_scrolling);
                 cursor_motion_enabled.set(defaults.cursor_motion_enabled);
                 cursor_motion_style.set(CursorMotionStyle::default());
+                cursor_motion_speed_pct.set(cursor_motion::clamp_cursor_speed_pct(
+                    defaults.cursor_motion_speed_pct,
+                ));
                 math_conceal_enabled.set(defaults.typst_math_conceal_enabled);
                 math_conceal_mode.set(defaults.typst_math_conceal_mode);
                 auto_renumber_lists.set(defaults.typst_auto_renumber_lists);
@@ -10971,48 +11102,25 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                         e.delta,
                                                                     );
                                                                 if notches.abs() > 0.001 {
-                                                                    if let Some(api) = editor_ref
-                                                                        .api::<EditorApi>()
-                                                                    {
-                                                                        let pre =
-                                                                            api.scroll_offset();
-                                                                        let hold_y =
-                                                                            editor_zoom_anchor_y
-                                                                                .get_untracked()
-                                                                                .unwrap_or(pre.y.0);
-                                                                        editor_zoom_anchor_y
-                                                                            .set(Some(hold_y));
-                                                                        let max_y =
-                                                                            editor_scroll_max_y
-                                                                                .get_untracked()
-                                                                                .max(hold_y);
-                                                                        smooth_scroll.update(
-                                                                            |st| {
-                                                                                st.record_programmatic_scroll(hold_y, max_y);
-                                                                                st.visual_y =
-                                                                                    hold_y;
-                                                                                st.target_y =
-                                                                                    hold_y;
-                                                                                st.animating =
-                                                                                    false;
-                                                                            },
-                                                                        );
-                                                                        // Cross-platform safety hold (Windows already consumes
-                                                                        // Ctrl+Wheel before wheel_input runs).
-                                                                        api.set_scroll_offset(
-                                                                            nsh_core::geometry::point(
-                                                                                px(pre.x.0),
-                                                                                px(hold_y),
-                                                                            ),
-                                                                        );
-                                                                    }
-                                                                    let raw_next =
+                                                                    let cur_pt =
                                                                         editor_target_font_pt
-                                                                            .get_untracked()
-                                                                            + notches * 1.0;
+                                                                            .get_untracked();
+                                                                    let scaled = cur_pt
+                                                                        * 1.10_f32.powf(notches);
+                                                                    let mut next_pt =
+                                                                        (scaled * 2.0).round()
+                                                                            * 0.5;
+                                                                    if (next_pt - cur_pt).abs()
+                                                                        < 0.49
+                                                                        && notches.abs() >= 0.4
+                                                                    {
+                                                                        next_pt = cur_pt
+                                                                            + notches.signum()
+                                                                                * 0.5;
+                                                                    }
                                                                     let target_pt =
-                                                                        animate_editor_zoom_to(
-                                                                            raw_next,
+                                                                        apply_editor_zoom_to(
+                                                                            next_pt,
                                                                         );
                                                                     toast_status.set(
                                                                         SharedString::from(format!(
@@ -11199,8 +11307,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     .flex_1()
                                                                                     .min_w(px(0.0))
                                                                                     .flex_col()
-                                                                    // GPU-composited 120 Hz+ editor zoom viewport clip + transform layer
-                                                                    // (sticky scroll and find bar remain crisp 1:1 siblings above it).
+                                                                    // Crisp native editor viewport clip (sticky scroll and find bar
+                                                                    // remain siblings above it without any blurry GPU scale transform).
                                                                     .child(
                                                                         view()
                                                                             .relative()
@@ -11209,18 +11317,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                             .flex_col()
                                                                             .overflow_hidden()
                                                                             .bg(move || theme().background)
-                                                                            .child(
-                                                                                view()
-                                                                                    .relative()
-                                                                                    .flex_1()
-                                                                                    .min_h(px(0.0))
-                                                                                    .flex_col()
-                                                                                    .transform_origin(
-                                                                                        nsh_core::TransformOrigin::CENTER,
-                                                                                    )
-                                                                                    .bind_scale(
-                                                                                        &editor_zoom_scale,
-                                                                                    )
                                                                     // Key `editor()` strictly by `active_tab_id` so keystrokes
                                                                     // never re-evaluate `each` and tab switches never leak undo.
                                                                     .child(each(
@@ -11413,127 +11509,77 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     ],
                                                                                 )
                                                                                 .decorations(move || {
-                                                                                    let lang = active_lang.get();
-                                                                                    let conceal_on = math_conceal_enabled.get();
-                                                                                    let mode_str = math_conceal_mode.get();
-                                                                                    let caret_lines = active_caret_lines.get();
-                                                                                    let comments = active_review_comments.get();
-                                                                                    let hints = lsp_inlay_hints.get();
-                                                                                    let sem_tokens = lsp_semantic_tokens.get();
-                                                                                    let hunks = active_git_hunks.get();
-                                                                                    let flash = flash_state.get();
-                                                                                    let focus_dim = focus_dim_enabled.get();
                                                                                     let big_file = big_file_status.with(|b| b.is_big_file);
                                                                                     let cursor_line0 = current_cursor_line
                                                                                         .get()
                                                                                         .saturating_sub(1);
                                                                                     let cursor_col0 = current_cursor_col.get();
-                                                                                    let _style_rev = style_token_rev.get();
                                                                                     let word_hl_on = auto_highlight_word_enabled.get();
                                                                                     let rainbow_on = rainbow_brackets_enabled.get();
-                                                                                    let color_swatches_on = color_swatches_enabled.get();
-                                                                                    let font_pt = editor_font_size.get();
                                                                                     let is_dark_now = dark_mode.get();
-                                                                                    let selected_for_hl = editor_ref
-                                                                                        .api::<EditorApi>()
-                                                                                        .map(|a| a.selected_text())
-                                                                                        .unwrap_or_default();
-                                                                                    analysis_text.with(|src| {
-                                                                                        let mut decs = build_editor_decorations(
-                                                                                            &EditorDecorationContext {
-                                                                                                source: src,
-                                                                                                active_lang: lang.as_str(),
-                                                                                                conceal_enabled: conceal_on,
-                                                                                                conceal_mode_str: &mode_str,
-                                                                                                caret_lines: &caret_lines,
-                                                                                                review_comments: &comments,
-                                                                                                inlay_hints: &hints,
-                                                                                                semantic_tokens: &sem_tokens,
-                                                                                                git_hunks: &hunks,
-                                                                                                flash_matches: if flash.active {
-                                                                                                    &flash.matches
-                                                                                                } else {
-                                                                                                    &[]
-                                                                                                },
-                                                                                                focus_dim_enabled: focus_dim,
-                                                                                                big_file,
-                                                                                                cursor_line0,
-                                                                                                editor_font_pt: font_pt,
-                                                                                                ui_font_scale: nsh_core::prelude::font_scale().max(0.25),
-                                                                                                is_dark: is_dark_now,
-                                                                                            },
-                                                                                        );
-                                                                                        if !big_file {
-                                                                                            if word_hl_on {
-                                                                                                let tint_bg = if is_dark_now {
-                                                                                                    hsla(0.56, 0.72, 0.56, 0.16)
-                                                                                                } else {
-                                                                                                    hsla(0.56, 0.85, 0.45, 0.14)
-                                                                                                };
-                                                                                                let active_bg = if is_dark_now {
-                                                                                                    hsla(0.56, 0.82, 0.60, 0.30)
-                                                                                                } else {
-                                                                                                    hsla(0.56, 0.88, 0.45, 0.28)
-                                                                                                };
-                                                                                                let (word_decs, summary) = compute_auto_word_highlight_decorations(
-                                                                                                    src,
-                                                                                                    cursor_line0,
-                                                                                                    cursor_col0,
-                                                                                                    &selected_for_hl,
-                                                                                                    200,
-                                                                                                    tint_bg,
-                                                                                                    active_bg,
-                                                                                                );
-                                                                                                if word_match_summary.get_untracked() != summary {
-                                                                                                    word_match_summary.set(summary);
-                                                                                                }
-                                                                                                decs.extend(word_decs);
+
+                                                                                    let mut decs = static_doc_decs_memo.get();
+                                                                                    color_swatch_decs_memo.with(|sw| {
+                                                                                        decs.extend(sw.iter().cloned());
+                                                                                    });
+                                                                                    line_scoped_decs_memo.with(|ls| {
+                                                                                        decs.extend(ls.iter().cloned());
+                                                                                    });
+                                                                                    flash_state.with(|flash| {
+                                                                                        if flash.active {
+                                                                                            decs.extend(build_flash_jump_decorations(
+                                                                                                &flash.matches,
+                                                                                            ));
+                                                                                        }
+                                                                                    });
+                                                                                    if !big_file {
+                                                                                        if word_hl_on {
+                                                                                            let tint_bg = if is_dark_now {
+                                                                                                hsla(0.56, 0.72, 0.56, 0.16)
+                                                                                            } else {
+                                                                                                hsla(0.56, 0.85, 0.45, 0.14)
+                                                                                            };
+                                                                                            let active_bg = if is_dark_now {
+                                                                                                hsla(0.56, 0.82, 0.60, 0.30)
+                                                                                            } else {
+                                                                                                hsla(0.56, 0.88, 0.45, 0.28)
+                                                                                            };
+                                                                                            let (word_decs, summary) = selected_text_sig.with(|sel| {
+                                                                                                analysis_text.with(|src| {
+                                                                                                    compute_auto_word_highlight_decorations(
+                                                                                                        src,
+                                                                                                        cursor_line0,
+                                                                                                        cursor_col0,
+                                                                                                        sel,
+                                                                                                        200,
+                                                                                                        tint_bg,
+                                                                                                        active_bg,
+                                                                                                    )
+                                                                                                })
+                                                                                            });
+                                                                                            if word_match_summary.get_untracked() != summary {
+                                                                                                word_match_summary.set(summary);
                                                                                             }
-                                                                                            if rainbow_on {
-                                                                                                let active_pair_bg = if is_dark_now {
-                                                                                                    hsla(0.14, 0.85, 0.58, 0.24)
-                                                                                                } else {
-                                                                                                    hsla(0.14, 0.90, 0.50, 0.22)
-                                                                                                };
-                                                                                                decs.extend(compute_rainbow_bracket_decorations(
-                                                                                                    src,
-                                                                                                    cursor_line0,
-                                                                                                    cursor_col0,
-                                                                                                    is_dark_now,
-                                                                                                    active_pair_bg,
-                                                                                                ));
-                                                                                            }
-                                                                                            if color_swatches_on {
-                                                                                                decs.extend(build_color_swatch_decorations_for_font(
-                                                                                                    src, font_pt,
-                                                                                                ));
-                                                                                            }
-                                                                                            let spans = services.with(|s| {
-                                                                                                if s.style_tokens.active_slot_count() == 0 {
-                                                                                                    Vec::new()
-                                                                                                } else {
-                                                                                                    s.style_tokens.find_all_ranges(src)
+                                                                                            decs.extend(word_decs);
+                                                                                        }
+                                                                                        if rainbow_on {
+                                                                                            let active_pair_bg = if is_dark_now {
+                                                                                                hsla(0.14, 0.85, 0.58, 0.24)
+                                                                                            } else {
+                                                                                                hsla(0.14, 0.90, 0.50, 0.22)
+                                                                                            };
+                                                                                            rainbow_bracket_cache_memo.with(|cache| {
+                                                                                                if !cache.is_empty() {
+                                                                                                    decs.extend(cache.decorations_for_cursor(
+                                                                                                        cursor_line0,
+                                                                                                        cursor_col0,
+                                                                                                        active_pair_bg,
+                                                                                                    ));
                                                                                                 }
                                                                                             });
-                                                                                            for sp in spans.into_iter().take(400) {
-                                                                                                let mut dec = EditorDecoration::default();
-                                                                                                dec.range = EditorRange::new(
-                                                                                                    byte_offset_to_utf16_pos(src, sp.start),
-                                                                                                    byte_offset_to_utf16_pos(src, sp.end),
-                                                                                                );
-                                                                                                let cls = match sp.slot {
-                                                                                                    StyleSlot::One => "bg-cyan-500/30 rounded-sm",
-                                                                                                    StyleSlot::Two => "bg-amber-500/30 rounded-sm",
-                                                                                                    StyleSlot::Three => "bg-rose-500/30 rounded-sm",
-                                                                                                    StyleSlot::Four => "bg-purple-500/30 rounded-sm",
-                                                                                                    StyleSlot::Five => "bg-emerald-500/30 rounded-sm",
-                                                                                                };
-                                                                                                dec.class = Some(SharedString::from(cls));
-                                                                                                decs.push(dec);
-                                                                                            }
                                                                                         }
-                                                                                        decs
-                                                                                    })
+                                                                                    }
+                                                                                    decs
                                                                                 })
                                                                                 .on_text_press(move |ev: &EditorTextPressEvent| {
                                                                                     // 1. Left-Click on a squiggled misspelled word:
@@ -11759,6 +11805,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         cursor_rig.sync_from_editor(
                                                                                             ed_for_sel,
                                                                                             cursor_motion_style.get_untracked(),
+                                                                                            cursor_motion_speed_pct.get_untracked(),
                                                                                             resolve_motion_mode(),
                                                                                         );
                                                                                         if let Some(api) = ed_for_sel.api::<EditorApi>() {
@@ -12294,9 +12341,10 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         let ed_anim = ed_for_sel;
                                                                                         let mode = resolve_motion_mode();
                                                                                         let style = cursor_motion_style.get_untracked();
+                                                                                        let speed_pct = cursor_motion_speed_pct.get_untracked();
                                                                                         spawn(async move {
                                                                                             next_frame().await;
-                                                                                            cursor_rig.sync_from_editor(ed_anim, style, mode);
+                                                                                            cursor_rig.sync_from_editor(ed_anim, style, speed_pct, mode);
                                                                                         });
                                                                                     },
                                                                                 )
@@ -12313,7 +12361,6 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                         },
                                                                         cursor_motion_style,
                                                                     ))
-                                                                            ),
                                                                     )
                                                                     // Sticky Scroll pinned scope & Markdown/Typst heading overlay
                                                                     // (absolutely positioned inside the editor frame so scope transitions
@@ -12484,7 +12531,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                     ))
                                                                             )
                                                                             .child(minimap_view(
-                                                                                minimap_snapshot_memo,
+                                                                                minimap_content_memo,
+                                                                                minimap_viewport_memo,
                                                                                 minimap_enabled,
                                                                                 move |line0: u32| {
                                                                                     jump_to_line_col(line0, 0);
@@ -15588,6 +15636,7 @@ fn extract_word_around_byte(text: &str, byte_offset: usize) -> String {
     text.get(start..end).unwrap_or("").to_owned()
 }
 
+#[cfg(test)]
 struct EditorDecorationContext<'a> {
     source: &'a str,
     active_lang: &'a str,
@@ -15804,48 +15853,20 @@ fn build_math_conceal_decoration(
     dec
 }
 
-fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDecoration> {
-    let source = ctx.source;
-    let active_lang = ctx.active_lang;
-    let conceal_enabled = ctx.conceal_enabled;
-    let conceal_mode_str = ctx.conceal_mode_str;
-    let caret_lines = ctx.caret_lines;
-    let review_comments = ctx.review_comments;
-    let inlay_hints = ctx.inlay_hints;
-    let semantic_tokens = ctx.semantic_tokens;
+/// Builds document-scoped static decorations (LSP semantic tokens, unresolved review comments,
+/// Git gutter hunks, and inline `TODO`/`FIXME` tags) that depend only on document/metadata edits
+/// and never need recomputation on cursor moves or editor font zoom.
+fn build_static_document_decorations(
+    source: &str,
+    active_lang: &str,
+    big_file: bool,
+    review_comments: &[ReviewComment],
+    semantic_tokens: &[LspSemanticToken],
+    git_hunks: &[GutterHunk],
+) -> Vec<EditorDecoration> {
     let mut out = Vec::new();
 
-    if !ctx.big_file && active_lang == "typst" && source.len() <= 250_000 {
-        if conceal_enabled {
-            let mode = match conceal_mode_str.trim().to_ascii_lowercase().as_str() {
-                "off" => MathConcealMode::Off,
-                "basic" => MathConcealMode::Basic,
-                "medium" => MathConcealMode::Medium,
-                _ => MathConcealMode::Complex,
-            };
-            let cfg = MathConcealConfig {
-                enabled: true,
-                mode,
-                reveal_offset: 0,
-                ..MathConcealConfig::default()
-            };
-            let all_spans = compute_math_conceals(source, &cfg);
-            let caret_ranges: Vec<(u32, u32)> = caret_lines.iter().map(|&l| (l, l)).collect();
-            let visible_spans = filter_conceals_for_active_lines(&all_spans, &caret_ranges, 0);
-            for span in visible_spans.into_iter().take(600) {
-                out.push(build_math_conceal_decoration(
-                    span,
-                    ctx.editor_font_pt,
-                    ctx.ui_font_scale,
-                    ctx.is_dark,
-                ));
-            }
-        }
-
-        // Inline color literals are rendered cleanly via `build_color_swatch_decorations` as
-        // `12x12` inline color swatch squares (never fragmented per-token background bubbles).
-
-        // Tinymist LSP Semantic Tokens mapped onto native NSH `EditorToken` highlights
+    if !big_file && active_lang == "typst" && source.len() <= 250_000 {
         for tok in semantic_tokens.iter().take(800) {
             if tok.length == 0 {
                 continue;
@@ -15858,9 +15879,119 @@ fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDeco
             dec.token = Some(map_lsp_semantic_token_type(tok.token_type));
             out.push(dec);
         }
+    }
 
-        // Tinymist LSP Inlay Hints (parameter / type annotations attached cleanly without hiding
-        // characters; auto-reveals raw source when the caret touches the line)
+    for comment in review_comments.iter().filter(|c| !c.resolved).take(128) {
+        let mut dec = EditorDecoration::default();
+        dec.range = EditorRange::new(
+            EditorPosition::new(comment.start_line, comment.start_col),
+            EditorPosition::new(
+                comment.end_line.max(comment.start_line),
+                comment.end_col.max(comment.start_col.saturating_add(1)),
+            ),
+        );
+        dec.class = Some(SharedString::from("bg-amber-500/20"));
+        let mut gutter = EditorGutterMark::default();
+        gutter.class = Some(SharedString::from("bg-amber-400"));
+        dec.gutter = Some(gutter);
+        out.push(dec);
+    }
+
+    for hunk in git_hunks.iter().take(400) {
+        let mut dec = EditorDecoration::default();
+        let mut gutter = EditorGutterMark::default();
+        match hunk.kind {
+            HunkKind::Added => {
+                let end_line = hunk.after_end.saturating_sub(1).max(hunk.after_start);
+                dec.range = EditorRange::new(
+                    EditorPosition::new(hunk.after_start, 0),
+                    EditorPosition::new(end_line, 0),
+                );
+                gutter.placement = EditorGutterPlacement::Lines;
+                gutter.class = Some(SharedString::from("bg-emerald-500"));
+            }
+            HunkKind::Modified => {
+                let end_line = hunk.after_end.saturating_sub(1).max(hunk.after_start);
+                dec.range = EditorRange::new(
+                    EditorPosition::new(hunk.after_start, 0),
+                    EditorPosition::new(end_line, 0),
+                );
+                gutter.placement = EditorGutterPlacement::Lines;
+                gutter.class = Some(SharedString::from("bg-sky-500"));
+            }
+            HunkKind::Deleted => {
+                dec.range = EditorRange::new(
+                    EditorPosition::new(hunk.after_start, 0),
+                    EditorPosition::new(hunk.after_start, 0),
+                );
+                gutter.placement = EditorGutterPlacement::Before;
+                gutter.class = Some(SharedString::from("bg-rose-500"));
+            }
+        }
+        dec.gutter = Some(gutter);
+        out.push(dec);
+    }
+
+    if !big_file {
+        for todo in scan_buffer_todos(source).into_iter().take(200) {
+            let tag_len = u32::try_from(todo.tag_byte_end.saturating_sub(todo.byte_start))
+                .unwrap_or(4)
+                .max(1);
+            let mut dec = EditorDecoration::default();
+            dec.range = EditorRange::new(
+                EditorPosition::new(todo.line, todo.col),
+                EditorPosition::new(todo.line, todo.col.saturating_add(tag_len)),
+            );
+            let cls = match todo.kind {
+                TodoKind::Fixme => "bg-rose-500/25 text-rose-400 font-bold rounded-sm",
+                TodoKind::Warn => "bg-amber-500/25 text-amber-400 font-bold rounded-sm",
+                TodoKind::Hack => "bg-orange-500/25 text-orange-400 font-bold rounded-sm",
+                TodoKind::Todo => "bg-sky-500/25 text-sky-400 font-bold rounded-sm",
+                TodoKind::Perf => "bg-purple-500/25 text-purple-400 font-bold rounded-sm",
+                TodoKind::Note => "bg-emerald-500/25 text-emerald-400 font-bold rounded-sm",
+            };
+            dec.class = Some(SharedString::from(cls));
+            out.push(dec);
+        }
+    }
+
+    out
+}
+
+/// Builds line-scoped decorations (filtered math conceals from precomputed spans, LSP inlay hints,
+/// active indentation scope highlight, and optional Focus Mode paragraph dimming) that change only
+/// when the active caret line or settled decoration font changes, never on horizontal same-line
+/// movement or active zoom gestures.
+#[allow(clippy::too_many_arguments)]
+fn build_line_scoped_decorations(
+    source: &str,
+    active_lang: &str,
+    big_file: bool,
+    all_math_spans: &[MathConcealSpan],
+    caret_lines: &[u32],
+    inlay_hints: &[LspInlayHint],
+    focus_dim_enabled: bool,
+    cursor_line0: u32,
+    editor_font_pt: f32,
+    ui_font_scale: f32,
+    is_dark: bool,
+) -> Vec<EditorDecoration> {
+    let mut out = Vec::new();
+
+    if !big_file && active_lang == "typst" && source.len() <= 250_000 {
+        if !all_math_spans.is_empty() {
+            let caret_ranges: Vec<(u32, u32)> = caret_lines.iter().map(|&l| (l, l)).collect();
+            let visible_spans = filter_conceals_for_active_lines(all_math_spans, &caret_ranges, 0);
+            for span in visible_spans.into_iter().take(600) {
+                out.push(build_math_conceal_decoration(
+                    span,
+                    editor_font_pt,
+                    ui_font_scale,
+                    is_dark,
+                ));
+            }
+        }
+
         if !inlay_hints.is_empty() {
             let lines_vec: Vec<&str> = source.lines().collect();
             for hint in inlay_hints.iter().take(128) {
@@ -15898,84 +16029,8 @@ fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDeco
         }
     }
 
-    // Inline review comment yellow highlight + gutter mark
-    for comment in review_comments.iter().filter(|c| !c.resolved).take(128) {
-        let mut dec = EditorDecoration::default();
-        dec.range = EditorRange::new(
-            EditorPosition::new(comment.start_line, comment.start_col),
-            EditorPosition::new(
-                comment.end_line.max(comment.start_line),
-                comment.end_col.max(comment.start_col.saturating_add(1)),
-            ),
-        );
-        dec.class = Some(SharedString::from("bg-amber-500/20"));
-        let mut gutter = EditorGutterMark::default();
-        gutter.class = Some(SharedString::from("bg-amber-400"));
-        dec.gutter = Some(gutter);
-        out.push(dec);
-    }
-
-    // Live Git gutter diff bars
-    for hunk in ctx.git_hunks.iter().take(400) {
-        let mut dec = EditorDecoration::default();
-        let mut gutter = EditorGutterMark::default();
-        match hunk.kind {
-            HunkKind::Added => {
-                let end_line = hunk.after_end.saturating_sub(1).max(hunk.after_start);
-                dec.range = EditorRange::new(
-                    EditorPosition::new(hunk.after_start, 0),
-                    EditorPosition::new(end_line, 0),
-                );
-                gutter.placement = EditorGutterPlacement::Lines;
-                gutter.class = Some(SharedString::from("bg-emerald-500"));
-            }
-            HunkKind::Modified => {
-                let end_line = hunk.after_end.saturating_sub(1).max(hunk.after_start);
-                dec.range = EditorRange::new(
-                    EditorPosition::new(hunk.after_start, 0),
-                    EditorPosition::new(end_line, 0),
-                );
-                gutter.placement = EditorGutterPlacement::Lines;
-                gutter.class = Some(SharedString::from("bg-sky-500"));
-            }
-            HunkKind::Deleted => {
-                dec.range = EditorRange::new(
-                    EditorPosition::new(hunk.after_start, 0),
-                    EditorPosition::new(hunk.after_start, 0),
-                );
-                gutter.placement = EditorGutterPlacement::Before;
-                gutter.class = Some(SharedString::from("bg-rose-500"));
-            }
-        }
-        dec.gutter = Some(gutter);
-        out.push(dec);
-    }
-
-    if !ctx.big_file {
-        // Inline `TODO`/`FIXME`/`HACK`/`WARN`/`PERF`/`NOTE` highlights
-        for todo in scan_buffer_todos(source).into_iter().take(200) {
-            let tag_len = u32::try_from(todo.tag_byte_end.saturating_sub(todo.byte_start))
-                .unwrap_or(4)
-                .max(1);
-            let mut dec = EditorDecoration::default();
-            dec.range = EditorRange::new(
-                EditorPosition::new(todo.line, todo.col),
-                EditorPosition::new(todo.line, todo.col.saturating_add(tag_len)),
-            );
-            let cls = match todo.kind {
-                TodoKind::Fixme => "bg-rose-500/25 text-rose-400 font-bold rounded-sm",
-                TodoKind::Warn => "bg-amber-500/25 text-amber-400 font-bold rounded-sm",
-                TodoKind::Hack => "bg-orange-500/25 text-orange-400 font-bold rounded-sm",
-                TodoKind::Todo => "bg-sky-500/25 text-sky-400 font-bold rounded-sm",
-                TodoKind::Perf => "bg-purple-500/25 text-purple-400 font-bold rounded-sm",
-                TodoKind::Note => "bg-emerald-500/25 text-emerald-400 font-bold rounded-sm",
-            };
-            dec.class = Some(SharedString::from(cls));
-            out.push(dec);
-        }
-
-        // Active indentation scope highlight
-        if let Some(scope) = compute_active_indent_scope(source, ctx.cursor_line0)
+    if !big_file {
+        if let Some(scope) = compute_active_indent_scope(source, cursor_line0)
             && scope.end_line > scope.start_line
             && scope.end_line.saturating_sub(scope.start_line) <= 200
         {
@@ -15988,13 +16043,12 @@ fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDeco
             out.push(dec);
         }
 
-        // Zen / Focus paragraph dimming
-        if ctx.focus_dim_enabled {
-            let (p_start, p_end) = compute_focus_paragraph_range(source, ctx.cursor_line0);
+        if focus_dim_enabled {
+            let (p_start, p_end) = compute_focus_paragraph_range(source, cursor_line0);
             let lines_vec: Vec<&str> = source.lines().collect();
             let total_lines = u32::try_from(lines_vec.len()).unwrap_or(0);
-            let win_start = ctx.cursor_line0.saturating_sub(100);
-            let win_end = ctx.cursor_line0.saturating_add(100).min(total_lines);
+            let win_start = cursor_line0.saturating_sub(100);
+            let win_end = cursor_line0.saturating_add(100).min(total_lines);
             for line_idx in win_start..win_end {
                 if line_idx >= p_start && line_idx <= p_end {
                     continue;
@@ -16017,20 +16071,78 @@ fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDeco
         }
     }
 
-    // Inline Flash jump labels
-    for m in ctx.flash_matches.iter().take(64) {
-        let mut dec = EditorDecoration::default();
-        dec.range = EditorRange::new(
-            EditorPosition::new(m.line, m.col_utf16),
-            EditorPosition::new(m.line, m.col_utf16.saturating_add(1)),
-        );
-        dec.label = Some(SharedString::from(m.label.to_ascii_uppercase().to_string()));
-        dec.label_class = Some(SharedString::from(
-            "bg-amber-400 text-black font-bold rounded px-1",
-        ));
-        out.push(dec);
-    }
+    out
+}
 
+/// Builds inline Flash jump label decorations for active jump targets.
+fn build_flash_jump_decorations(
+    flash_matches: &[ecclesia_modal::FlashMatch],
+) -> Vec<EditorDecoration> {
+    flash_matches
+        .iter()
+        .take(64)
+        .map(|m| {
+            let mut dec = EditorDecoration::default();
+            dec.range = EditorRange::new(
+                EditorPosition::new(m.line, m.col_utf16),
+                EditorPosition::new(m.line, m.col_utf16.saturating_add(1)),
+            );
+            dec.label = Some(SharedString::from(m.label.to_ascii_uppercase().to_string()));
+            dec.label_class = Some(SharedString::from(
+                "bg-amber-400 text-black font-bold rounded px-1",
+            ));
+            dec
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn build_editor_decorations(ctx: &EditorDecorationContext<'_>) -> Vec<EditorDecoration> {
+    let mut out = build_static_document_decorations(
+        ctx.source,
+        ctx.active_lang,
+        ctx.big_file,
+        ctx.review_comments,
+        ctx.semantic_tokens,
+        ctx.git_hunks,
+    );
+
+    let all_math_spans = if !ctx.big_file
+        && ctx.active_lang == "typst"
+        && ctx.source.len() <= 250_000
+        && ctx.conceal_enabled
+    {
+        let mode = match ctx.conceal_mode_str.trim().to_ascii_lowercase().as_str() {
+            "off" => MathConcealMode::Off,
+            "basic" => MathConcealMode::Basic,
+            "medium" => MathConcealMode::Medium,
+            _ => MathConcealMode::Complex,
+        };
+        let cfg = MathConcealConfig {
+            enabled: true,
+            mode,
+            reveal_offset: 0,
+            ..MathConcealConfig::default()
+        };
+        compute_math_conceals(ctx.source, &cfg)
+    } else {
+        Vec::new()
+    };
+
+    out.extend(build_line_scoped_decorations(
+        ctx.source,
+        ctx.active_lang,
+        ctx.big_file,
+        &all_math_spans,
+        ctx.caret_lines,
+        ctx.inlay_hints,
+        ctx.focus_dim_enabled,
+        ctx.cursor_line0,
+        ctx.editor_font_pt,
+        ctx.ui_font_scale,
+        ctx.is_dark,
+    ));
+    out.extend(build_flash_jump_decorations(ctx.flash_matches));
     out
 }
 

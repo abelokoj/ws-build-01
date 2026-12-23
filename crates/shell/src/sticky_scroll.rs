@@ -44,6 +44,78 @@ pub struct StickyScopeLine {
     pub kind: StickyScopeKind,
 }
 
+/// Precomputed active interval for a single structural scope header in [`StickyScopeIndex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexedScopeSpan {
+    /// First `top_visible_line` (inclusive) at which this scope is active on the sticky stack.
+    active_start: u32,
+    /// First `top_visible_line` (exclusive) after this scope has been popped (`u32::MAX` if open to EOF).
+    active_end: u32,
+    /// 0-based source line number of the scope header.
+    line_0: u32,
+    /// Truncated display label for the sticky header row.
+    label: String,
+    /// Stack nesting depth at push time (invariant while the frame lives on the LIFO stack).
+    depth: u8,
+    /// Structural kind used for visual accent styling.
+    kind: StickyScopeKind,
+}
+
+/// Pre-indexed sticky-scroll scope table built once per `(source, lang)` document edit so
+/// 120 Hz scroll updates resolve active headers in microseconds instead of rescanning lines
+/// `0..top_visible_line` on every scrolled line.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StickyScopeIndex {
+    spans: Vec<IndexedScopeSpan>,
+}
+
+impl StickyScopeIndex {
+    /// Builds a complete single-pass sticky-scroll interval index for `source` in `lang`.
+    #[must_use]
+    pub fn build(source: &str, lang: &str) -> Self {
+        if source.is_empty() {
+            return Self::default();
+        }
+        let normalized = lang.trim().to_ascii_lowercase();
+        let spans = match normalized.as_str() {
+            "markdown" | "md" | "mdx" | "gfm" => index_markdown_scopes(source),
+            "typst" | "typ" => index_typst_scopes(source),
+            "python" | "py" | "pyi" | "pyw" => index_python_scopes(source),
+            _ => index_brace_scopes(source, &normalized),
+        };
+        Self { spans }
+    }
+
+    /// Queries the active sticky-scroll scope headers strictly above `top_visible_line`, capped
+    /// to the deepest `max_lines` scopes in outer-to-inner order.
+    #[must_use]
+    pub fn scopes_at(&self, top_visible_line: u32, max_lines: usize) -> Vec<StickyScopeLine> {
+        if top_visible_line == 0 || max_lines == 0 || self.spans.is_empty() {
+            return Vec::new();
+        }
+        // `self.spans` is sorted in non-decreasing `active_start` (push) order.
+        let upper = self
+            .spans
+            .partition_point(|span| span.active_start <= top_visible_line);
+        let mut scopes = Vec::new();
+        for span in &self.spans[..upper] {
+            if top_visible_line < span.active_end {
+                scopes.push(StickyScopeLine {
+                    line_0: span.line_0,
+                    label: span.label.clone(),
+                    depth: span.depth,
+                    kind: span.kind,
+                });
+            }
+        }
+        if scopes.len() > max_lines {
+            let drop_count = scopes.len() - max_lines;
+            scopes.drain(..drop_count);
+        }
+        scopes
+    }
+}
+
 /// Computes the enclosing sticky-scroll scope headers strictly above `top_visible_line`.
 ///
 /// Returns an empty `Vec` when `top_visible_line == 0` or `max_lines == 0`.
@@ -207,6 +279,351 @@ fn truncate_label(raw: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Single-pass Markdown scope indexer matching [`compute_markdown_scopes`] exactly across every line.
+fn index_markdown_scopes(source: &str) -> Vec<IndexedScopeSpan> {
+    let mut spans: Vec<IndexedScopeSpan> = Vec::new();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut open_fence: Option<(char, usize)> = None;
+
+    for (idx, raw_line) in source.split('\n').enumerate() {
+        let Ok(line_0) = u32::try_from(idx) else {
+            break;
+        };
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let leading_spaces = count_leading_spaces(line);
+
+        if let Some((fence_ch, fence_len)) = open_fence {
+            if leading_spaces <= 3 && is_closing_fence(line.trim_start(), fence_ch, fence_len) {
+                open_fence = None;
+            }
+            continue;
+        }
+
+        if leading_spaces <= 3
+            && let Some(fence) = parse_opening_fence(line.trim_start())
+        {
+            open_fence = Some(fence);
+            continue;
+        }
+
+        if leading_spaces <= 3
+            && let Some((level, heading_text)) = parse_markdown_atx_heading(line.trim_start())
+        {
+            let pop_end = line_0.saturating_add(1);
+            while stack.last().is_some_and(|&(top_lvl, _)| top_lvl >= level) {
+                if let Some((_, span_idx)) = stack.pop() {
+                    spans[span_idx].active_end = pop_end;
+                }
+            }
+            let hashes = "#".repeat(usize::from(level));
+            let formatted = if heading_text.is_empty() {
+                hashes
+            } else {
+                format!("{hashes} {heading_text}")
+            };
+            let depth = u8::try_from(stack.len()).unwrap_or(u8::MAX);
+            let span_idx = spans.len();
+            spans.push(IndexedScopeSpan {
+                active_start: line_0.saturating_add(1),
+                active_end: u32::MAX,
+                line_0,
+                label: truncate_label(&formatted),
+                depth,
+                kind: StickyScopeKind::Heading,
+            });
+            stack.push((level, span_idx));
+        }
+    }
+
+    spans
+}
+
+/// Single-pass Typst scope indexer matching [`compute_typst_scopes`] exactly across every line.
+fn index_typst_scopes(source: &str) -> Vec<IndexedScopeSpan> {
+    enum StackTag {
+        Heading { level: u8, span_idx: usize },
+        Block { open_depth: usize, span_idx: usize },
+    }
+    struct PendingTypstBlock {
+        line_0: u32,
+        label: String,
+        kind: StickyScopeKind,
+        expected_depth: usize,
+    }
+
+    let mut spans: Vec<IndexedScopeSpan> = Vec::new();
+    let mut stack: Vec<StackTag> = Vec::new();
+    let mut pending: Option<PendingTypstBlock> = None;
+    let mut brace_depth: usize = 0;
+    let mut in_block_comment = false;
+    let mut open_raw_ticks: Option<usize> = None;
+
+    for (idx, raw_line) in source.split('\n').enumerate() {
+        let Ok(line_0) = u32::try_from(idx) else {
+            break;
+        };
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+
+        if let Some(ticks) = open_raw_ticks {
+            if contains_closing_backticks(trimmed, ticks) {
+                open_raw_ticks = None;
+            }
+            continue;
+        }
+        if !in_block_comment && let Some(ticks) = starts_typst_raw_fence(trimmed) {
+            if !has_inline_closing_backticks(trimmed, ticks) {
+                open_raw_ticks = Some(ticks);
+            }
+            continue;
+        }
+
+        if !in_block_comment
+            && brace_depth == 0
+            && let Some((level, heading_text)) = parse_typst_heading(trimmed)
+        {
+            pending = None;
+            let pop_end = line_0.saturating_add(1);
+            while let Some(top) = stack.last() {
+                let should_pop = match *top {
+                    StackTag::Heading { level: top_lvl, .. } => top_lvl >= level,
+                    StackTag::Block { .. } => true,
+                };
+                if !should_pop {
+                    break;
+                }
+                if let Some(StackTag::Heading { span_idx, .. } | StackTag::Block { span_idx, .. }) =
+                    stack.pop()
+                {
+                    spans[span_idx].active_end = pop_end;
+                }
+            }
+            let eqs = "=".repeat(usize::from(level));
+            let formatted = if heading_text.is_empty() {
+                eqs
+            } else {
+                format!("{eqs} {heading_text}")
+            };
+            let depth = u8::try_from(stack.len()).unwrap_or(u8::MAX);
+            let span_idx = spans.len();
+            spans.push(IndexedScopeSpan {
+                active_start: line_0.saturating_add(1),
+                active_end: u32::MAX,
+                line_0,
+                label: truncate_label(&formatted),
+                depth,
+                kind: StickyScopeKind::Heading,
+            });
+            stack.push(StackTag::Heading { level, span_idx });
+            continue;
+        }
+
+        if !in_block_comment && let Some(kind) = classify_typst_block_header(trimmed) {
+            pending = Some(PendingTypstBlock {
+                line_0,
+                label: truncate_label(trimmed),
+                kind,
+                expected_depth: brace_depth,
+            });
+        }
+
+        let events = scan_brace_events(line, &mut in_block_comment, false);
+        let next_line = line_0.saturating_add(1);
+        for event in events {
+            match event {
+                BraceEvent::Open => {
+                    let depth_before = brace_depth;
+                    brace_depth = brace_depth.saturating_add(1);
+                    if let Some(p) = pending.take() {
+                        if p.expected_depth == depth_before {
+                            let depth = u8::try_from(stack.len()).unwrap_or(u8::MAX);
+                            let span_idx = spans.len();
+                            spans.push(IndexedScopeSpan {
+                                active_start: next_line,
+                                active_end: u32::MAX,
+                                line_0: p.line_0,
+                                label: p.label,
+                                depth,
+                                kind: p.kind,
+                            });
+                            stack.push(StackTag::Block {
+                                open_depth: depth_before,
+                                span_idx,
+                            });
+                        } else {
+                            pending = Some(p);
+                        }
+                    }
+                }
+                BraceEvent::Close => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    while matches!(
+                        stack.last(),
+                        Some(StackTag::Block { open_depth, .. }) if *open_depth >= brace_depth
+                    ) {
+                        if let Some(StackTag::Block { span_idx, .. }) = stack.pop() {
+                            spans[span_idx].active_end = next_line;
+                        }
+                    }
+                }
+                BraceEvent::Semicolon => {
+                    if pending
+                        .as_ref()
+                        .is_some_and(|p| p.expected_depth == brace_depth)
+                    {
+                        pending = None;
+                    }
+                }
+            }
+        }
+    }
+
+    spans
+}
+
+/// Single-pass Python scope indexer matching [`compute_python_scopes`] exactly across every line.
+fn index_python_scopes(source: &str) -> Vec<IndexedScopeSpan> {
+    let mut spans: Vec<IndexedScopeSpan> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut triple_quote: Option<&'static str> = None;
+    let mut paren_depth: usize = 0;
+
+    for (idx, raw_line) in source.split('\n').enumerate() {
+        let Ok(line_0) = u32::try_from(idx) else {
+            break;
+        };
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let in_string_before = triple_quote.is_some();
+        let paren_before = paren_depth;
+        let trimmed = line.trim();
+
+        if !in_string_before && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let indent = python_indent_columns(line);
+            if paren_before == 0 {
+                while stack.last().is_some_and(|&(top_ind, _)| top_ind >= indent) {
+                    if let Some((_, span_idx)) = stack.pop() {
+                        // Python pops scopes on `line_0 == top_visible_line`, so `active_end = line_0`.
+                        spans[span_idx].active_end = line_0;
+                    }
+                }
+                if let Some(kind) = classify_python_header(trimmed) {
+                    let depth = u8::try_from(stack.len()).unwrap_or(u8::MAX);
+                    let span_idx = spans.len();
+                    spans.push(IndexedScopeSpan {
+                        active_start: line_0.saturating_add(1),
+                        active_end: u32::MAX,
+                        line_0,
+                        label: truncate_label(trimmed),
+                        depth,
+                        kind,
+                    });
+                    stack.push((indent, span_idx));
+                }
+            }
+        }
+
+        update_python_multiline_state(line, &mut triple_quote, &mut paren_depth);
+    }
+
+    spans
+}
+
+/// Single-pass brace-language scope indexer matching [`compute_brace_scopes`] exactly across every line.
+fn index_brace_scopes(source: &str, normalized_lang: &str) -> Vec<IndexedScopeSpan> {
+    struct PendingHeader {
+        line_0: u32,
+        label: String,
+        kind: StickyScopeKind,
+        expected_depth: usize,
+    }
+
+    let allow_backtick_strings = matches!(
+        normalized_lang,
+        "javascript" | "js" | "jsx" | "typescript" | "ts" | "tsx" | "go" | "golang"
+    );
+
+    let mut spans: Vec<IndexedScopeSpan> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut pending: Option<PendingHeader> = None;
+    let mut brace_depth: usize = 0;
+    let mut in_block_comment = false;
+
+    for (idx, raw_line) in source.split('\n').enumerate() {
+        let Ok(line_0) = u32::try_from(idx) else {
+            break;
+        };
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+
+        if !in_block_comment
+            && !trimmed.starts_with("//")
+            && let Some(kind) = classify_brace_header(trimmed)
+        {
+            pending = Some(PendingHeader {
+                line_0,
+                label: truncate_label(trimmed),
+                kind,
+                expected_depth: brace_depth,
+            });
+        }
+
+        let events = scan_brace_events(line, &mut in_block_comment, allow_backtick_strings);
+        let next_line = line_0.saturating_add(1);
+        for event in events {
+            match event {
+                BraceEvent::Open => {
+                    let depth_before = brace_depth;
+                    brace_depth = brace_depth.saturating_add(1);
+                    if let Some(p) = pending.take() {
+                        if p.expected_depth == depth_before {
+                            let depth = u8::try_from(stack.len()).unwrap_or(u8::MAX);
+                            let span_idx = spans.len();
+                            spans.push(IndexedScopeSpan {
+                                active_start: next_line,
+                                active_end: u32::MAX,
+                                line_0: p.line_0,
+                                label: p.label,
+                                depth,
+                                kind: p.kind,
+                            });
+                            stack.push((depth_before, span_idx));
+                        } else {
+                            pending = Some(p);
+                        }
+                    }
+                }
+                BraceEvent::Close => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    while stack
+                        .last()
+                        .is_some_and(|&(open_depth, _)| open_depth >= brace_depth)
+                    {
+                        if let Some((_, span_idx)) = stack.pop() {
+                            spans[span_idx].active_end = next_line;
+                        }
+                    }
+                    if pending
+                        .as_ref()
+                        .is_some_and(|p| p.expected_depth > brace_depth)
+                    {
+                        pending = None;
+                    }
+                }
+                BraceEvent::Semicolon => {
+                    if pending
+                        .as_ref()
+                        .is_some_and(|p| p.expected_depth == brace_depth)
+                    {
+                        pending = None;
+                    }
+                }
+            }
+        }
+    }
+
+    spans
 }
 
 /// Markdown sticky scroll: tracks ATX `#`..`######` headings while skipping fenced code blocks.
@@ -1252,5 +1669,41 @@ class Pipeline:
         assert_eq!(scopes.len(), 1);
         assert_eq!(scopes[0].label.chars().count(), MAX_LABEL_CHARS);
         assert!(scopes[0].label.ends_with('…'));
+    }
+
+    #[test]
+    fn sticky_scope_index_matches_direct_scan_across_every_line_and_language() {
+        let fixtures = [
+            (
+                "markdown",
+                "# Top\nintro\n```rust\n# Not a heading\n```\n## Sub\nbody\n### Deep\ntext\n## Next\nend\n",
+            ),
+            (
+                "typst",
+                "= Intro\n== Methods\n#let render(items) =\n{\n  let x = 1\n  x\n}\n#let one_line(a) = { a }\n#show heading: it => {\n  it\n}\nafter\n",
+            ),
+            (
+                "python",
+                "class Pipeline:\n    \"\"\"\n    def fake():\n        pass\n    \"\"\"\n    async def run(\n        self,\n        retries: int,\n    ):\n        total = retries + 1\n        return total\n\n    def shutdown(self):\n        return None\n\ntop_level = 1\n",
+            ),
+            (
+                "rust",
+                "pub mod engine {\n    pub struct Runner<'a> {\n        name: &'a str,\n    }\n    impl<'a> Runner<'a> {\n        pub async fn execute<'b>(&mut self, tag: &'b str) {\n            let fake = \"}\"; // }\n            println!(\"{}\", tag);\n        }\n        fn one_liner() { let _ = 1; }\n    }\n}\n",
+            ),
+        ];
+
+        for (lang, src) in fixtures {
+            let index = StickyScopeIndex::build(src, lang);
+            let total_lines = src.split('\n').count() as u32;
+            for top in 0..=(total_lines + 2) {
+                for max_lines in [0, 1, 2, 4, 8] {
+                    assert_eq!(
+                        index.scopes_at(top, max_lines),
+                        compute_sticky_scopes(src, lang, top, max_lines),
+                        "StickyScopeIndex mismatch for lang={lang} top={top} max_lines={max_lines}"
+                    );
+                }
+            }
+        }
     }
 }

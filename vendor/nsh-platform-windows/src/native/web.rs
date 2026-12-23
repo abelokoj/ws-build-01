@@ -1073,6 +1073,11 @@ impl WebItem {
             let _ = controller.SetIsVisible(false);
             if let Ok(settings) = webview.Settings() {
                 let _ = settings.SetIsStatusBarEnabled(false);
+                // DevTools (F12, Ctrl+Shift+I, the context menu's Inspect)
+                // open in development hosts only, never in packaged apps:
+                // WebView2 has them on unless told, here before the first
+                // navigation.
+                let _ = settings.SetAreDevToolsEnabled(cfg!(feature = "dev"));
                 if let Ok(settings) = settings.cast::<ICoreWebView2Settings2>() {
                     let mut agent = PWSTR::null();
                     if settings.UserAgent(&mut agent).is_ok() {
@@ -2462,7 +2467,7 @@ impl WebItem {
     /// Pixels per point of the window it is in.
     fn scale(&self) -> f32 {
         match self.host.get() {
-            Some((window, hwnd)) if window != ROOT_ID => crate::window::effective_scale(hwnd),
+            Some((window, hwnd)) if window != ROOT_ID => crate::window::dpi(hwnd) as f32 / 96.0,
             _ => self.surface.upgrade().map_or(1.0, |s| s.scale()),
         }
     }

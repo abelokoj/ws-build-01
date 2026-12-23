@@ -181,7 +181,7 @@ fn follow(only: Option<isize>) {
         } else {
             (
                 crate::app_window::root_view(&surface, id),
-                crate::window::effective_scale(hwnd),
+                crate::window::dpi(hwnd) as f32 / 96.0,
             )
         };
         let Some(root) = root else { continue };

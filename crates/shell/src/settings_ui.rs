@@ -28,7 +28,8 @@ use nsh_core::element::{ClaimRequest, TouchClaim, View};
 use nsh_core::prelude::*;
 
 use crate::cursor_motion::{
-    CursorMotionStyle, MotionMode, cursor_trail_gallery_view, modal_enter_motion,
+    CURSOR_SPEED_PCT_MAX, CURSOR_SPEED_PCT_MIN, CURSOR_SPEED_PCT_STEP, CursorMotionStyle,
+    MotionMode, clamp_cursor_speed_pct, cursor_trail_gallery_view, modal_enter_motion,
 };
 use crate::settings::{
     CurrentLineStyle, MAX_UI_FONT_SIZE_PX, MAX_UI_ZOOM_PCT, MIN_UI_FONT_SIZE_PX, MIN_UI_ZOOM_PCT,
@@ -243,6 +244,7 @@ pub(crate) struct TypstExperienceSettings {
     pub smooth_scrolling: Signal<bool>,
     pub cursor_motion_enabled: Signal<bool>,
     pub cursor_motion_style: Signal<CursorMotionStyle>,
+    pub cursor_motion_speed_pct: Signal<u16>,
     pub math_conceal_enabled: Signal<bool>,
     pub math_conceal_mode: Signal<String>,
     pub auto_renumber_lists: Signal<bool>,
@@ -2851,6 +2853,26 @@ fn typst_experience_cards(
         },
     );
 
+    let cursor_speed_control = number_unit_field(
+        "Cursor Animation Speed",
+        "setting-cursor-speed-input",
+        "setting-cursor-speed-dec",
+        "setting-cursor-speed-inc",
+        move || f64::from(exp.cursor_motion_speed_pct.get()),
+        (
+            f64::from(CURSOR_SPEED_PCT_MIN),
+            f64::from(CURSOR_SPEED_PCT_MAX),
+        ),
+        f64::from(CURSOR_SPEED_PCT_STEP),
+        "%",
+        move |v| {
+            let clamped = clamp_cursor_speed_pct(v.round() as u16);
+            exp.cursor_motion_speed_pct.set(clamped);
+            preview_trigger.update(|n| *n = n.wrapping_add(1));
+            on_change();
+        },
+    );
+
     let cursor_trail_control = view()
         .flex_col()
         .gap(px(10.0))
@@ -2858,6 +2880,7 @@ fn typst_experience_cards(
         .child(cursor_style_seg)
         .child(cursor_trail_gallery_view(
             exp.cursor_motion_style,
+            exp.cursor_motion_speed_pct,
             exp.cursor_motion_enabled,
             preview_trigger,
             move |style| {
@@ -2962,6 +2985,13 @@ fn typst_experience_cards(
             exp.cursor_motion_enabled,
             on_change,
         ),
+        SettingRow::new(
+            "Cursor Animation Speed",
+            "Adjust cursor trail speed across all 13 styles (40% slower to 200% faster, default 100%)",
+            "cursor animation speed trail duration slow fast percent pace timing",
+            cursor_speed_control,
+        )
+        .enabled_by(exp.cursor_motion_enabled),
         SettingRow::new(
             "Cursor Trail Style",
             "Choose from Off or 13 live GPU cursor trails: Elastic, Meteor, Ember, Stardust, Afterglow, Ripple, Ink, Laser, Crosshair, Pulse, Breeze, Dust, and Tornado",

@@ -60,11 +60,14 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }
     // Only the bindings of the window the key is in (and JS's) take it.
     let window = surface.input_root().id();
-    // A text field in another window (e.g. Settings search) or a hidden/concealed field
-    // must not block keymap shortcuts in this window.
-    let editing = crate::text_input::focused(surface).is_some_and(|field| {
-        crate::app_window::window_of(surface, &field) == window && is_visible_field(&field)
-    });
+    // Flush RichEdit notifications still waiting on `NOTES_LATER` (such as a
+    // TSF/IME commit outside a window message) so `ChangeText` / `Composition`
+    // / `Selection` reach the engine ahead of `KeyCommand`.
+    crate::text_input::flush_focused_in(surface, window);
+    if crate::text_input::composing_focused_in(surface, window) {
+        return false;
+    }
+    let editing = crate::text_input::focused_in(surface, window).is_some();
     // Return and Space press a focused control: a binding of the focus
     // takes them first, any other leaves them to the control
     // (`crate::keyboard::activate`).
@@ -150,21 +153,7 @@ fn typed(
 }
 
 /// `VK_PROCESSKEY`: a key the input method took.
-const VK_PROCESSKEY: u16 = 0xE5;
-
-/// Whether `field` and all of its ancestors are visible (not hidden or concealed).
-fn is_visible_field(field: &crate::view::NshView) -> bool {
-    let mut cur = Some(field.clone());
-    while let Some(v) = cur {
-        let s = v.state();
-        if s.style.hidden || s.concealed {
-            return false;
-        }
-        drop(s);
-        cur = v.parent_view();
-    }
-    true
-}
+pub(crate) const VK_PROCESSKEY: u16 = 0xE5;
 
 /// The text of a `WM_CHAR`'s UTF-16 unit: none for a control character
 /// (Ctrl+A's 0x01, Return) or half of a surrogate pair (a character

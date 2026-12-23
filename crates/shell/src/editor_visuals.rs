@@ -431,6 +431,100 @@ pub fn compute_auto_word_highlight_decorations(
     (decorations, summary)
 }
 
+/// Pre-scanned bracket index and base rainbow decorations built once per `(source, is_dark)`
+/// edit so cursor movement only locates and highlights the 0..2 active enclosing brackets
+/// without re-lexing strings, comments, or UTF-16 columns across the document.
+#[derive(Clone, PartialEq, Default)]
+pub struct RainbowBracketCache {
+    tokens: Vec<BracketToken>,
+    base_decorations: Vec<EditorDecoration>,
+    is_dark: bool,
+}
+
+impl RainbowBracketCache {
+    /// Scans `source` once and pre-builds all non-active rainbow bracket [`EditorDecoration`]s
+    /// for theme mode `is_dark`.
+    #[must_use]
+    pub fn build(source: &str, is_dark: bool) -> Self {
+        if source.len() > MAX_RAINBOW_BRACKETS_BYTES || source.is_empty() {
+            return Self {
+                tokens: Vec::new(),
+                base_decorations: Vec::new(),
+                is_dark,
+            };
+        }
+        let tokens = scan_brackets(source);
+        if tokens.is_empty() {
+            return Self {
+                tokens,
+                base_decorations: Vec::new(),
+                is_dark,
+            };
+        }
+        let palette = rainbow_palette(is_dark);
+        let unmatched_fg = unmatched_bracket_color(is_dark);
+        let emit_count = tokens.len().min(MAX_RAINBOW_BRACKETS);
+        let mut base_decorations = Vec::with_capacity(emit_count);
+        for token in tokens.iter().take(emit_count) {
+            base_decorations.push(build_bracket_decoration(
+                token,
+                &palette,
+                unmatched_fg,
+                None,
+            ));
+        }
+        Self {
+            tokens,
+            base_decorations,
+            is_dark,
+        }
+    }
+
+    /// Returns `true` when the cached document has no scanned bracket tokens.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Clones the pre-built base decorations and applies `active_pair_bg` only to the 0..2
+    /// endpoints of the innermost matched bracket pair enclosing `(cursor_line, cursor_col_u16)`.
+    #[must_use]
+    pub fn decorations_for_cursor(
+        &self,
+        cursor_line: u32,
+        cursor_col_u16: u32,
+        active_pair_bg: Hsla,
+    ) -> Vec<EditorDecoration> {
+        if self.tokens.is_empty() {
+            return Vec::new();
+        }
+        let mut decorations = self.base_decorations.clone();
+        if let Some((open_idx, close_idx)) =
+            find_active_bracket_pair(&self.tokens, cursor_line, cursor_col_u16)
+        {
+            let palette = rainbow_palette(self.is_dark);
+            let unmatched_fg = unmatched_bracket_color(self.is_dark);
+            let emit_count = decorations.len();
+            for idx in [open_idx, close_idx] {
+                if let Some(token) = self.tokens.get(idx) {
+                    let glowing = build_bracket_decoration(
+                        token,
+                        &palette,
+                        unmatched_fg,
+                        Some(active_pair_bg),
+                    );
+                    if idx < emit_count {
+                        decorations[idx] = glowing;
+                    } else {
+                        decorations.push(glowing);
+                    }
+                }
+            }
+        }
+        decorations
+    }
+}
+
 /// Computes rainbow bracket pair colorization decorations across `()`, `[]`,
 /// and `{}` in a single pass, plus a background glow on the active enclosing or touching pair.
 ///
@@ -449,50 +543,11 @@ pub fn compute_rainbow_bracket_decorations(
     is_dark: bool,
     active_pair_bg: Hsla,
 ) -> Vec<EditorDecoration> {
-    if source.len() > MAX_RAINBOW_BRACKETS_BYTES || source.is_empty() {
-        return Vec::new();
-    }
-
-    let tokens = scan_brackets(source);
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-
-    let active_pair = find_active_bracket_pair(&tokens, cursor_line, cursor_col_u16);
-    let palette = rainbow_palette(is_dark);
-    let unmatched_fg = unmatched_bracket_color(is_dark);
-
-    let emit_count = tokens.len().min(MAX_RAINBOW_BRACKETS);
-    let mut decorations = Vec::with_capacity(emit_count + 2);
-
-    for (idx, token) in tokens.iter().take(emit_count).enumerate() {
-        let is_active =
-            active_pair.is_some_and(|(open_idx, close_idx)| idx == open_idx || idx == close_idx);
-        decorations.push(build_bracket_decoration(
-            token,
-            &palette,
-            unmatched_fg,
-            is_active.then_some(active_pair_bg),
-        ));
-    }
-
-    // Ensure the active pair still glows even when it lies beyond the 2,500-bracket cap.
-    if let Some((open_idx, close_idx)) = active_pair {
-        for idx in [open_idx, close_idx] {
-            if idx >= emit_count
-                && let Some(token) = tokens.get(idx)
-            {
-                decorations.push(build_bracket_decoration(
-                    token,
-                    &palette,
-                    unmatched_fg,
-                    Some(active_pair_bg),
-                ));
-            }
-        }
-    }
-
-    decorations
+    RainbowBracketCache::build(source, is_dark).decorations_for_cursor(
+        cursor_line,
+        cursor_col_u16,
+        active_pair_bg,
+    )
 }
 
 /// Single matched word occurrence in 0-based `(line, utf16_col)` coordinates.
@@ -704,6 +759,7 @@ fn unmatched_bracket_color(is_dark: bool) -> Hsla {
 }
 
 /// Scanned bracket occurrence in 0-based `(line, utf16_col)` coordinates.
+#[derive(Clone, PartialEq, Eq)]
 struct BracketToken {
     line: u32,
     col_u16: u32,
@@ -912,6 +968,12 @@ fn find_active_bracket_pair(
     let mut best: Option<(usize, usize, usize, (u32, u32))> = None;
 
     for (open_idx, open_tok) in tokens.iter().enumerate() {
+        let open_pos = (open_tok.line, open_tok.col_u16);
+        // Tokens are emitted in strictly ascending `(line, col_u16)` source order, so once an
+        // opening bracket starts past the cursor no remaining opener can enclose it.
+        if open_pos > cursor {
+            break;
+        }
         if !open_tok.is_open || !open_tok.matched {
             continue;
         }
@@ -921,10 +983,9 @@ fn find_active_bracket_pair(
         let Some(close_tok) = tokens.get(close_idx) else {
             continue;
         };
-        let open_pos = (open_tok.line, open_tok.col_u16);
         let close_end_pos = (close_tok.line, close_tok.col_u16.saturating_add(1));
 
-        if cursor >= open_pos && cursor <= close_end_pos {
+        if cursor <= close_end_pos {
             let replace = match best {
                 None => true,
                 Some((_, _, best_depth, best_open_pos)) => {
@@ -1320,5 +1381,42 @@ fn pair<'a, 'b>(x: &'a str, y: &'b str) -> &'a [u8] {
                 "Light unmatched bracket contrast on {surface_name} is {unmatched_ratio:.2}:1 (< 4.5:1)"
             );
         }
+    }
+
+    #[test]
+    fn rainbow_bracket_cache_matches_cursor_queries_across_positions() {
+        let src = "\
+fn sample<'a>(items: &'a [i32]) -> Vec<(usize, i32)> {
+    let fake = \"({[ignored]})\"; // }
+    items.iter().enumerate().map(|(i, v)| (i, *v + (1 + 2))).collect()
+}
+";
+        let active_bg = hsla(0.14, 0.85, 0.58, 0.24);
+        let cache = RainbowBracketCache::build(src, true);
+        assert!(!cache.is_empty());
+
+        let inside_inner = cache.decorations_for_cursor(2, 54, active_bg);
+        let glow_positions: Vec<(u32, u32)> = inside_inner
+            .iter()
+            .filter(|d| d.class.as_deref() == Some("rounded-sm"))
+            .map(|d| (d.range.start.line, d.range.start.column))
+            .collect();
+        assert_eq!(
+            glow_positions,
+            vec![(2, 51), (2, 57)],
+            "expected innermost `(1 + 2)` pair to glow at line 2 cols 51 & 57"
+        );
+
+        let outer_only = cache.decorations_for_cursor(1, 4, active_bg);
+        let outer_glow: Vec<(u32, u32)> = outer_only
+            .iter()
+            .filter(|d| d.class.as_deref() == Some("rounded-sm"))
+            .map(|d| (d.range.start.line, d.range.start.column))
+            .collect();
+        assert_eq!(
+            outer_glow,
+            vec![(0, 53), (3, 0)],
+            "expected outer function braces to glow on line 1"
+        );
     }
 }

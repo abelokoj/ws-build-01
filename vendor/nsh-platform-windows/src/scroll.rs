@@ -17,14 +17,16 @@
 //! [`ViewState::child_origin`] places each child at the mirror image of
 //! its frame, and keys are mirrored here.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use nsh_core::{
-    Color, Command, EventKind, EventPayload, Point, Points, ScrollBehavior, Size, StickyCell,
-    ViewKind,
+    Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
+    StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    scroll::{self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 
 use crate::{
@@ -115,6 +117,7 @@ impl ScrollHost for Host<'_> {
 
     fn relayout(&self) {
         self.view.moved();
+        pin_sticky(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -240,36 +243,44 @@ pub(crate) fn pin_animated_sticky(surface: &Surface) {
     }
 }
 
+/// Whether scroll view `view` currently has any sticky cells.
+pub(crate) fn has_sticky(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| !s.sticky.is_empty())
+}
+
 /// Keeps the sticky cells last among `view`'s children, so they draw (and
 /// take pointers) above the other cells.
-fn front_sticky(view: &NshView) {
-    let cells = {
+pub(crate) fn front_sticky(view: &NshView) {
+    enum StickyIds {
+        Small([NodeId; 8], usize),
+        Set(FxHashSet<NodeId>),
+    }
+    let sticky = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
-        view.with_children(|children| {
-            let is_sticky = |v: &NshView| s.sticky.iter().any(|c| c.cell == v.id());
-            // Reorder only when a sticky cell is not among the last children.
-            let at_end = children.iter().rev().take_while(|c| is_sticky(c)).count();
-            let cells: Vec<NshView> = children.iter().filter(|c| is_sticky(c)).cloned().collect();
-            if at_end == cells.len() {
-                Vec::new()
-            } else {
-                cells
+        if s.sticky.len() > 8 {
+            StickyIds::Set(s.sticky.iter().map(|c| c.cell).collect())
+        } else {
+            let mut ids = [0; 8];
+            for (dst, c) in ids.iter_mut().zip(&s.sticky) {
+                *dst = c.cell;
             }
-        })
+            StickyIds::Small(ids, s.sticky.len())
+        }
     };
-    for cell in cells {
-        cell.insert_before(view, None);
-    }
-}
-
-/// A child was inserted into scroll view `view` (mounting): new cells must
-/// not cover the pinned ones.
-pub(crate) fn child_inserted(view: &NshView) {
-    front_sticky(view);
+    view.move_children_to_end(|v| {
+        let id = v.id();
+        match &sticky {
+            StickyIds::Small(ids, len) => ids[..*len].contains(&id),
+            StickyIds::Set(set) => set.contains(&id),
+        }
+    });
 }
 
 // Mount items.
@@ -297,17 +308,24 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
     shared::content(&Host::new(surface, view), size);
 }
 
+/// The scroll view's frame changed size (nothing for other views).
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    shared::resized(&Host::new(surface, view));
+}
+
 /// `ScrollBy`.
 pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::scroll_by(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// `StickyCells`.
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) {
+/// `StickyCells`. Returns whether `view` now has any sticky cells (caller
+/// defers [`front_sticky`] to the end of the batch).
+pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) -> bool {
+    let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
-            return;
+            return false;
         };
         std::mem::replace(&mut s.sticky, cells)
     };
@@ -325,13 +343,19 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
             });
         }
     }
-    front_sticky(view);
     pin_sticky(surface, view);
+    has_sticky
 }
 
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
+    let fade = view.state().scroll.as_ref().map(|s| s.behavior.fading_edge);
     shared::behavior(&Host::new(surface, view), behavior);
+    // The fade is drawn from the behavior alone: the shared logic has
+    // nothing to move or lay out for it, so it is redrawn here.
+    if fade.is_some_and(|f| f != behavior.fading_edge) {
+        view.changed();
+    }
 }
 
 /// `Refreshing`.
@@ -339,8 +363,198 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
     shared::refreshing(&Host::new(surface, view), refreshing);
 }
 
+/// Zero-dead-zone compositor-thread exponential ease-out state for discrete mouse wheel
+/// scrolling (`wheel_step` and `wheel_notch`).
+///
+/// Applies an immediate Frame-0 impulse (`FAST_WHEEL_INITIAL_FRAC`) so every wheel detent
+/// moves crisply on frame 0 with zero cubic ease-in hesitation, then decays the remaining
+/// distance with a refresh-rate-independent exponential curve (`FAST_WHEEL_TAU_S`) across
+/// 60 / 120 / 240 Hz displays, zeroing stale inertia instantaneously on direction reversal
+/// or scroll-boundary contact.
+struct FastWheelGlide {
+    rem_x: f32,
+    rem_y: f32,
+    last_tick_s: f64,
+    ticking: bool,
+}
+
+/// Immediate Frame-0 impulse fraction applied synchronously when a wheel notch arrives.
+const FAST_WHEEL_INITIAL_FRAC: f32 = 0.22;
+
+/// Exponential ease-out time constant in seconds (`36 ms` -> 95% settled in ~108 ms).
+const FAST_WHEEL_TAU_S: f64 = 0.036;
+
+/// Sub-pixel snap threshold (in logical points) below which a wheel glide completes cleanly.
+const FAST_WHEEL_SNAP_PT: f32 = 0.35;
+
+thread_local! {
+    static FAST_WHEEL_GLIDES: RefCell<FxHashMap<(usize, NodeId), FastWheelGlide>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn fast_wheel_key(surface: &Rc<Surface>, view: &NshView) -> (usize, NodeId) {
+    (Rc::as_ptr(surface) as usize, view.id())
+}
+
+fn cancel_fast_wheel_glide(surface: &Rc<Surface>, view: &NshView) {
+    let key = fast_wheel_key(surface, view);
+    FAST_WHEEL_GLIDES.with(|glides| {
+        glides.borrow_mut().remove(&key);
+    });
+}
+
+fn clamped_wheel_impulse(delta: f32, rem: f32) -> f32 {
+    if rem.abs() <= FAST_WHEEL_SNAP_PT {
+        return rem;
+    }
+    if delta == 0.0 {
+        return 0.0;
+    }
+    let mag = (delta.abs() * FAST_WHEEL_INITIAL_FRAC).min(rem.abs());
+    mag.copysign(rem)
+}
+
+fn apply_wheel_step_clamped(host: &Host<'_>, step_x: f32, step_y: f32) -> (bool, bool) {
+    let Some((before_x, before_y, horizontal)) = host.scroll(|s, _| (s.x.0, s.y.0, s.horizontal))
+    else {
+        return (true, true);
+    };
+    shared::wheel(host, point(Points(step_x), Points(step_y)));
+    let Some((after_x, after_y)) = host.scroll(|s, _| (s.x.0, s.y.0)) else {
+        return (true, true);
+    };
+    let moved_x = (after_x - before_x).abs();
+    let moved_y = (after_y - before_y).abs();
+    if horizontal {
+        let asked = step_x.abs() + step_y.abs();
+        let hit = asked > 0.05 && moved_x + 0.25 < asked;
+        (hit, hit)
+    } else {
+        let hit_x = step_x.abs() > 0.05 && moved_x + 0.25 < step_x.abs();
+        let hit_y = step_y.abs() > 0.05 && moved_y + 0.25 < step_y.abs();
+        (hit_x, hit_y)
+    }
+}
+
+fn fast_wheel_glide(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let key = fast_wheel_key(surface, view);
+    let now = surface.clock();
+
+    let (imp_x, imp_y) = FAST_WHEEL_GLIDES.with(|glides| {
+        let mut map = glides.borrow_mut();
+        let g = map.entry(key).or_insert(FastWheelGlide {
+            rem_x: 0.0,
+            rem_y: 0.0,
+            last_tick_s: now,
+            ticking: false,
+        });
+        if g.rem_x * dx < 0.0 {
+            g.rem_x = 0.0;
+        }
+        if g.rem_y * dy < 0.0 {
+            g.rem_y = 0.0;
+        }
+        g.rem_x += dx;
+        g.rem_y += dy;
+        let ix = clamped_wheel_impulse(dx, g.rem_x);
+        let iy = clamped_wheel_impulse(dy, g.rem_y);
+        g.rem_x -= ix;
+        g.rem_y -= iy;
+        (ix, iy)
+    });
+
+    let host = Host::new(surface, view);
+    let (hit_x, hit_y) = apply_wheel_step_clamped(&host, imp_x, imp_y);
+
+    let start_loop = FAST_WHEEL_GLIDES.with(|glides| {
+        let mut map = glides.borrow_mut();
+        let Some(g) = map.get_mut(&key) else {
+            return false;
+        };
+        if hit_x {
+            g.rem_x = 0.0;
+        }
+        if hit_y {
+            g.rem_y = 0.0;
+        }
+        if g.rem_x.abs() < 0.01 && g.rem_y.abs() < 0.01 {
+            map.remove(&key);
+            return false;
+        }
+        if !g.ticking {
+            g.ticking = true;
+            g.last_tick_s = now;
+            return true;
+        }
+        false
+    });
+
+    if start_loop {
+        let view = view.clone();
+        surface.on_frame(move |surface, now| {
+            let key = fast_wheel_key(surface, &view);
+            if !view.attached() {
+                FAST_WHEEL_GLIDES.with(|glides| {
+                    glides.borrow_mut().remove(&key);
+                });
+                return Next::Done;
+            }
+            let step = FAST_WHEEL_GLIDES.with(|glides| {
+                let mut map = glides.borrow_mut();
+                let g = map.get_mut(&key)?;
+                let dt_s = if now > g.last_tick_s {
+                    (now - g.last_tick_s).clamp(1.0 / 360.0, 0.05)
+                } else {
+                    1.0 / 120.0
+                };
+                g.last_tick_s = now;
+                let k = (1.0 - (-dt_s / FAST_WHEEL_TAU_S).exp()) as f32;
+                let sx = if g.rem_x.abs() <= FAST_WHEEL_SNAP_PT {
+                    g.rem_x
+                } else {
+                    g.rem_x * k
+                };
+                let sy = if g.rem_y.abs() <= FAST_WHEEL_SNAP_PT {
+                    g.rem_y
+                } else {
+                    g.rem_y * k
+                };
+                g.rem_x -= sx;
+                g.rem_y -= sy;
+                Some((sx, sy))
+            });
+            let Some((step_x, step_y)) = step else {
+                return Next::Done;
+            };
+            let (hit_x, hit_y) = apply_wheel_step_clamped(&Host::new(surface, &view), step_x, step_y);
+            FAST_WHEEL_GLIDES.with(|glides| {
+                let mut map = glides.borrow_mut();
+                let Some(g) = map.get_mut(&key) else {
+                    return Next::Done;
+                };
+                if hit_x {
+                    g.rem_x = 0.0;
+                }
+                if hit_y {
+                    g.rem_y = 0.0;
+                }
+                if g.rem_x.abs() < 0.01 && g.rem_y.abs() < 0.01 {
+                    map.remove(&key);
+                    Next::Done
+                } else {
+                    Next::Frame
+                }
+            })
+        });
+    }
+}
+
 /// `scrollTo` and `scrollToEnd`.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
+    cancel_fast_wheel_glide(surface, view);
     shared::command(&Host::new(surface, view), command);
 }
 
@@ -354,6 +568,7 @@ pub(crate) fn pinches(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// A pinch (two fingers, or a touchpad's or Ctrl + wheel's) over `view`
 /// ([`pinches`]) began.
 pub(crate) fn pinch_begin(surface: &Rc<Surface>, view: &NshView) {
+    cancel_fast_wheel_glide(surface, view);
     shared::pinch_begin(&Host::new(surface, view));
 }
 
@@ -375,6 +590,7 @@ pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
 /// A finger or pen drag starts scrolling `view` (the mouse never drags
 /// content).
 pub(crate) fn drag_begin(surface: &Rc<Surface>, view: &NshView) {
+    cancel_fast_wheel_glide(surface, view);
     shared::drag_begin(&Host::new(surface, view));
 }
 
@@ -393,6 +609,7 @@ pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) 
 /// zoom gesture without firing release actions or duplicating frame callbacks,
 /// clamping rubber-banded zoom and offset back to rest limits.
 pub(crate) fn cancel_input(surface: &Rc<Surface>, view: &NshView) {
+    cancel_fast_wheel_glide(surface, view);
     shared::cancel_input(&Host::new(surface, view));
 }
 
@@ -400,6 +617,71 @@ pub(crate) fn cancel_input(surface: &Rc<Surface>, view: &NshView) {
 /// indicator shows, or it is pulled down).
 pub(crate) fn indicates(state: &ViewState) -> bool {
     state.scroll.as_ref().is_some_and(ScrollState::indicates)
+}
+
+/// The opacity mask that fades a scroll view's content at the ends of its
+/// axis (`fadingEdgeLength`), as it is scrolled now: `None` when neither
+/// end fades, so nothing is pushed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ContentFade {
+    /// Along the x axis (else the y axis).
+    pub(crate) horizontal: bool,
+    /// The viewport's length along the axis: the stops run over it, from
+    /// the view's own edges (not the content inset).
+    pub(crate) length: f32,
+    /// `(opacity, position)` stops, positions in `0..=1` along the axis.
+    pub(crate) stops: [(f32, f32); 4],
+}
+
+/// `state`'s [`ContentFade`], from its offset, viewport and content now.
+pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
+    let s = state.scroll.as_ref()?;
+    let fade = s.behavior.fading_edge;
+    if fade.is_none() {
+        return None;
+    }
+    let size = state.frame.size;
+    let max = s.max(size);
+    let (viewport, max, offset) = if s.horizontal {
+        (size.width, max.x, s.x)
+    } else {
+        (size.height, max.y, s.y)
+    };
+    let (start, end) = shared::fading_edges(fade, viewport, viewport + max, offset);
+    let stops = fade_stops(start, end, viewport.0)?;
+    Some(ContentFade {
+        horizontal: s.horizontal,
+        length: viewport.0,
+        stops,
+    })
+}
+
+/// The mask's `(opacity, position)` stops over a viewport `viewport` long:
+/// the edge's opacity at each end, full opacity `length` points in. `None`
+/// when neither end shows a fade.
+pub(crate) fn fade_stops(start: EdgeFade, end: EdgeFade, viewport: f32) -> Option<[(f32, f32); 4]> {
+    if !(start.is_visible() || end.is_visible()) || viewport <= 0.0 {
+        return None;
+    }
+    // Each length is at most half the viewport, so the stops stay in order.
+    let at = |length: Points| (length.0 / viewport).clamp(0.0, 0.5);
+    Some([
+        (start.edge_opacity(), 0.0),
+        (1.0, at(start.length)),
+        (1.0, 1.0 - at(end.length)),
+        (end.edge_opacity(), 1.0),
+    ])
+}
+
+/// Whether `child` of scroll view `state` is chrome over its viewport, not
+/// content: the built-in scroll bar the core places last in the view,
+/// which it pins to the viewport on both axes (the only cells pinned so).
+/// The fade leaves it alone, as it does the platform's indicator.
+pub(crate) fn pinned_to_viewport(state: &ViewState, child: NodeId) -> bool {
+    state
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned && c.cell == child))
 }
 
 /// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
@@ -426,6 +708,7 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
 
 /// The mouse grabbed `view`'s indicator ([`grabs_thumb`]).
 pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
+    cancel_fast_wheel_glide(surface, view);
     shared::thumb_begin(&Host::new(surface, view));
 }
 
@@ -556,6 +839,7 @@ fn draw_spinner(
 /// A wheel or touchpad scroll starts on `view` (a touchpad gesture: it
 /// ends with [`wheel_settle`]).
 pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
+    cancel_fast_wheel_glide(surface, view);
     shared::wheel_begin(&Host::new(surface, view));
 }
 
@@ -579,23 +863,24 @@ pub(crate) fn wheel_notch(
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
     if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
-        shared::wheel_smooth(&host, d);
+        fast_wheel_glide(surface, view, d.x.0, d.y.0);
         return None;
     }
     Some((d.x.0, d.y.0))
 }
 
-/// A mouse wheel's notch, `(dx, dy)` points: uses velocity-preserving smooth
-/// wheel glide for regular scroll views (so rapid notches flow into a single
-/// continuous 120 Hz+ curve without restarting from zero velocity), falling
-/// back to discrete stepping for snapping, paging, or zooming views.
+/// A mouse wheel's notch, `(dx, dy)` points: uses zero-dead-zone exponential
+/// ease-out glide on the compositor thread for regular scroll views (immediate
+/// Frame-0 movement + crisp 120/240 Hz decay), falling back to discrete
+/// stepping for snapping, paging, zooming, or reduced-motion views.
 pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     let host = Host::new(surface, view);
-    let can_glide = host
-        .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
-        .unwrap_or(false);
+    let can_glide = !surface.environment.get().reduce_motion
+        && host
+            .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
+            .unwrap_or(false);
     if can_glide {
-        shared::wheel_smooth(&host, point(Points(dx), Points(dy)));
+        fast_wheel_glide(surface, view, dx, dy);
     } else {
         shared::wheel_step(&host, point(Points(dx), Points(dy)));
     }
@@ -669,13 +954,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
     let Some((horizontal, m)) = key_move(event) else {
         return false;
     };
-    if crate::text_input::focused(surface).is_some() {
-        return false;
-    }
     // The root of the window the key came to, as for the pointer's input:
     // in a window of the app's own (`<Window>`, the main one included) a
     // pick from the surface's root stops at the window's node.
     let root = surface.input_root();
+    if crate::text_input::focused_in(surface, root.id()).is_some() {
+        return false;
+    }
     let (w, h) = {
         let size = root.state().frame.size;
         (size.width.0, size.height.0)
@@ -690,7 +975,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
         return false;
     };
     // Left and Right follow what they show in a right-to-left list.
-    shared::key_scroll(&Host::new(surface, &view), m, horizontal);
+    shared::desktop_key_scroll(&Host::new(surface, &view), m, horizontal);
     true
 }
 
@@ -787,6 +1072,85 @@ mod tests {
             s.horizontal = horizontal;
         }
         view
+    }
+
+    #[test]
+    fn fade_stops_run_from_each_edge_opacity_to_full_over_its_length() {
+        let edge = |length: f32, strength: f32| EdgeFade {
+            length: Points(length),
+            strength,
+        };
+        assert_eq!(fade_stops(edge(0.0, 0.0), edge(0.0, 0.0), 100.0), None);
+        // Grown in at the start only: the end stays opaque.
+        assert_eq!(
+            fade_stops(edge(20.0, 0.5), edge(10.0, 0.0), 100.0),
+            Some([(0.5, 0.0), (1.0, 0.2), (1.0, 0.9), (1.0, 1.0)])
+        );
+        assert_eq!(
+            fade_stops(edge(20.0, 1.0), edge(10.0, 1.0), 100.0),
+            Some([(0.0, 0.0), (1.0, 0.2), (1.0, 0.9), (0.0, 1.0)])
+        );
+        assert_eq!(fade_stops(edge(20.0, 1.0), edge(0.0, 0.0), 0.0), None);
+    }
+
+    #[test]
+    fn the_content_fade_follows_the_offset_along_the_axis() {
+        let view = scroll_view(200.0, 100.0, (200.0, 300.0), false);
+        assert_eq!(content_fade(&view.state()), None, "no fade set");
+        view.state_mut()
+            .scroll
+            .as_mut()
+            .unwrap()
+            .behavior
+            .fading_edge = nsh_core::FadingEdge::both(Points(20.0));
+        // At the top: only the bottom fades, over the view's height.
+        let fade = content_fade(&view.state()).unwrap();
+        assert!(!fade.horizontal);
+        assert_eq!(fade.length, 100.0);
+        assert_eq!(fade.stops, [(1.0, 0.0), (1.0, 0.2), (1.0, 0.8), (0.0, 1.0)]);
+        // Half the length down: the top fade is half grown in.
+        view.state_mut().scroll.as_mut().unwrap().y = Points(10.0);
+        assert_eq!(content_fade(&view.state()).unwrap().stops[0], (0.5, 0.0));
+        // At the end: only the top fades.
+        view.state_mut().scroll.as_mut().unwrap().y = Points(200.0);
+        let stops = content_fade(&view.state()).unwrap().stops;
+        assert_eq!((stops[0], stops[3]), ((0.0, 0.0), (1.0, 1.0)));
+
+        // A row fades along its width; content that fits does not fade.
+        let row = scroll_view(100.0, 40.0, (400.0, 40.0), true);
+        row.state_mut()
+            .scroll
+            .as_mut()
+            .unwrap()
+            .behavior
+            .fading_edge = nsh_core::FadingEdge {
+            start: Points(0.0),
+            end: Points(30.0),
+        };
+        let fade = content_fade(&row.state()).unwrap();
+        assert!(fade.horizontal);
+        assert_eq!(fade.stops[2], (1.0, 0.7));
+        row.state_mut().scroll.as_mut().unwrap().content =
+            nsh_core::geometry::size(Points(80.0), Points(40.0));
+        assert_eq!(content_fade(&row.state()), None);
+    }
+
+    #[test]
+    fn only_cells_pinned_to_the_viewport_are_left_unfaded() {
+        let view = scroll_view(200.0, 100.0, (200.0, 300.0), false);
+        let cell = |id, pinned| {
+            let mut c = StickyCell::default();
+            c.cell = id;
+            c.pinned = pinned;
+            c
+        };
+        view.state_mut().scroll.as_mut().unwrap().sticky = vec![cell(4, false), cell(6, true)];
+        assert!(
+            !pinned_to_viewport(&view.state(), 4),
+            "a sticky header is content"
+        );
+        assert!(pinned_to_viewport(&view.state(), 6), "the built-in bar");
+        assert!(!pinned_to_viewport(&view.state(), 8));
     }
 
     #[test]

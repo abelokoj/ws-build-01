@@ -280,7 +280,7 @@ fn client_points(surface: &Surface, place: Place, point: &POINTL) -> Option<(f32
             let scale = if place.window == ROOT_ID {
                 surface.scale()
             } else {
-                crate::window::effective_scale(place.hwnd)
+                crate::window::dpi(place.hwnd) as f32 / 96.0
             };
             (client.x as f32 / scale, client.y as f32 / scale)
         })

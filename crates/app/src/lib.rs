@@ -1732,6 +1732,30 @@ mod tests {
             .expect("switch to Typst & Preview category in Settings");
         h.wait_for("Live Compilation & Motion")
             .expect("Typst & Preview settings card");
+        h.wait_for("Cursor Animation Speed")
+            .expect("Cursor Animation Speed setting visible");
+        h.press("id:setting-cursor-speed-dec")
+            .expect("step Cursor Animation Speed 100% -> 90%");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).clamped_cursor_motion_speed_pct(),
+            90
+        );
+        h.clear("id:setting-cursor-speed-input")
+            .expect("clear Cursor Animation Speed box");
+        h.type_text("id:setting-cursor-speed-input", "130\n")
+            .expect("type 130% into Cursor Animation Speed");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).clamped_cursor_motion_speed_pct(),
+            130
+        );
+        h.clear("id:setting-cursor-speed-input")
+            .expect("clear Cursor Animation Speed box to restore default");
+        h.type_text("id:setting-cursor-speed-input", "100\n")
+            .expect("restore 100% default Cursor Animation Speed");
+        assert_eq!(
+            ecclesia_shell::settings::UserSettings::load(&tmp.0).clamped_cursor_motion_speed_pct(),
+            100
+        );
         h.press_key("escape").expect("Escape closes settings");
 
         // 7. Typst Studio Upgrades: Sketch Pad, Outline + BibTeX, Review & Snapshots, Custom Export Modal.

@@ -1435,7 +1435,10 @@ mod tests {
                     "unexpected ignored keys in {}: {ignored:?}",
                     family.id
                 );
-                assert_eq!(parsed_theme.font_mono.as_deref(), Some("Maple Mono NF"));
+                assert_eq!(
+                    parsed_theme.font_mono.as_deref(),
+                    Some(DEFAULT_CODE_FONT_STACK)
+                );
             }
         }
     }

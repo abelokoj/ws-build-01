@@ -34,26 +34,60 @@ use nsh_core::prelude::*;
 use nsh_core::{LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition};
 use serde::{Deserialize, Serialize};
 
+/// Minimum user-selectable cursor animation speed percentage (`40%` = 2.5x slower duration).
+pub const CURSOR_SPEED_PCT_MIN: u16 = 40;
+
+/// Maximum user-selectable cursor animation speed percentage (`200%` = 2x faster duration).
+pub const CURSOR_SPEED_PCT_MAX: u16 = 200;
+
+/// Default user-selectable cursor animation speed percentage (`100%` = tuned comfortable pace).
+pub const CURSOR_SPEED_PCT_DEFAULT: u16 = 100;
+
+/// Step size in percentage points for Cursor Animation Speed stepper controls.
+pub const CURSOR_SPEED_PCT_STEP: u16 = 10;
+
+/// Clamps a cursor animation speed percentage into `[40, 200]`.
+#[must_use]
+pub const fn clamp_cursor_speed_pct(pct: u16) -> u16 {
+    if pct < CURSOR_SPEED_PCT_MIN {
+        CURSOR_SPEED_PCT_MIN
+    } else if pct > CURSOR_SPEED_PCT_MAX {
+        CURSOR_SPEED_PCT_MAX
+    } else {
+        pct
+    }
+}
+
+/// Converts a user-configured cursor animation speed percentage (`40..=200`, default `100`) into
+/// the corresponding duration multiplier (`100 / speed_pct`).
+///
+/// Lower speed percentages produce longer springs and fade durations; higher speed percentages
+/// make the animations snappier.
+#[must_use]
+pub fn cursor_duration_scale(speed_pct: u16) -> f32 {
+    100.0 / f32::from(clamp_cursor_speed_pct(speed_pct))
+}
+
 /// Critically damped spring response (ms) for the leading edge of the animated cursor trail.
-/// Fast enough that rapid typing never feels laggy while still gliding smoothly between columns.
-pub const CURSOR_HEAD_SPRING_MS: f32 = 58.0;
+/// Tuned 30% slower than the initial baseline so leaps stay clearly readable without feeling laggy.
+pub const CURSOR_HEAD_SPRING_MS: f32 = 83.0;
 
 /// Critically damped spring response (ms) for the trailing edge of the animated cursor trail.
 /// The delta between head and tail response creates the signature liquid meteor trail.
-pub const CURSOR_TAIL_SPRING_MS: f32 = 135.0;
+pub const CURSOR_TAIL_SPRING_MS: f32 = 193.0;
 
 /// Faster tail response (ms) used for short single-character typing steps so the trail stays
 /// tight and unobtrusive while typing at high WPM.
-pub const CURSOR_TYPING_TAIL_SPRING_MS: f32 = 96.0;
+pub const CURSOR_TYPING_TAIL_SPRING_MS: f32 = 137.0;
 
 /// Fast spring response (ms) for the leading corners of the elastic four-corner quad.
-pub const ELASTIC_LEAD_SPRING_MS: f32 = 50.0;
+pub const ELASTIC_LEAD_SPRING_MS: f32 = 71.0;
 
 /// Elastic spring response (ms) for the trailing corners of the four-corner quad on jumps.
-pub const ELASTIC_TRAIL_SPRING_MS: f32 = 165.0;
+pub const ELASTIC_TRAIL_SPRING_MS: f32 = 236.0;
 
 /// Tighter trailing corner spring (ms) for the four-corner quad on single-character typing.
-pub const ELASTIC_TYPING_TRAIL_SPRING_MS: f32 = 104.0;
+pub const ELASTIC_TYPING_TRAIL_SPRING_MS: f32 = 149.0;
 
 /// Peak opacity for the cursor trail during short single-character typing steps.
 pub const CURSOR_TYPING_TRAIL_ALPHA: f32 = 0.42;
@@ -65,10 +99,10 @@ pub const CURSOR_JUMP_TRAIL_ALPHA: f32 = 0.68;
 pub const CURSOR_HALO_ALPHA: f32 = 0.22;
 
 /// Fade-out duration (ms) for typing-step cursor trails before returning to 0% idle opacity.
-pub const CURSOR_TYPING_FADE_MS: f32 = 140.0;
+pub const CURSOR_TYPING_FADE_MS: f32 = 200.0;
 
 /// Fade-out duration (ms) for longer jump-sweep trails before returning to 0% idle opacity.
-pub const CURSOR_JUMP_FADE_MS: f32 = 195.0;
+pub const CURSOR_JUMP_FADE_MS: f32 = 279.0;
 
 /// Minimum Euclidean movement (logical points) required to trigger a cursor animation, filtering
 /// sub-pixel layout jitter.
@@ -564,6 +598,22 @@ pub fn classify_cursor_move(prev: CursorRect, next: CursorRect) -> Option<Cursor
     })
 }
 
+/// Computes [`CursorMoveMetrics`] scaled by the user's configured cursor animation speed
+/// percentage (`40..=200`, default `100`).
+#[must_use]
+pub fn scaled_cursor_move_metrics(
+    prev: CursorRect,
+    next: CursorRect,
+    speed_pct: u16,
+) -> Option<CursorMoveMetrics> {
+    let mut metrics = classify_cursor_move(prev, next)?;
+    let scale = cursor_duration_scale(speed_pct);
+    metrics.fade_ms *= scale;
+    metrics.head_spring_ms *= scale;
+    metrics.tail_spring_ms *= scale;
+    Some(metrics)
+}
+
 /// Classifies which of the four caret corners (`[TL, TR, BR, BL]`) lead along the travel vector
 /// `(dx, dy)` so [`CursorMotionStyle::Elastic`] applies faster springs to leading corners and
 /// elastic stretch springs to trailing corners.
@@ -778,9 +828,12 @@ impl CursorTrailRig {
 
     /// Immediately hides any active trail and clears the previous caret anchor (call on tab switch
     /// or external scroll so stale coordinates never sweep across the viewport).
+    ///
+    /// No-ops after the first reset while scrolling so 120 Hz scroll frames trigger zero
+    /// `AnimatedValue::set` writes.
     pub(crate) fn reset(&self) {
-        self.clear_alphas();
         if self.last_rect.get_untracked().is_some() {
+            self.clear_alphas();
             self.last_rect.set(None);
         }
     }
@@ -821,6 +874,7 @@ impl CursorTrailRig {
         &self,
         editor_ref: ComponentRef<Editor>,
         style: CursorMotionStyle,
+        speed_pct: u16,
         mode: MotionMode,
     ) {
         let Some(api) = editor_ref.api::<EditorApi>() else {
@@ -851,7 +905,7 @@ impl CursorTrailRig {
             return;
         };
 
-        self.drive_move(prev, next, style, mode);
+        self.drive_move(prev, next, style, speed_pct, mode);
     }
 
     /// Drives the GPU compositor channels for an explicit caret move from `prev` to `next`.
@@ -861,6 +915,7 @@ impl CursorTrailRig {
         prev: CursorRect,
         next: CursorRect,
         style: CursorMotionStyle,
+        speed_pct: u16,
         mode: MotionMode,
     ) {
         self.last_rect.set(Some(next));
@@ -869,9 +924,10 @@ impl CursorTrailRig {
             return;
         }
 
-        let Some(metrics) = classify_cursor_move(prev, next) else {
+        let Some(metrics) = scaled_cursor_move_metrics(prev, next, speed_pct) else {
             return;
         };
+        let dur_scale = cursor_duration_scale(speed_pct);
 
         let (ox, oy) = metrics.clamped_origin;
         let dx = next.x - ox;
@@ -891,13 +947,13 @@ impl CursorTrailRig {
         }
 
         let head_ms = match style {
-            CursorMotionStyle::Laser => 40.0,
-            CursorMotionStyle::Pulse => 76.0,
+            CursorMotionStyle::Laser => 57.0 * dur_scale,
+            CursorMotionStyle::Pulse => 109.0 * dur_scale,
             _ => metrics.head_spring_ms,
         };
         let tail_ms = match style {
-            CursorMotionStyle::Laser => 105.0,
-            CursorMotionStyle::Crosshair => 120.0,
+            CursorMotionStyle::Laser => 150.0 * dur_scale,
+            CursorMotionStyle::Crosshair => 171.0 * dur_scale,
             _ => metrics.tail_spring_ms,
         };
         let head_spring = Spring::new(head_ms);
@@ -923,16 +979,20 @@ impl CursorTrailRig {
                     (next.x, next.y + h),
                 ];
                 let leads = elastic_corner_lead_flags(dx, dy, w, h);
-                let lead_spring = Spring::new(if is_jump {
-                    ELASTIC_LEAD_SPRING_MS
-                } else {
-                    42.0
-                });
-                let trail_spring = Spring::new(if is_jump {
-                    ELASTIC_TRAIL_SPRING_MS
-                } else {
-                    ELASTIC_TYPING_TRAIL_SPRING_MS
-                });
+                let lead_spring = Spring::new(
+                    if is_jump {
+                        ELASTIC_LEAD_SPRING_MS
+                    } else {
+                        60.0
+                    } * dur_scale,
+                );
+                let trail_spring = Spring::new(
+                    if is_jump {
+                        ELASTIC_TRAIL_SPRING_MS
+                    } else {
+                        ELASTIC_TYPING_TRAIL_SPRING_MS
+                    } * dur_scale,
+                );
                 for i in 0..4 {
                     if metrics.distance_px > CURSOR_MAX_TRAIL_SPAN_PX {
                         self.quad_x[i].set(prev_corners[i].0);
@@ -2006,6 +2066,7 @@ const GALLERY_CODE_LINES: [&[(&str, PreviewTokenKind)]; 5] = [
 /// closes or switches tabs).
 pub(crate) fn cursor_trail_gallery_view(
     style_sig: Signal<CursorMotionStyle>,
+    speed_pct_sig: Signal<u16>,
     enabled_sig: Signal<bool>,
     trigger_sig: Signal<u64>,
     on_select_style: impl Fn(CursorMotionStyle) + Copy + 'static,
@@ -2028,9 +2089,10 @@ pub(crate) fn cursor_trail_gallery_view(
         wp_index.set(next_idx);
         active_row.set(next_row);
         active_caret.set(next_rect);
+        let speed_pct = speed_pct_sig.get_untracked();
         let mode = MotionMode::resolve(enabled_sig.get_untracked(), false, reduce_motion());
         for (i, style) in CursorMotionStyle::ALL.into_iter().enumerate() {
-            rigs[i].drive_move(prev, next_rect, style, mode);
+            rigs[i].drive_move(prev, next_rect, style, speed_pct, mode);
         }
     };
 
@@ -2055,7 +2117,10 @@ pub(crate) fn cursor_trail_gallery_view(
             if auto_play.get_untracked() && enabled_sig.get_untracked() && !reduce_motion() {
                 jump_all();
             }
-            timer(Duration::from_millis(1350)).await;
+            let wait_ms = ((1750.0 * cursor_duration_scale(speed_pct_sig.get_untracked())).round()
+                as u64)
+                .clamp(1050, 3400);
+            timer(Duration::from_millis(wait_ms)).await;
         }
     });
 
@@ -2547,6 +2612,26 @@ mod tests {
             (span - CURSOR_MAX_TRAIL_SPAN_PX).abs() < 0.5,
             "expected clamped span ~{CURSOR_MAX_TRAIL_SPAN_PX}, got {span}"
         );
+    }
+
+    #[test]
+    fn cursor_speed_percentage_clamps_and_scales_durations_inversely() {
+        assert_eq!(clamp_cursor_speed_pct(10), CURSOR_SPEED_PCT_MIN);
+        assert_eq!(clamp_cursor_speed_pct(100), CURSOR_SPEED_PCT_DEFAULT);
+        assert_eq!(clamp_cursor_speed_pct(400), CURSOR_SPEED_PCT_MAX);
+        assert!((cursor_duration_scale(100) - 1.0).abs() < 1e-6);
+        assert!((cursor_duration_scale(50) - 2.0).abs() < 1e-6);
+        assert!((cursor_duration_scale(200) - 0.5).abs() < 1e-6);
+
+        let a = CursorRect::try_new(40.0, 100.0, 2.0, 18.0).expect("a");
+        let jumped = CursorRect::try_new(160.0, 280.0, 2.0, 18.0).expect("jumped");
+        let base = scaled_cursor_move_metrics(a, jumped, 100).expect("base");
+        let slower = scaled_cursor_move_metrics(a, jumped, 50).expect("slower");
+        let faster = scaled_cursor_move_metrics(a, jumped, 200).expect("faster");
+        assert!((slower.fade_ms - base.fade_ms * 2.0).abs() < 1e-4);
+        assert!((slower.head_spring_ms - base.head_spring_ms * 2.0).abs() < 1e-4);
+        assert!((slower.tail_spring_ms - base.tail_spring_ms * 2.0).abs() < 1e-4);
+        assert!((faster.fade_ms - base.fade_ms * 0.5).abs() < 1e-4);
     }
 
     #[test]

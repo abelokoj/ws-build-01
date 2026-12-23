@@ -86,7 +86,7 @@ pub fn element_bounds(node: NodeId) -> Option<ElementBounds> {
     let scale_factor = if window == surface.hwnd() {
         surface.scale()
     } else {
-        crate::window::effective_scale(window)
+        crate::window::dpi(window) as f32 / 96.0
     };
     Some(ElementBounds {
         window,

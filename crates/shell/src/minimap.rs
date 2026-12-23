@@ -147,6 +147,21 @@ pub struct MinimapLineProfile {
     pub is_heading_or_comment: bool,
 }
 
+/// Lightweight `Copy` viewport + caret window state rendered on the dynamic minimap overlay
+/// canvas (6 GPU rects total, zero `Vec` cloning and zero redraw of the static 360-bar code
+/// silhouette or overview ruler ticks during 120 Hz scrolling and cursor navigation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MinimapViewport {
+    /// Total number of logical lines in the document.
+    pub total_lines: usize,
+    /// Zero-based line index of the active editor caret.
+    pub active_line: usize,
+    /// Zero-based first visible line index of the editor viewport.
+    pub viewport_start_line: usize,
+    /// Number of lines currently visible in the editor viewport.
+    pub viewport_visible_lines: usize,
+}
+
 /// Immutable, allocation-light snapshot driving the GPU minimap and Overview Ruler canvas.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MinimapSnapshot {
@@ -361,9 +376,13 @@ fn line_to_y(line_0: usize, total_lines: usize, widget_height: f32) -> f32 {
     (frac * widget_height).clamp(0.0, widget_height)
 }
 
-/// Builds the GPU [`Painter`] command list for `snap` at logical height `widget_height`.
+/// Paints only the static document-edit layer of the minimap: up to 360 miniature code
+/// silhouette bars and the right-edge `6 px` Overview Ruler divider + semantic ticks.
+///
+/// Re-runs ONLY when document content, markers, widget height, or theme change (zero redraws
+/// while scrolling, moving the caret, or zooming text).
 #[must_use]
-fn paint_minimap(snap: &MinimapSnapshot, widget_height: f32) -> Painter {
+fn paint_minimap_static(snap: &MinimapSnapshot, widget_height: f32) -> Painter {
     let h = if widget_height.is_finite() && widget_height > 1.0 {
         widget_height
     } else {
@@ -371,39 +390,13 @@ fn paint_minimap(snap: &MinimapSnapshot, widget_height: f32) -> Painter {
     };
 
     let th = theme();
-    let primary_hsla = color(th.primary);
     let fg_hsla = color(th.foreground);
     let muted_hsla = color(th.muted_foreground);
     let border_hsla = color(th.border);
 
     let mut painter = Painter::new();
 
-    // 1. Subtle viewport lens rectangle showing currently visible lines.
-    if snap.total_lines > 0 {
-        let total_f = snap.total_lines as f32;
-        let vp_top = ((snap.viewport_start_line as f32 / total_f) * h).clamp(0.0, h);
-        let visible_lines = snap.viewport_visible_lines.max(1).min(snap.total_lines) as f32;
-        let min_lens_h = 14.0_f32.min(h);
-        let max_lens_h = (h - vp_top).max(0.0);
-        let vp_h = ((visible_lines / total_f) * h).clamp(min_lens_h.min(max_lens_h), max_lens_h);
-
-        let lens_fill = primary_hsla.opacity(0.11);
-        let lens_edge = primary_hsla.opacity(0.24);
-        painter = painter
-            .fill_color(lens_fill)
-            .fill_rect(0.0_f32, vp_top, RULER_DIVIDER_X_PX, vp_h)
-            .fill_color(lens_edge)
-            .fill_rect(0.0_f32, vp_top, RULER_DIVIDER_X_PX, 1.0_f32)
-            .fill_rect(
-                0.0_f32,
-                (vp_top + vp_h - 1.0).max(vp_top),
-                RULER_DIVIDER_X_PX,
-                1.0_f32,
-            )
-            .fill_rect(0.0_f32, vp_top, 2.0_f32, vp_h);
-    }
-
-    // 2. Crisp horizontal miniature code silhouette bars for each sampled line bucket.
+    // 1. Crisp horizontal miniature code silhouette bars for each sampled line bucket.
     let bucket_count = snap.profiles.len();
     if bucket_count > 0 {
         let pitch = h / bucket_count as f32;
@@ -441,19 +434,7 @@ fn paint_minimap(snap: &MinimapSnapshot, widget_height: f32) -> Painter {
         }
     }
 
-    // 3. Accent highlight bar on `active_line`.
-    if snap.total_lines > 0 {
-        let active_h = 2.5_f32;
-        let active_y =
-            line_to_y(snap.active_line, snap.total_lines, h).clamp(0.0, (h - active_h).max(0.0));
-        painter = painter
-            .fill_color(primary_hsla.opacity(0.32))
-            .fill_rect(0.0_f32, active_y, RULER_DIVIDER_X_PX, active_h)
-            .fill_color(primary_hsla.opacity(0.92))
-            .fill_rect(0.0_f32, active_y, 3.0_f32, active_h);
-    }
-
-    // 4. Right-edge `6 px` Overview Ruler lane divider + semantic ticks.
+    // 2. Right-edge `6 px` Overview Ruler lane divider + semantic ticks.
     painter = painter.fill_color(border_hsla.opacity(0.75)).fill_rect(
         RULER_DIVIDER_X_PX,
         0.0_f32,
@@ -483,6 +464,60 @@ fn paint_minimap(snap: &MinimapSnapshot, widget_height: f32) -> Painter {
     painter
 }
 
+/// Paints only the lightweight dynamic viewport lens (4 rects) and active caret line indicator
+/// (2 rects) on top of the static code silhouette layer (6 GPU rects total, zero heap clones).
+#[must_use]
+fn paint_minimap_viewport_lens(vp: MinimapViewport, widget_height: f32) -> Painter {
+    let h = if widget_height.is_finite() && widget_height > 1.0 {
+        widget_height
+    } else {
+        DEFAULT_WIDGET_HEIGHT_PX
+    };
+
+    let mut painter = Painter::new();
+    if vp.total_lines == 0 {
+        return painter;
+    }
+
+    let th = theme();
+    let primary_hsla = color(th.primary);
+    let max_line = vp.total_lines.saturating_sub(1);
+    let start_line = vp.viewport_start_line.min(max_line);
+    let active_line = vp.active_line.min(max_line);
+
+    // 1. Subtle viewport lens rectangle showing currently visible lines.
+    let total_f = vp.total_lines as f32;
+    let vp_top = ((start_line as f32 / total_f) * h).clamp(0.0, h);
+    let visible_lines = vp.viewport_visible_lines.max(1).min(vp.total_lines) as f32;
+    let min_lens_h = 14.0_f32.min(h);
+    let max_lens_h = (h - vp_top).max(0.0);
+    let vp_h = ((visible_lines / total_f) * h).clamp(min_lens_h.min(max_lens_h), max_lens_h);
+
+    let lens_fill = primary_hsla.opacity(0.11);
+    let lens_edge = primary_hsla.opacity(0.24);
+    painter = painter
+        .fill_color(lens_fill)
+        .fill_rect(0.0_f32, vp_top, RULER_DIVIDER_X_PX, vp_h)
+        .fill_color(lens_edge)
+        .fill_rect(0.0_f32, vp_top, RULER_DIVIDER_X_PX, 1.0_f32)
+        .fill_rect(
+            0.0_f32,
+            (vp_top + vp_h - 1.0).max(vp_top),
+            RULER_DIVIDER_X_PX,
+            1.0_f32,
+        )
+        .fill_rect(0.0_f32, vp_top, 2.0_f32, vp_h);
+
+    // 2. Accent highlight bar on `active_line`.
+    let active_h = 2.5_f32;
+    let active_y = line_to_y(active_line, vp.total_lines, h).clamp(0.0, (h - active_h).max(0.0));
+    painter
+        .fill_color(primary_hsla.opacity(0.32))
+        .fill_rect(0.0_f32, active_y, RULER_DIVIDER_X_PX, active_h)
+        .fill_color(primary_hsla.opacity(0.92))
+        .fill_rect(0.0_f32, active_y, 3.0_f32, active_h)
+}
+
 /// Computes the 1:1 viewport-centered vertical scroll offset in `[0.0, max_scroll_y]` for a
 /// pointer drag at `local_y` inside a minimap of height `widget_height`.
 #[must_use]
@@ -510,10 +545,16 @@ pub fn centered_minimap_scroll_offset_y(
     (center_frac * content_h - safe_vh * 0.5).clamp(0.0, max_scroll_y)
 }
 
-/// Renders the toggleable `68 px` GPU Minimap + Overview Ruler (Code Map) rail with click-to-jump,
-/// 1:1 responder-captured left-drag viewport scrubbing, and a right-click `Hide Code Map` menu.
+/// Renders the toggleable `68 px` two-layer GPU Minimap + Overview Ruler (Code Map) rail with
+/// click-to-jump, 1:1 responder-captured left-drag viewport scrubbing, and a right-click
+/// `Hide Code Map` menu.
+///
+/// The bottom static canvas draws the downsampled 360-bar code silhouette and Overview Ruler ticks
+/// only when `content`, layout height, or theme change; the top dynamic canvas draws only the
+/// 6-rect viewport lens and active-line bar on scroll or caret moves.
 pub(crate) fn minimap_view(
-    snapshot: Memo<MinimapSnapshot>,
+    content: Memo<MinimapSnapshot>,
+    viewport: Memo<MinimapViewport>,
     enabled: Signal<bool>,
     on_jump_line: impl Fn(u32) + Copy + 'static,
     on_scrub_y: impl Fn(f32, f32) + Copy + 'static,
@@ -528,7 +569,7 @@ pub(crate) fn minimap_view(
             let press_state = signal(None::<(f32, bool)>);
             let jump_for_y = move |local_y: f32| {
                 let h = widget_height.get_untracked();
-                let target = snapshot.with_untracked(|s| s.line_for_click_y(local_y, h));
+                let target = content.with_untracked(|s| s.line_for_click_y(local_y, h));
                 on_jump_line(target);
             };
 
@@ -585,9 +626,23 @@ pub(crate) fn minimap_view(
                 .child(
                     canvas(move || {
                         let h = widget_height.get();
-                        snapshot.with(|snap| paint_minimap(snap, h))
+                        content.with(|snap| paint_minimap_static(snap, h))
                     })
                     .test_id("editor-minimap-canvas")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .pointer_events(PointerEvents::None),
+                )
+                .child(
+                    canvas(move || {
+                        let h = widget_height.get();
+                        let vp = viewport.get();
+                        paint_minimap_viewport_lens(vp, h)
+                    })
+                    .test_id("editor-minimap-lens-canvas")
                     .absolute()
                     .top_0()
                     .bottom_0()

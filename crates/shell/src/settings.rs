@@ -17,6 +17,10 @@ pub use ecclesia_ui::ui_scale::{
 use nsh_base::editor::EditorScrollBeyond;
 use serde::{Deserialize, Serialize};
 
+pub use crate::cursor_motion::{
+    CURSOR_SPEED_PCT_DEFAULT, CURSOR_SPEED_PCT_MAX, CURSOR_SPEED_PCT_MIN, CURSOR_SPEED_PCT_STEP,
+    clamp_cursor_speed_pct,
+};
 use crate::datetime_insert::{DEFAULT_DATETIME_FORMAT, SavedDateTimePreset};
 
 /// Minimum user-selectable size (in px) for Typst sidebar & math symbol icons.
@@ -315,6 +319,8 @@ pub struct UserSettings {
     /// `"stardust"`, `"afterglow"`, `"ripple"`, `"ink"`, `"laser"`, `"crosshair"`, `"pulse"`,
     /// `"breeze"`, `"dust"`, `"tornado"`).
     pub cursor_motion_style: String,
+    /// Cursor trail animation speed percentage (`40..=200`, default `100` = tuned comfortable pace).
+    pub cursor_motion_speed_pct: u16,
     /// Default format string used for Quick Insert Date & Time (`Ctrl+Shift+Alt+D`).
     pub datetime_default_format: String,
     /// When `true`, Insert Date & Time formats UTC instead of host local time.
@@ -412,6 +418,7 @@ impl Default for UserSettings {
             remember_last_session: true,
             cursor_motion_enabled: true,
             cursor_motion_style: "elastic".to_owned(),
+            cursor_motion_speed_pct: CURSOR_SPEED_PCT_DEFAULT,
             datetime_default_format: DEFAULT_DATETIME_FORMAT.to_owned(),
             datetime_use_utc: false,
             datetime_custom_presets: Vec::new(),
@@ -584,6 +591,12 @@ impl UserSettings {
     pub fn clamped_typst_symbol_box_size(&self) -> u16 {
         self.typst_symbol_box_size_px
             .clamp(TYPST_SYMBOL_BOX_SIZE_MIN, TYPST_SYMBOL_BOX_SIZE_MAX)
+    }
+
+    /// Returns the user's cursor trail animation speed percentage clamped to `40..=200` (default `100`).
+    #[must_use]
+    pub fn clamped_cursor_motion_speed_pct(&self) -> u16 {
+        clamp_cursor_speed_pct(self.cursor_motion_speed_pct)
     }
 
     /// Returns the user's Typst Studio symbol box glyph fill percentage clamped to `50..=100`.
@@ -1028,6 +1041,7 @@ mod tests {
             remember_last_session: false,
             cursor_motion_enabled: false,
             cursor_motion_style: "tornado".to_owned(),
+            cursor_motion_speed_pct: 70,
             datetime_default_format: "GGGG-[W]WW-E HH:mm".to_owned(),
             datetime_use_utc: true,
             datetime_custom_presets: vec![SavedDateTimePreset {
@@ -1055,6 +1069,7 @@ mod tests {
         settings.save(&dir).expect("save settings");
         let loaded = UserSettings::load(&dir);
         assert_eq!(loaded, settings);
+        assert_eq!(loaded.clamped_cursor_motion_speed_pct(), 70);
         assert_eq!(loaded.clamped_ui_zoom_pct(), 125);
         assert_eq!(loaded.clamped_ui_font_size_px(), 16);
         assert_eq!(loaded.parsed_app_icon_style(), AppIconStyle::Icon08);
