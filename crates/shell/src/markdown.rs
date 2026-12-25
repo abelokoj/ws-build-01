@@ -5,13 +5,19 @@ use std::time::Duration;
 
 use ecclesia_ui::controls::{ButtonVariant, action_button};
 use ecclesia_ui::icons::{Icon, icon_view};
+use nsh_base::text_view::{CodeBlock, CustomNode};
 use nsh_base::{
-    MarkdownOptions, TextViewCodeAction, TextViewContextMenuSelectEvent, TextViewMenuItem,
+    MarkdownOptions, MarkdownPlugins, TextViewContextMenuSelectEvent, TextViewMenuItem,
     TextViewTaskPressEvent, text_view, theme,
 };
 use nsh_core::geometry::Percentage;
 use nsh_core::prelude::*;
 
+use crate::markdown_blocks::{
+    ECCLESIA_TABLE_NODE, EcclesiaMarkdownPlugin, MarkdownCardMemory,
+    build_markdown_pygments_highlighter, render_markdown_code_block_card,
+    render_markdown_table_card,
+};
 use crate::smooth_motion::{
     GPU_ZOOM_COMMIT_RATIO_HIGH, GPU_ZOOM_COMMIT_RATIO_LOW, GPU_ZOOM_SETTLE_DEBOUNCE_MS,
     compute_anchored_scroll_y, gpu_zoom_spring, wheel_delta_to_zoom_notches,
@@ -198,8 +204,11 @@ fn find_task_checkbox_byte_offset(line: &str) -> Option<usize> {
     }
 }
 
-/// Renders the native NSH `TextView` Markdown preview pane with live task toggling, KaTeX math,
-/// smooth wheel scrolling, and independent `Ctrl + Mouse Wheel` preview-only zoom.
+/// Renders the native NSH `TextView` Markdown preview pane with interactive code block and table
+/// cards (`pygments-rs` highlighting, searchable language/format dropdowns, wrap/unwrap toggle,
+/// and one-click copy), live two-way task toggling, KaTeX math, smooth wheel scrolling, and
+/// independent `Ctrl + Mouse Wheel` preview-only zoom.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn markdown_preview_pane(
     markdown_source: Memo<String>,
     prose_metrics: Memo<ecclesia_syntax::ProseMetrics>,
@@ -208,7 +217,15 @@ pub(crate) fn markdown_preview_pane(
     preview_zoom_f32: Signal<f32>,
     smooth_scrolling: Signal<bool>,
     on_toggle_task: impl Fn(u32, bool) + Copy + 'static,
+    on_change_code_language: impl Fn(usize, String) + Copy + 'static,
 ) -> impl IntoElement {
+    provide_context(MarkdownPlugins::new().with(EcclesiaMarkdownPlugin));
+    provide_context(build_markdown_pygments_highlighter());
+
+    let card_memory = MarkdownCardMemory::default();
+    let code_memory = card_memory.clone();
+    let table_memory = card_memory;
+
     let md_scroll_ref = element_ref();
     let md_scroll_y = signal(0.0_f32);
     let md_viewport_h = signal(640.0_f32);
@@ -349,7 +366,22 @@ pub(crate) fn markdown_preview_pane(
                                 .markdown(move || Some(SharedString::from(markdown_source.get())))
                                 .options(MarkdownOptions::default())
                                 .selectable(true)
-                                .code_block_actions(vec![TextViewCodeAction::new("copy")])
+                                .render_code_block(move |code: &CodeBlock| {
+                                    render_markdown_code_block_card(
+                                        code,
+                                        code_memory.clone(),
+                                        on_change_code_language,
+                                    )
+                                })
+                                .render_custom(move |node: &CustomNode| {
+                                    if node.name == ECCLESIA_TABLE_NODE {
+                                        render_markdown_table_card(node, table_memory.clone())
+                                    } else {
+                                        view()
+                                            .child(text(node.text.clone()).select_text())
+                                            .into_element()
+                                    }
+                                })
                                 .context_menu(vec![
                                     TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
                                     TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),

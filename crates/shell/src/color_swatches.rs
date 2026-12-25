@@ -588,6 +588,7 @@ pub(crate) fn project_palette_modal_view(
                                         )
                                         .placeholder_color(|| color(theme().muted_foreground))
                                         .caret_color(|| color(theme().primary))
+                                        .auto_correct(false)
                                         .auto_focus(true)
                                         .flex_1()
                                         .h(px(34.0))

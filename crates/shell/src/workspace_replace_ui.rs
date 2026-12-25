@@ -664,6 +664,7 @@ fn compact_text_field(
                 .placeholder(placeholder)
                 .placeholder_color(|| color(theme().muted_foreground))
                 .caret_color(|| color(theme().primary))
+                .auto_correct(false)
                 .flex_1()
                 .h(px(height_px))
                 .px(px(10.0))

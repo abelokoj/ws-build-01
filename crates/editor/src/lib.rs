@@ -4,8 +4,10 @@ pub mod pygments_hl;
 pub mod word_count;
 
 pub use pygments_hl::{
-    PygmentsHighlighter, detect_language, ensure_pygments_highlighter, export_highlighted,
-    highlight_code_tokens, map_token, register_all_pygments_languages,
+    PLAIN_TEXT_LANGUAGE, PygmentsHighlighter, PygmentsLanguageInfo, all_pygments_languages,
+    detect_language, ensure_pygments_highlighter, export_highlighted, highlight_code_lines,
+    highlight_code_tokens, map_token, register_all_pygments_languages, resolve_pygments_language,
+    search_pygments_languages,
 };
 pub use word_count::DocumentMetrics;
 

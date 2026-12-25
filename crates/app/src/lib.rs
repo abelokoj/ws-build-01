@@ -3850,4 +3850,59 @@ mod tests {
         h.wait_for("id:typst-bottom-status")
             .expect("live Typst preview cleanly restarted for active Typst Papers");
     }
+
+    #[test]
+    fn horizontal_tab_bar_scrolls_many_open_files_left_and_right_e2e() {
+        let _guard = HEADLESS_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempWorkspace::new("ecclesia_tab_strip_hscroll_e2e");
+        let mut initial_files = Vec::new();
+        for idx in 1..=16 {
+            let file_path = tmp.0.join(format!("chapter_{idx:02}_analysis_notes.txt"));
+            std::fs::write(&file_path, format!("Document {idx} contents\n"))
+                .expect("write chapter file");
+            initial_files.push(file_path);
+        }
+
+        set_launch_config(ShellLaunchConfig {
+            workspace_root: Some(tmp.0.clone()),
+            initial_files,
+            ..Default::default()
+        });
+        let mut engine_cfg = EngineConfig::new(root());
+        engine_cfg.viewport = nsh_engine::Size::new(px(1200.0), px(760.0));
+        engine_cfg.environment.os = nsh_core::platform::Os::Windows;
+        let mut h = Headless::start(engine_cfg).expect("headless boot");
+
+        // All 16 open files are mounted inside the horizontal scrollable tab strip (no 12-tab cap).
+        h.wait_for("id:titlebar-tab-strip")
+            .expect("horizontal scrollable titlebar tab strip");
+        h.wait_for("chapter_01_analysis_notes.txt")
+            .expect("first tab remains mounted in horizontal strip");
+        h.wait_for("chapter_16_analysis_notes.txt")
+            .expect("16th tab mounted in horizontal strip");
+
+        // Overflow arrows appear and scroll smoothly both left and right.
+        let started_right = h.wait_for("id:titlebar-tab-strip-scroll-left").is_ok();
+        if started_right {
+            // Active 16th tab auto-scrolled right into view; click left to reveal right arrow.
+            h.press("id:titlebar-tab-strip-scroll-left")
+                .expect("scroll tab strip left");
+            h.wait_for("id:titlebar-tab-strip-scroll-right")
+                .expect("right overflow button appears after scrolling left");
+            h.press("id:titlebar-tab-strip-scroll-right")
+                .expect("scroll tab strip right");
+        } else {
+            // Started at left edge; click right to reveal left arrow, then scroll back left.
+            h.wait_for("id:titlebar-tab-strip-scroll-right")
+                .expect("right overflow button appears when tabs exceed bar width");
+            h.press("id:titlebar-tab-strip-scroll-right")
+                .expect("scroll tab strip right");
+            h.wait_for("id:titlebar-tab-strip-scroll-left")
+                .expect("left overflow button appears after scrolling right");
+            h.press("id:titlebar-tab-strip-scroll-left")
+                .expect("scroll tab strip left");
+        }
+    }
 }

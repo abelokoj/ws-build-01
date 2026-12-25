@@ -1,0 +1,123 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_number:
+        description: "Monotonic release number <N> for EcclesiaEditor-v<yy-MM-dd>.<N>-v<version>-win-x64.exe"
+        required: false
+        default: "21"
+        type: string
+      date_stamp:
+        description: "Optional build date stamp in yy-MM-dd format (defaults to runner date)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-installer:
+    name: Windows x64 Inno Setup Installer
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      HUACNLEE_CARGO_VERSION: "0.103.0-6"
+    steps:
+      - name: Checkout EcclesiaEditor
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: nsh-v0.11.0-win-installer
+
+      - name: Install huacnlee/cargo (v0.103.0-6)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:HUACNLEE_CARGO_VERSION
+          $asset = "cargo-$ver-x86_64-pc-windows-msvc.zip"
+          $base = "https://github.com/huacnlee/cargo/releases/download/v$ver"
+          $work = Join-Path $env:RUNNER_TEMP "huacnlee-cargo"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $zip = Join-Path $work $asset
+          $sums = Join-Path $work "SHA256SUMS"
+          Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $zip
+          Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
+          $expected = @(Get-Content $sums | ForEach-Object {
+            if ($_ -match '^([a-fA-F0-9]{64})\s+\*?(.+)$' -and $Matches[2] -ceq $asset) { $Matches[1] }
+          })
+          if ($expected.Count -ne 1) {
+            throw "Missing or ambiguous SHA-256 entry for $asset"
+          }
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+          if ($actual -ine $expected[0]) {
+            throw "SHA-256 verification failed for $asset ($actual != $($expected[0]))"
+          }
+          $unpacked = Join-Path $work "unpacked"
+          Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
+          $binDir = Join-Path $work "bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -LiteralPath (Join-Path $unpacked "cargo.exe") -Destination (Join-Path $binDir "cargo.exe") -Force
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$binDir;$env:PATH"
+          cargo --version
+          rustc --version
+
+      - name: Build release binaries (ecclesia-app & ecclesia-cli)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo --version
+          rustc --version
+          cargo build --release -p ecclesia-app -p ecclesia-cli
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Compile Inno Setup Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rel = "${{ inputs.release_number }}".Trim()
+          $date = "${{ inputs.date_stamp }}".Trim()
+          $argsList = @('-OutDir', 'dist')
+          if ($rel -match '^\d+$' -and [int]$rel -gt 0) {
+            $argsList += @('-Release', [int]$rel)
+          }
+          if ($date) {
+            $argsList += @('-Date', $date)
+          }
+          & pwsh -NoProfile -File platforms/windows/build-installer.ps1 @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecclesia-editor-windows-installer
+          path: dist/EcclesiaEditor-*.exe
+          if-no-files-found: error
+          retention-days: 14

@@ -1812,6 +1812,7 @@ pub(crate) fn typst_bottom_status_strip(
                             .placeholder("#")
                             .placeholder_color(|| color(theme().muted_foreground))
                             .caret_color(|| color(theme().primary))
+                            .auto_correct(false)
                             .auto_focus(true)
                             .w(px(44.0))
                             .h(px(20.0))
@@ -2601,6 +2602,7 @@ fn render_preview_viewport_core(
                     .child(icon_view(Icon::Search, 14.0))
                     .child(
                         input()
+                            .auto_correct(false)
                             .value(move || search.with(|s| s.query.clone()))
                             .on_change(move |next: &str| {
                                 let has_layers =

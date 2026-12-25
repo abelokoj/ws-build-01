@@ -296,6 +296,7 @@ fn switcher_dropdown_overlay(
                             .value(move || query.get())
                             .placeholder("Search workspaces...")
                             .label("Search workspaces")
+                            .auto_correct(false)
                             .auto_focus(true)
                             .on_change(move |txt: &str| query.set(txt.to_owned()))
                             .text_size(px(13.5))

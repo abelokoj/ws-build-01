@@ -25,6 +25,101 @@ use crate::workbench::{
 /// top-right Tab List dropdown icon so dragging the window never accidentally opens the list.
 pub const TITLEBAR_DROPDOWN_LEFT_SPACER_PX: f32 = 76.0;
 
+/// Breathing margin (in logical points) kept clear of the fading edge when auto-scrolling
+/// an active tab into view inside the horizontal titlebar tab strip.
+const TAB_STRIP_REVEAL_MARGIN_PX: f32 = 12.0;
+
+/// Computes `(can_scroll_left, can_scroll_right, max_scroll_x)` for the horizontal open-file
+/// tab strip from its live scroll offset, viewport width, and total content width.
+#[must_use]
+pub fn compute_tab_strip_overflow(
+    scroll_x: f32,
+    viewport_w: f32,
+    content_w: f32,
+) -> (bool, bool, f32) {
+    if !viewport_w.is_finite() || !content_w.is_finite() || viewport_w <= 0.0 || content_w <= 0.0 {
+        return (false, false, 0.0);
+    }
+    let max_scroll_x = (content_w - viewport_w).max(0.0);
+    if max_scroll_x <= 1.0 {
+        return (false, false, 0.0);
+    }
+    let sx = if scroll_x.is_finite() {
+        scroll_x.clamp(0.0, max_scroll_x)
+    } else {
+        0.0
+    };
+    (sx > 1.0, sx < max_scroll_x - 1.0, max_scroll_x)
+}
+
+/// Computes the next horizontal scroll offset when clicking the left (`direction < 0`) or
+/// right (`direction > 0`) tab-strip overflow arrow button.
+#[must_use]
+pub fn compute_tab_strip_step_target(
+    scroll_x: f32,
+    viewport_w: f32,
+    content_w: f32,
+    direction: i8,
+) -> f32 {
+    let (_, _, max_scroll_x) = compute_tab_strip_overflow(scroll_x, viewport_w, content_w);
+    if max_scroll_x <= 0.0 {
+        return 0.0;
+    }
+    let sx = if scroll_x.is_finite() {
+        scroll_x.clamp(0.0, max_scroll_x)
+    } else {
+        0.0
+    };
+    let step = (viewport_w * 0.65).clamp(160.0, 360.0);
+    let sign = if direction < 0 {
+        -1.0
+    } else if direction > 0 {
+        1.0
+    } else {
+        0.0
+    };
+    (sx + sign * step).clamp(0.0, max_scroll_x)
+}
+
+/// Computes the minimal horizontal scroll offset needed to bring an active tab at
+/// `[tab_left, tab_left + tab_w]` cleanly inside the visible tab-strip viewport, or `None`
+/// if it is already fully visible.
+#[must_use]
+pub fn compute_tab_scroll_into_view_x(
+    scroll_x: f32,
+    viewport_w: f32,
+    content_w: f32,
+    tab_left: f32,
+    tab_w: f32,
+) -> Option<f32> {
+    if !tab_left.is_finite() || !tab_w.is_finite() || tab_w <= 0.0 {
+        return None;
+    }
+    let (_, _, max_scroll_x) = compute_tab_strip_overflow(scroll_x, viewport_w, content_w);
+    if max_scroll_x <= 0.5 {
+        return None;
+    }
+    let sx = if scroll_x.is_finite() {
+        scroll_x.clamp(0.0, max_scroll_x)
+    } else {
+        0.0
+    };
+    let tab_right = tab_left + tab_w;
+    let margin = TAB_STRIP_REVEAL_MARGIN_PX.min(viewport_w * 0.25);
+    let target = if tab_left < sx + margin {
+        (tab_left - margin).clamp(0.0, max_scroll_x)
+    } else if tab_right > sx + viewport_w - margin {
+        (tab_right + margin - viewport_w).clamp(0.0, max_scroll_x)
+    } else {
+        return None;
+    };
+    if (target - sx).abs() < 1.0 {
+        None
+    } else {
+        Some(target)
+    }
+}
+
 /// Default width of the top-right tab-list dropdown in logical points.
 const DEFAULT_WIDTH: f32 = 384.0;
 /// Minimum user-resized width of the tab-list dropdown in logical points.
@@ -775,6 +870,7 @@ pub fn tab_list_dropdown_overlay(
                                 .value(move || query.get())
                                 .placeholder("Search all tabs")
                                 .label("Search all tabs")
+                                .auto_correct(false)
                                 .auto_focus(true)
                                 .on_change(move |next: &str| query.set(next.to_owned()))
                                 .text_size(px(13.5))
@@ -1575,5 +1671,49 @@ mod tests {
             assert!(!drawing.ops.is_empty());
             assert!(svg_data_uri(bytes).starts_with("data:image/svg+xml;base64,"));
         }
+    }
+
+    #[test]
+    fn horizontal_tab_strip_overflow_stepping_and_auto_reveal_work_accurately() {
+        // Fits comfortably: neither scroll button shows.
+        assert_eq!(
+            compute_tab_strip_overflow(0.0, 600.0, 420.0),
+            (false, false, 0.0)
+        );
+        assert_eq!(
+            compute_tab_strip_overflow(0.0, f32::NAN, 800.0),
+            (false, false, 0.0)
+        );
+
+        // Overflows right when at start (`scroll_x == 0`), both in middle, left at end.
+        assert_eq!(
+            compute_tab_strip_overflow(0.0, 400.0, 1200.0),
+            (false, true, 800.0)
+        );
+        assert_eq!(
+            compute_tab_strip_overflow(250.0, 400.0, 1200.0),
+            (true, true, 800.0)
+        );
+        assert_eq!(
+            compute_tab_strip_overflow(800.0, 400.0, 1200.0),
+            (true, false, 800.0)
+        );
+
+        // Stepping clamps within `[0, max_scroll_x]` using 65% viewport width (clamped 160..=360).
+        assert!((compute_tab_strip_step_target(0.0, 400.0, 1200.0, 1) - 260.0).abs() < 0.01);
+        assert!((compute_tab_strip_step_target(700.0, 400.0, 1200.0, 1) - 800.0).abs() < 0.01);
+        assert!((compute_tab_strip_step_target(100.0, 400.0, 1200.0, -1) - 0.0).abs() < 0.01);
+
+        // Auto-reveal: already visible tab produces None; off-screen right/left tabs scroll cleanly.
+        assert_eq!(
+            compute_tab_scroll_into_view_x(100.0, 400.0, 1200.0, 180.0, 120.0),
+            None
+        );
+        let reveal_right = compute_tab_scroll_into_view_x(0.0, 400.0, 1200.0, 900.0, 140.0)
+            .expect("off-screen right tab scrolls into view");
+        assert!((reveal_right - (900.0 + 140.0 + 12.0 - 400.0)).abs() < 0.01);
+        let reveal_left = compute_tab_scroll_into_view_x(500.0, 400.0, 1200.0, 120.0, 110.0)
+            .expect("off-screen left tab scrolls into view");
+        assert!((reveal_left - (120.0 - 12.0)).abs() < 0.01);
     }
 }

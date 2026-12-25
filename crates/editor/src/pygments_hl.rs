@@ -420,22 +420,200 @@ pub fn register_all_pygments_languages() {
     ensure_pygments_highlighter("rust");
 }
 
-/// Tokenizes `code` for `lang` using `pygments-rs` and returns byte ranges mapped onto NSH's
-/// semantic [`EditorToken`] palette (omitting unstyled / whitespace tokens).
-///
-/// Normalizes Typst documentation aliases (`"typ"`, `"typc"`, `"typst"`, `"example"`,
-/// `"examplec"`, `"preview"`, `"previewc"`, case-insensitively) to `"typst"`.
+/// Metadata for one selectable syntax highlighting language backed by `pygments-rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PygmentsLanguageInfo {
+    /// Human-readable display title (for example `"Python"`, `"Rust"`, `"Plain Text"`).
+    pub name: &'static str,
+    /// Primary alias passed to `pygments-rs` and written into Markdown code fences.
+    pub alias: &'static str,
+    /// All accepted Pygments aliases for search and resolution.
+    pub aliases: &'static [&'static str],
+}
+
+/// Sentinel language entry for unhighlighted plain text code blocks.
+pub const PLAIN_TEXT_LANGUAGE: PygmentsLanguageInfo = PygmentsLanguageInfo {
+    name: "Plain Text",
+    alias: "text",
+    aliases: &["text", "plaintext", "plain", "txt"],
+};
+
+/// Returns the complete catalog of selectable syntax highlighting languages backed by
+/// `pygments-rs` (`"Plain Text"` first, followed by all bundled Pygments lexers in alphabetical
+/// order).
 #[must_use]
-pub fn highlight_code_tokens(lang: &str, code: &str) -> Vec<(Range<usize>, EditorToken)> {
-    let trimmed = lang.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || code.is_empty() {
-        return Vec::new();
+pub fn all_pygments_languages() -> &'static [PygmentsLanguageInfo] {
+    static CATALOG: LazyLock<Vec<PygmentsLanguageInfo>> = LazyLock::new(|| {
+        let mut seen_names = HashSet::new();
+        let mut entries = Vec::with_capacity(pygments_rs::all_lexers().len() + 1);
+        seen_names.insert("plain text".to_owned());
+        seen_names.insert("text only".to_owned());
+
+        for lexer in pygments_rs::all_lexers() {
+            let Some(&primary_alias) = lexer.aliases().first() else {
+                continue;
+            };
+            if primary_alias.eq_ignore_ascii_case("text") {
+                continue;
+            }
+            let name = lexer.name();
+            if name.trim().is_empty() {
+                continue;
+            }
+            let key = name.to_ascii_lowercase();
+            if seen_names.insert(key) {
+                entries.push(PygmentsLanguageInfo {
+                    name,
+                    alias: primary_alias,
+                    aliases: lexer.aliases(),
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(b.name))
+                .then_with(|| a.alias.cmp(b.alias))
+        });
+
+        let mut out = Vec::with_capacity(entries.len() + 1);
+        out.push(PLAIN_TEXT_LANGUAGE);
+        out.extend(entries);
+        out
+    });
+    CATALOG.as_slice()
+}
+
+/// Resolves a Markdown fence info string, language alias, or display name into its canonical
+/// [`PygmentsLanguageInfo`] entry, falling back to [`PLAIN_TEXT_LANGUAGE`].
+#[must_use]
+pub fn resolve_pygments_language(raw: &str) -> &'static PygmentsLanguageInfo {
+    let catalog = all_pygments_languages();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return &catalog[0];
     }
-    let normalized = match trimmed.as_str() {
+
+    let first_word = trimmed
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    let lower_full = trimmed.to_ascii_lowercase();
+    let lower_word = first_word.to_ascii_lowercase();
+
+    if matches!(
+        lower_full.as_str(),
+        "text" | "plaintext" | "plain" | "plain text" | "txt" | "none" | "raw"
+    ) || matches!(
+        lower_word.as_str(),
+        "" | "text" | "plaintext" | "plain" | "txt" | "none" | "raw"
+    ) {
+        return &catalog[0];
+    }
+
+    let normalized = match lower_word.as_str() {
         "typ" | "typc" | "typst" | "example" | "examplec" | "preview" | "previewc" => "typst",
         other => other,
     };
-    let Some(lexer) = pygments_rs::lexer_by_name(normalized) else {
+
+    if let Some(lexer) = pygments_rs::lexer_by_name(normalized) {
+        let target_name = lexer.name();
+        if let Some(entry) = catalog
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(target_name))
+        {
+            return entry;
+        }
+        if let Some(&primary) = lexer.aliases().first()
+            && let Some(entry) = catalog
+                .iter()
+                .find(|e| e.alias.eq_ignore_ascii_case(primary))
+        {
+            return entry;
+        }
+    }
+
+    if let Some(entry) = catalog.iter().find(|e| {
+        e.name.eq_ignore_ascii_case(trimmed)
+            || e.name.eq_ignore_ascii_case(first_word)
+            || e.aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(normalized) || a.eq_ignore_ascii_case(trimmed))
+    }) {
+        return entry;
+    }
+
+    &catalog[0]
+}
+
+/// Filters and ranks [`all_pygments_languages`] by case-insensitive display name and alias match.
+#[must_use]
+pub fn search_pygments_languages(query: &str) -> Vec<&'static PygmentsLanguageInfo> {
+    let catalog = all_pygments_languages();
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return catalog.iter().collect();
+    }
+
+    let mut ranked: Vec<(u8, usize, &'static PygmentsLanguageInfo)> = Vec::new();
+    for (idx, entry) in catalog.iter().enumerate() {
+        let name_lower = entry.name.to_ascii_lowercase();
+        let rank = if name_lower == needle
+            || entry
+                .aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&needle))
+        {
+            Some(0)
+        } else if name_lower.starts_with(&needle) {
+            Some(1)
+        } else if entry
+            .aliases
+            .iter()
+            .any(|a| a.to_ascii_lowercase().starts_with(&needle))
+        {
+            Some(2)
+        } else if name_lower.contains(&needle) {
+            Some(3)
+        } else if entry
+            .aliases
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains(&needle))
+        {
+            Some(4)
+        } else {
+            None
+        };
+
+        if let Some(tier) = rank {
+            ranked.push((tier, idx, entry));
+        }
+    }
+
+    ranked.sort_by_key(|&(tier, idx, _)| (tier, idx));
+    ranked.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+/// Tokenizes `code` for `lang` using `pygments-rs` and returns byte ranges mapped onto NSH's
+/// semantic [`EditorToken`] palette (omitting unstyled / whitespace tokens).
+///
+/// Supports all bundled Pygments display names and aliases, strips Markdown fence metadata
+/// suffixes (such as `"rust,no_run"`), and normalizes Typst documentation aliases (`"typ"`,
+/// `"typc"`, `"typst"`, `"example"`, `"examplec"`, `"preview"`, `"previewc"`).
+#[must_use]
+pub fn highlight_code_tokens(lang: &str, code: &str) -> Vec<(Range<usize>, EditorToken)> {
+    if lang.trim().is_empty() || code.is_empty() {
+        return Vec::new();
+    }
+    let resolved = resolve_pygments_language(lang);
+    if resolved.alias == PLAIN_TEXT_LANGUAGE.alias {
+        return Vec::new();
+    }
+    let Some(lexer) = pygments_rs::lexer_by_name(resolved.alias) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -452,6 +630,56 @@ pub fn highlight_code_tokens(lang: &str, code: &str) -> Vec<(Range<usize>, Edito
         }
     }
     out
+}
+
+/// Tokenizes `code` as a whole with `pygments-rs` (preserving multi-line comments and strings
+/// across line boundaries) and slices the resulting [`EditorToken`] spans into one vector per
+/// logical line with line-relative UTF-8 byte ranges (excluding trailing `\r`).
+#[must_use]
+pub fn highlight_code_lines(lang: &str, code: &str) -> Vec<Vec<(Range<usize>, EditorToken)>> {
+    let mut line_ranges = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in code.split('\n') {
+        let len_no_cr = raw_line.strip_suffix('\r').map_or(raw_line.len(), str::len);
+        line_ranges.push(offset..(offset + len_no_cr));
+        offset += raw_line.len() + 1;
+    }
+
+    let mut per_line = vec![Vec::new(); line_ranges.len()];
+    let tokens = highlight_code_tokens(lang, code);
+    if tokens.is_empty() {
+        return per_line;
+    }
+
+    let mut line_idx = 0usize;
+    for (span, tok) in tokens {
+        while line_idx < line_ranges.len() && line_ranges[line_idx].end <= span.start {
+            line_idx += 1;
+        }
+        let mut cur = line_idx;
+        while cur < line_ranges.len() && line_ranges[cur].start < span.end {
+            let lr = &line_ranges[cur];
+            let s = span.start.max(lr.start);
+            let e = span.end.min(lr.end);
+            if s < e {
+                let rel = (s - lr.start)..(e - lr.start);
+                let row = &mut per_line[cur];
+                if let Some((prev_range, prev_tok)) = row.last_mut()
+                    && *prev_tok == tok
+                    && prev_range.end == rel.start
+                {
+                    prev_range.end = rel.end;
+                } else {
+                    row.push((rel, tok));
+                }
+            }
+            if lr.end >= span.end {
+                break;
+            }
+            cur += 1;
+        }
+    }
+    per_line
 }
 
 /// Exports `code` using any of `pygments-rs`'s 14 pure-text formatters (`html`, `svg`, `latex`,
@@ -598,5 +826,64 @@ mod tests {
 
         assert!(highlight_code_tokens("nonexistent_lang_xyz", sample).is_empty());
         assert!(highlight_code_tokens("typst", "").is_empty());
+    }
+
+    #[test]
+    fn pygments_language_catalog_contains_plain_text_and_hundreds_of_lexers() {
+        let catalog = all_pygments_languages();
+        assert_eq!(catalog[0], PLAIN_TEXT_LANGUAGE);
+        assert!(
+            catalog.len() > 500,
+            "expected full Pygments catalog, got {}",
+            catalog.len()
+        );
+
+        assert_eq!(resolve_pygments_language("").name, "Plain Text");
+        assert_eq!(resolve_pygments_language("plaintext").name, "Plain Text");
+        assert_eq!(resolve_pygments_language("py").name, "Python");
+        assert_eq!(resolve_pygments_language("rust,no_run").name, "Rust");
+        assert_eq!(
+            resolve_pygments_language("Python").alias,
+            resolve_pygments_language("python").alias
+        );
+
+        let py_hits = search_pygments_languages("python");
+        assert_eq!(py_hits[0].name, "Python");
+        let ps_hits = search_pygments_languages("powershell");
+        assert!(
+            ps_hits
+                .iter()
+                .any(|l| l.name.eq_ignore_ascii_case("PowerShell"))
+        );
+    }
+
+    #[test]
+    fn highlight_code_lines_preserves_multiline_tokens_and_crlf_bounds() {
+        let src = "/* block\r\ncomment */\r\nfn main() {\r\n    let n = 7;\r\n}";
+        let per_line = highlight_code_lines("rust", src);
+        assert_eq!(per_line.len(), 5);
+        assert!(
+            per_line[0].iter().any(|(_, t)| *t == EditorToken::Comment),
+            "line 0 should contain block comment token"
+        );
+        assert!(
+            per_line[1].iter().any(|(_, t)| *t == EditorToken::Comment),
+            "line 1 should preserve block comment continuation"
+        );
+        assert!(
+            per_line[2].iter().any(|(_, t)| *t == EditorToken::Keyword),
+            "line 2 should highlight fn keyword"
+        );
+        assert!(
+            per_line[3].iter().any(|(_, t)| *t == EditorToken::Number),
+            "line 3 should highlight numeric literal"
+        );
+        for (raw, spans) in src.split('\n').zip(&per_line) {
+            let clean = raw.strip_suffix('\r').unwrap_or(raw);
+            for (r, _) in spans {
+                assert!(r.start < r.end && r.end <= clean.len());
+                assert!(clean.is_char_boundary(r.start) && clean.is_char_boundary(r.end));
+            }
+        }
     }
 }

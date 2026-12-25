@@ -671,6 +671,7 @@ fn multibuffer_excerpt_card(
                     input()
                         .label(editor_a11y)
                         .multiline(true)
+                        .auto_correct(false)
                         .value(move || {
                             state.with(|s| {
                                 s.excerpts

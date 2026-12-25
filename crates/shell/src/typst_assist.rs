@@ -976,6 +976,7 @@ pub(crate) fn typst_assist_popup(
                                 )
                                 .placeholder_color(|| color(theme().muted_foreground))
                                 .caret_color(|| color(theme().primary))
+                                .auto_correct(false)
                                 .auto_focus(true)
                                 .flex_1()
                                 .h(px(28.0))

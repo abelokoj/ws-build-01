@@ -344,108 +344,121 @@ pub(crate) fn preview_tab_bar_view(
     on_select: impl Fn(TabId) + Copy + 'static,
     on_close: impl Fn(TabId) + Copy + 'static,
 ) -> impl IntoElement {
-    view()
+    scroll()
+        .horizontal()
+        .scrollbar(false)
+        .smooth_wheel(true)
+        .fading_edge_length(move || nsh_core::FadingEdge::both(px(14.0)))
         .test_id("preview-tab-bar")
         .h(px(26.0))
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .gap_1()
-        .overflow_hidden()
-        .child(each(
-            move || preview_area.with(|p| p.tabs.clone()),
-            |t| t.source_tab_id,
-            move |tab_sig, _idx| {
-                let source_id = tab_sig.get_untracked().source_tab_id;
-                let is_active =
-                    move || preview_area.with(|p| p.active_source_id == Some(source_id));
-                view()
-                    .h(px(22.0))
-                    .min_w(px(0.0))
-                    .max_w(px(210.0))
-                    .overflow_hidden()
-                    .flex_row()
-                    .items_center()
-                    .rounded(px(5.0))
-                    .border_curve(BorderCurve::Continuous)
-                    .bg(move || {
-                        if is_active() {
-                            theme().secondary
-                        } else {
-                            theme().background
-                        }
-                    })
-                    .border_1()
-                    .border_color(move || {
-                        if is_active() {
-                            theme().border
-                        } else {
-                            theme().background
-                        }
-                    })
-                    .child(
-                        button()
-                            .accessibility_label(move || {
-                                Some(SharedString::from(format!(
-                                    "Focus preview {}",
-                                    tab_sig.get().title
-                                )))
-                            })
-                            .tooltip(reactive_bar_tooltip(move || {
-                                format!("Switch to preview {}", tab_sig.get().title)
-                            }))
-                            .cursor(Cursor::Pointer)
-                            .selected(is_active)
-                            .on_press(move || on_select(source_id))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .h_full()
+                .flex_shrink(0.0)
+                .child(each(
+                    move || preview_area.with(|p| p.tabs.clone()),
+                    |t| t.source_tab_id,
+                    move |tab_sig, _idx| {
+                        let source_id = tab_sig.get_untracked().source_tab_id;
+                        let is_active =
+                            move || preview_area.with(|p| p.active_source_id == Some(source_id));
+                        view()
                             .h(px(22.0))
-                            .pl(px(7.0))
-                            .pr(px(4.0))
+                            .flex_shrink(0.0)
+                            .max_w(px(210.0))
+                            .overflow_hidden()
                             .flex_row()
                             .items_center()
-                            .gap_1()
-                            .hover(|s| s.bg(move || theme().accent))
-                            .active(|s| s.opacity(0.84))
-                            .focus_visible(|s| {
-                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            .rounded(px(5.0))
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(move || {
+                                if is_active() {
+                                    theme().secondary
+                                } else {
+                                    theme().background
+                                }
                             })
-                            .child(view().flex_shrink(0.0).child(dynamic(move || {
-                                let icon = match tab_sig.get().kind {
-                                    PreviewKind::Typst => Icon::BookOpen,
-                                    PreviewKind::Markdown => Icon::FileText,
-                                };
-                                icon_view(icon, 12.0).into_element()
-                            })))
+                            .border_1()
+                            .border_color(move || {
+                                if is_active() {
+                                    theme().border
+                                } else {
+                                    theme().background
+                                }
+                            })
                             .child(
-                                text(move || format!("Preview {}", tab_sig.get().title))
+                                button()
+                                    .accessibility_label(move || {
+                                        Some(SharedString::from(format!(
+                                            "Focus preview {}",
+                                            tab_sig.get().title
+                                        )))
+                                    })
+                                    .tooltip(reactive_bar_tooltip(move || {
+                                        format!("Switch to preview {}", tab_sig.get().title)
+                                    }))
+                                    .cursor(Cursor::Pointer)
+                                    .selected(is_active)
+                                    .on_press(move || on_select(source_id))
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::NORMAL)
-                                    .style_when(is_active, |s| s.font_weight(FontWeight::SEMIBOLD))
-                                    .text_color(move || {
-                                        if is_active() {
-                                            theme().foreground
-                                        } else {
-                                            theme().muted_foreground
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(view().mr(px(2.0)).flex_shrink(0.0).child(dynamic(move || {
-                        close_x_button(
-                            format!("Close Preview {}", tab_sig.get().title),
-                            17.0,
-                            10.0,
-                            4.0,
-                            move || on_close(source_id),
-                        )
-                        .into_element()
-                    })))
-            },
-        ))
+                                    .overflow_hidden()
+                                    .h(px(22.0))
+                                    .pl(px(7.0))
+                                    .pr(px(4.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .active(|s| s.opacity(0.84))
+                                    .focus_visible(|s| {
+                                        s.outline(px(2.0)).outline_color(move || theme().ring)
+                                    })
+                                    .child(view().flex_shrink(0.0).child(dynamic(move || {
+                                        let icon = match tab_sig.get().kind {
+                                            PreviewKind::Typst => Icon::BookOpen,
+                                            PreviewKind::Markdown => Icon::FileText,
+                                        };
+                                        icon_view(icon, 12.0).into_element()
+                                    })))
+                                    .child(
+                                        text(move || format!("Preview {}", tab_sig.get().title))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::NORMAL)
+                                            .style_when(is_active, |s| {
+                                                s.font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .text_color(move || {
+                                                if is_active() {
+                                                    theme().foreground
+                                                } else {
+                                                    theme().muted_foreground
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(view().mr(px(2.0)).flex_shrink(0.0).child(dynamic(move || {
+                                close_x_button(
+                                    format!("Close Preview {}", tab_sig.get().title),
+                                    17.0,
+                                    10.0,
+                                    4.0,
+                                    move || on_close(source_id),
+                                )
+                                .into_element()
+                            })))
+                    },
+                )),
+        )
 }
 
 #[cfg(test)]

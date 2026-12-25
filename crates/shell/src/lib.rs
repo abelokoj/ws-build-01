@@ -21,6 +21,7 @@ mod fuzzy_picker_ui;
 pub mod inline_diff;
 pub mod local_history;
 pub mod markdown;
+pub mod markdown_blocks;
 pub mod markdown_editing;
 pub mod minimap;
 pub mod multibuffer_ui;
@@ -47,8 +48,10 @@ pub mod workbench;
 pub mod workspace_dropdown;
 mod workspace_replace_ui;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -174,6 +177,7 @@ use markdown::{
     MARKDOWN_SAMPLE, MarkdownViewMode, is_markdown_language, markdown_preview_pane,
     toggle_markdown_task,
 };
+use markdown_blocks::set_markdown_code_block_language;
 use markdown_editing::{
     adjust_markdown_heading_level, cycle_markdown_list, format_markdown_url_paste_over_selection,
     handle_markdown_smart_backspace, handle_markdown_smart_ctrl_enter, handle_markdown_smart_enter,
@@ -236,7 +240,8 @@ use split_diff::{
 use start_page::start_page_view;
 use sticky_scroll::{StickyScopeIndex, sticky_scroll_bar_view};
 use tab_list_dropdown::{
-    TITLEBAR_DROPDOWN_LEFT_SPACER_PX, duplicate_tab_ids_to_close, tab_list_dropdown_overlay,
+    TITLEBAR_DROPDOWN_LEFT_SPACER_PX, compute_tab_scroll_into_view_x, compute_tab_strip_overflow,
+    compute_tab_strip_step_target, duplicate_tab_ids_to_close, tab_list_dropdown_overlay,
     tab_list_trigger_button,
 };
 use tasks_runner::{
@@ -322,6 +327,44 @@ pub fn flush_last_session_before_close() {
 fn update_close_flush_snapshot(path: Option<&PathBuf>, state: &LastSessionState) {
     if let Ok(mut guard) = LATEST_SESSION_SNAPSHOT.lock() {
         *guard = path.map(|p| (p.clone(), state.clone()));
+    }
+}
+
+/// Per-tab editor viewport scroll top and folded ranges restored atomically before the first
+/// painted frame when returning to an open tab.
+#[derive(Debug, Clone, Default)]
+struct TabEditorViewState {
+    top_line: u32,
+    folds: Vec<EditorFoldRange>,
+}
+
+/// Resolves an image file extension for an OS-pasted [`nsh_core::PastedFile`] from its MIME type
+/// or filename.
+fn pasted_image_extension(mime: &str, name: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/svg+xml" => Some("svg"),
+        "image/bmp" => Some("bmp"),
+        other if other.starts_with("image/") => Some("png"),
+        _ => {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".png") {
+                Some("png")
+            } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                Some("jpg")
+            } else if lower.ends_with(".webp") {
+                Some("webp")
+            } else if lower.ends_with(".gif") {
+                Some("gif")
+            } else if lower.ends_with(".svg") {
+                Some("svg")
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -485,6 +528,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let wb = signal(initial_wb);
     let active_tab_id = signal(initial_active_id);
     let editor_ref = component_ref::<Editor>();
+    let tab_view_states = stored(HashMap::<workbench::TabId, TabEditorViewState>::new());
 
     let offline_mode = signal(config.start_offline);
     let workspace_trusted = signal(services.with(|s| s.is_workspace_trusted()));
@@ -610,6 +654,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let preview_area = signal(PreviewAreaState::default());
     let preview_selection = signal(PreviewSelectionState::default());
     let preview_scroll_ref = element_ref();
+    let tab_strip_scroll_ref = element_ref();
+    let tab_strip_scroll_x = signal(0.0_f32);
+    let tab_strip_viewport_w = signal(0.0_f32);
+    let tab_strip_content_w = signal(0.0_f32);
+    let tab_strip_layouts: Rc<RefCell<HashMap<workbench::TabId, (f32, f32)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
     let suppress_editor_sync = signal(false);
     let text_layer_loading_tabs = signal(HashSet::<u64>::new());
     let editor_focus_rev = signal(0_u64);
@@ -1023,8 +1073,49 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let _ = active_tab_id.get();
         let current = buffer_text.get_untracked();
         if analysis_text.with_untracked(|cur| cur != &current) {
-            analysis_text.set(current);
+            untracked(|| analysis_text.set(current));
         }
+    });
+
+    // Keep the active open-file tab smoothly scrolled into view inside the horizontal titlebar
+    // tab strip whenever tabs are opened or switched (from Explorer, Quick Open, or Tab List).
+    let tab_strip_layouts_for_effect = Rc::clone(&tab_strip_layouts);
+    effect(move || {
+        let active_id = active_tab_id.get();
+        let (live_ids, all_open_ids): (HashSet<workbench::TabId>, HashSet<workbench::TabId>) = wb
+            .with(|w| {
+                let ws_ids = w
+                    .workspace_tabs(w.active_workspace)
+                    .into_iter()
+                    .map(|t| t.id)
+                    .collect();
+                let all_ids = w.tabs.iter().map(|t| t.id).collect();
+                (ws_ids, all_ids)
+            });
+        tab_strip_layouts_for_effect
+            .borrow_mut()
+            .retain(|id, _| live_ids.contains(id));
+        tab_view_states.with(|map| map.retain(|id, _| all_open_ids.contains(id)));
+        let Some(target_id) = active_id else {
+            return;
+        };
+        let layouts = Rc::clone(&tab_strip_layouts_for_effect);
+        spawn(async move {
+            next_frame().await;
+            let Some((tab_left, tab_w)) = layouts.borrow().get(&target_id).copied() else {
+                return;
+            };
+            let sx = tab_strip_scroll_x.get_untracked();
+            let vw = tab_strip_viewport_w.get_untracked();
+            let cw = tab_strip_content_w.get_untracked();
+            if let Some(target_x) = compute_tab_scroll_into_view_x(sx, vw, cw, tab_left, tab_w) {
+                tab_strip_scroll_x.set(target_x);
+                tab_strip_scroll_ref.scroll_to(
+                    nsh_core::geometry::point(px(target_x), px(0.0)),
+                    smooth_scrolling.get_untracked(),
+                );
+            }
+        });
     });
 
     let doc_metrics = computed(move || rope_state.with(|r| DocumentMetrics::from_rope(r, None)));
@@ -10162,230 +10253,464 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 });
                             },
                         ))
-                        // O(1) Bounded Colored Tab Strip (windowed around active tab, with per-tab close).
-                        // Empty space to the right of open tabs remains draggable to move the window!
-                        .child(
+                        // Horizontally scrollable open-file Tab Strip: supports smooth vertical mouse
+                        // wheel, horizontal tilt wheel, Shift+Wheel, touchpad swipe, auto-reveal of
+                        // the active tab, and conditional `<` / `>` overflow arrows. Empty space to
+                        // the right of open tabs remains draggable to move the window.
+                        .child({
+                            let tab_strip_layouts_for_tabs = Rc::clone(&tab_strip_layouts);
+                            let scroll_tabs_by_dir = move |dir: i8| {
+                                let sx = tab_strip_scroll_x.get_untracked();
+                                let vw = tab_strip_viewport_w.get_untracked();
+                                let cw = tab_strip_content_w.get_untracked();
+                                let next_x = compute_tab_strip_step_target(sx, vw, cw, dir);
+                                tab_strip_scroll_x.set(next_x);
+                                tab_strip_scroll_ref.scroll_to(
+                                    nsh_core::geometry::point(px(next_x), px(0.0)),
+                                    smooth_scrolling.get_untracked(),
+                                );
+                            };
                             view()
-                                .test_id("titlebar-tab-strip")
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .overflow_hidden()
+                                .h_full()
                                 .flex_row()
                                 .items_center()
-                                .gap_1()
-                                .child(each(
+                                .gap(px(2.0))
+                                .overflow_hidden()
+                                .child(when(
                                     move || {
-                                        wb.with(|w| {
-                                            const MAX_VISIBLE: usize = 12;
-                                            let all = w.workspace_tabs(w.active_workspace);
-                                            if all.len() <= MAX_VISIBLE {
-                                                return all.into_iter().cloned().collect::<Vec<_>>();
-                                            }
-                                            let active_idx = w
-                                                .active_tab()
-                                                .and_then(|at| {
-                                                    all.iter().position(|t| t.id == at.id)
-                                                })
-                                                .unwrap_or(0);
-                                            let half = MAX_VISIBLE / 2;
-                                            let start = active_idx
-                                                .saturating_sub(half)
-                                                .min(all.len().saturating_sub(MAX_VISIBLE));
-                                            all[start..start + MAX_VISIBLE]
-                                                .iter()
-                                                .copied()
-                                                .cloned()
-                                                .collect::<Vec<_>>()
-                                        })
+                                        compute_tab_strip_overflow(
+                                            tab_strip_scroll_x.get(),
+                                            tab_strip_viewport_w.get(),
+                                            tab_strip_content_w.get(),
+                                        )
+                                        .0
                                     },
-                                    |t| t.id,
-                                    move |tab_sig, _idx| {
-                                        let tab_id = tab_sig.get_untracked().id;
-                                        let cx_click = cx_for_tabs;
-                                        let cx_close = cx_for_tabs;
-                                        let is_active = move || {
-                                            !home_open.get()
-                                                && wb.with(|w| {
-                                                    w.active_tab().map(|t| t.id) == Some(tab_id)
+                                    move || {
+                                        view().window_drag(false).flex_shrink(0.0).child(
+                                            button()
+                                                .test_id("titlebar-tab-strip-scroll-left")
+                                                .accessibility_label("Scroll Open Tabs Left")
+                                                .tooltip(bar_tooltip("Scroll Tabs Left"))
+                                                .cursor(Cursor::Pointer)
+                                                .on_press(move || scroll_tabs_by_dir(-1))
+                                                .w(px(20.0))
+                                                .h(px(24.0))
+                                                .rounded(px(5.0))
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| s.bg(move || theme().accent))
+                                                .active(|s| s.opacity(0.82))
+                                                .focus_visible(|s| {
+                                                    s.outline(px(2.0))
+                                                        .outline_color(move || theme().ring)
                                                 })
-                                        };
-                                        let pill = view()
-                                            .window_drag(false)
-                                            .h(move || {
-                                                px(metrics
-                                                    .tab_height
-                                                    .max(f32::from(tab_icon_size_px.get()) + 8.0))
-                                            })
-                                            .flex_row()
-                                            .items_center()
-                                            .overflow_hidden()
-                                            .rounded(move || {
-                                                if wb.with(|w| {
-                                                    w.tab_style == TabVisualStyle::Pill
-                                                }) {
-                                                    theme().radius * 0.85
-                                                } else {
-                                                    px(4.0)
-                                                }
-                                            })
-                                            .border_curve(nsh_core::element::BorderCurve::Continuous)
-                                            .bg(move || {
-                                                if is_active() {
-                                                    theme().background
-                                                } else {
-                                                    theme()
-                                                        .color("tab-bar")
-                                                        .unwrap_or_else(|| theme().sidebar)
-                                                }
-                                            })
-                                            .border_1()
-                                            .border_color(move || {
-                                                if let Some(c) = tab_sig.get().tab_color {
-                                                    tab_context_menu::stack_color_hsla(c).into()
-                                                } else if is_active() {
-                                                    theme().border
-                                                } else {
-                                                    AdaptiveColor::TRANSPARENT
-                                                }
-                                            })
-                                            .child(
-                                                button()
-                                                    .accessibility_label(move || {
-                                                        Some(SharedString::from(tab_sig.with(
-                                                            |t| format!("Switch to tab {}", t.title),
-                                                        )))
-                                                    })
-                                                    .selected(is_active)
-                                                    .cursor(Cursor::Pointer)
-                                                    .on_press(move || {
-                                                        home_open.set(false);
-                                                        hex_mode.set(false);
-                                                        activate_tab_in_context(&cx_click, tab_id);
-                                                    })
-                                                    .h(move || {
-                                                        px(metrics.tab_height.max(
-                                                            f32::from(tab_icon_size_px.get()) + 8.0,
-                                                        ))
-                                                    })
-                                                    .pl(px(8.0))
-                                                    .pr(px(6.0))
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .hover(|s| s.bg(move || theme().accent))
-                                                    .active(|s| s.opacity(0.84))
-                                                    .focus_visible(|s| {
-                                                        s.outline(px(2.0))
-                                                            .outline_color(move || theme().ring)
-                                                    })
-                                                    .child(when(
-                                                        move || tab_sig.get().tab_color.is_some(),
-                                                        move || {
-                                                            view()
-                                                                .w(px(7.0))
-                                                                .h(px(7.0))
-                                                                .rounded(px(3.5))
-                                                                .flex_shrink(0.0)
-                                                                .bg(move || {
-                                                                    tab_sig
-                                                                        .get()
-                                                                        .tab_color
-                                                                        .map_or_else(
-                                                                            || theme().primary,
-                                                                            |c| {
-                                                                                tab_context_menu::stack_color_hsla(c).into()
-                                                                            },
-                                                                        )
-                                                                })
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        view()
-                                                            .test_id("tab-filetype-icon")
-                                                            .flex_shrink(0.0)
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(dynamic(move || {
-                                                                let kind = tab_file_type_icon(
-                                                                    &tab_sig.get(),
-                                                                );
-                                                                file_type_icon_view(
-                                                                    kind,
-                                                                    move || {
-                                                                        f32::from(
-                                                                            tab_icon_size_px.get(),
-                                                                        )
-                                                                    },
-                                                                )
-                                                                .into_element()
-                                                            })),
-                                                    )
-                                                    .child(when(
-                                                        move || tab_sig.get().pinned,
-                                                        move || icon_view(Icon::Pin, 14.5),
-                                                    ))
-                                                    .child(when(
-                                                        move || tab_sig.get().dirty,
-                                                        move || {
-                                                            view()
-                                                                .test_id("tab-dirty-dot")
-                                                                .w(px(6.0))
-                                                                .h(px(6.0))
-                                                                .rounded_full()
-                                                                .flex_shrink(0.0)
-                                                                .bg(move || theme().primary)
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        text(move || tab_sig.get().title)
-                                                            .text_size(px(13.0))
-                                                            .max_w(px(220.0))
-                                                            .min_w(px(0.0))
-                                                            .truncate()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .style_when(is_active, |s| {
-                                                                s.font_weight(FontWeight::SEMIBOLD)
-                                                            })
-                                                            .text_color(move || {
-                                                                if is_active() {
-                                                                    theme().foreground
-                                                                } else {
-                                                                    theme().muted_foreground
-                                                                }
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(when(
-                                                move || !tab_sig.get().pinned,
-                                                move || {
-                                                    view().mr(px(4.0)).child(close_x_button(
-                                                        format!(
-                                                            "Close {}",
-                                                            tab_sig.get_untracked().title
-                                                        ),
-                                                        20.0,
-                                                        12.5,
-                                                        4.0,
-                                                        move || {
-                                                            close_preview_tab(tab_id);
-                                                            cx_close.wb.update(|w| {
-                                                                w.close_tab(tab_id);
-                                                            });
-                                                            sync_active_tab_into_signals(&cx_close);
-                                                        },
-                                                    ))
-                                                },
-                                            ));
-
-                                        tab_context_menu::attach_file_tab_context_menu(
-                                            wb,
-                                            tab_id,
-                                            pill,
-                                            handle_file_tab_menu_action,
+                                                .child(icon_view_tinted(
+                                                    Icon::ChevronLeft,
+                                                    13.0,
+                                                    move || theme().muted_foreground,
+                                                )),
                                         )
                                     },
-                                )),
-                        )
+                                ))
+                                .child(
+                                    scroll()
+                                        .horizontal()
+                                        .element_ref(&tab_strip_scroll_ref)
+                                        .scrollbar(false)
+                                        .smooth_wheel(move || smooth_scrolling.get())
+                                        .fading_edge_length(move || {
+                                            nsh_core::FadingEdge::both(px(18.0))
+                                        })
+                                        .test_id("titlebar-tab-strip")
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .h_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .on_layout(move |b: &Bounds<Points>| {
+                                            let vw = b.size.width.0;
+                                            if vw.is_finite()
+                                                && (vw - tab_strip_viewport_w.get_untracked()).abs()
+                                                    > 0.5
+                                            {
+                                                tab_strip_viewport_w.set(vw);
+                                                let max_x = (tab_strip_content_w.get_untracked()
+                                                    - vw)
+                                                    .max(0.0);
+                                                if tab_strip_scroll_x.get_untracked() > max_x {
+                                                    tab_strip_scroll_x.set(max_x);
+                                                }
+                                            }
+                                        })
+                                        .on_scroll(move |e: &ScrollEvent| {
+                                            let sx = e.offset.x.0.max(0.0);
+                                            if (sx - tab_strip_scroll_x.get_untracked()).abs() > 0.5
+                                            {
+                                                tab_strip_scroll_x.set(sx);
+                                            }
+                                            let vw = e.size.width.0;
+                                            if vw.is_finite()
+                                                && vw > 0.0
+                                                && (vw - tab_strip_viewport_w.get_untracked()).abs()
+                                                    > 0.5
+                                            {
+                                                tab_strip_viewport_w.set(vw);
+                                            }
+                                            let cw = e.content_size.width.0;
+                                            if cw.is_finite()
+                                                && cw > 0.0
+                                                && (cw - tab_strip_content_w.get_untracked()).abs()
+                                                    > 0.5
+                                            {
+                                                tab_strip_content_w.set(cw);
+                                            }
+                                        })
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .h_full()
+                                                .flex_shrink(0.0)
+                                                .on_layout(move |b: &Bounds<Points>| {
+                                                    let cw = b.size.width.0;
+                                                    if cw.is_finite()
+                                                        && (cw
+                                                            - tab_strip_content_w.get_untracked())
+                                                        .abs()
+                                                            > 0.5
+                                                    {
+                                                        tab_strip_content_w.set(cw);
+                                                        let max_x = (cw
+                                                            - tab_strip_viewport_w.get_untracked())
+                                                        .max(0.0);
+                                                        if tab_strip_scroll_x.get_untracked()
+                                                            > max_x
+                                                        {
+                                                            tab_strip_scroll_x.set(max_x);
+                                                        }
+                                                    }
+                                                })
+                                                .child(each(
+                                                    move || {
+                                                        wb.with(|w| {
+                                                            w.workspace_tabs(w.active_workspace)
+                                                                .into_iter()
+                                                                .cloned()
+                                                                .collect::<Vec<_>>()
+                                                        })
+                                                    },
+                                                    |t| t.id,
+                                                    move |tab_sig, _idx| {
+                                                        let tab_id = tab_sig.get_untracked().id;
+                                                        let cx_click = cx_for_tabs;
+                                                        let cx_close = cx_for_tabs;
+                                                        let layouts_pill =
+                                                            Rc::clone(&tab_strip_layouts_for_tabs);
+                                                        let is_active = move || {
+                                                            !home_open.get()
+                                                                && wb.with(|w| {
+                                                                    w.active_tab().map(|t| t.id)
+                                                                        == Some(tab_id)
+                                                                })
+                                                        };
+                                                        let pill = view()
+                                                            .window_drag(false)
+                                                            .flex_shrink(0.0)
+                                                            .h(move || {
+                                                                px(metrics.tab_height.max(
+                                                                    f32::from(
+                                                                        tab_icon_size_px.get(),
+                                                                    ) + 8.0,
+                                                                ))
+                                                            })
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .overflow_hidden()
+                                                            .rounded(move || {
+                                                                if wb.with(|w| {
+                                                                    w.tab_style
+                                                                        == TabVisualStyle::Pill
+                                                                }) {
+                                                                    theme().radius * 0.85
+                                                                } else {
+                                                                    px(4.0)
+                                                                }
+                                                            })
+                                                            .border_curve(
+                                                                nsh_core::element::BorderCurve::Continuous,
+                                                            )
+                                                            .bg(move || {
+                                                                if is_active() {
+                                                                    theme().background
+                                                                } else {
+                                                                    theme()
+                                                                        .color("tab-bar")
+                                                                        .unwrap_or_else(|| {
+                                                                            theme().sidebar
+                                                                        })
+                                                                }
+                                                            })
+                                                            .border_1()
+                                                            .border_color(move || {
+                                                                if let Some(c) =
+                                                                    tab_sig.get().tab_color
+                                                                {
+                                                                    tab_context_menu::stack_color_hsla(
+                                                                        c,
+                                                                    )
+                                                                    .into()
+                                                                } else if is_active() {
+                                                                    theme().border
+                                                                } else {
+                                                                    AdaptiveColor::TRANSPARENT
+                                                                }
+                                                            })
+                                                            .child(
+                                                                button()
+                                                                    .accessibility_label(move || {
+                                                                        Some(SharedString::from(
+                                                                            tab_sig.with(|t| {
+                                                                                format!(
+                                                                                    "Switch to tab {}",
+                                                                                    t.title
+                                                                                )
+                                                                            }),
+                                                                        ))
+                                                                    })
+                                                                    .selected(is_active)
+                                                                    .cursor(Cursor::Pointer)
+                                                                    .on_press(move || {
+                                                                        home_open.set(false);
+                                                                        hex_mode.set(false);
+                                                                        activate_tab_in_context(
+                                                                            &cx_click, tab_id,
+                                                                        );
+                                                                    })
+                                                                    .h(move || {
+                                                                        px(metrics.tab_height.max(
+                                                                            f32::from(
+                                                                                tab_icon_size_px
+                                                                                    .get(),
+                                                                            ) + 8.0,
+                                                                        ))
+                                                                    })
+                                                                    .pl(px(8.0))
+                                                                    .pr(px(6.0))
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .hover(|s| {
+                                                                        s.bg(move || theme().accent)
+                                                                    })
+                                                                    .active(|s| s.opacity(0.84))
+                                                                    .focus_visible(|s| {
+                                                                        s.outline(px(2.0))
+                                                                            .outline_color(move || {
+                                                                                theme().ring
+                                                                            })
+                                                                    })
+                                                                    .child(when(
+                                                                        move || {
+                                                                            tab_sig
+                                                                                .get()
+                                                                                .tab_color
+                                                                                .is_some()
+                                                                        },
+                                                                        move || {
+                                                                            view()
+                                                                                .w(px(7.0))
+                                                                                .h(px(7.0))
+                                                                                .rounded(px(3.5))
+                                                                                .flex_shrink(0.0)
+                                                                                .bg(move || {
+                                                                                    tab_sig
+                                                                                        .get()
+                                                                                        .tab_color
+                                                                                        .map_or_else(
+                                                                                            || {
+                                                                                                theme()
+                                                                                                    .primary
+                                                                                            },
+                                                                                            |c| {
+                                                                                                tab_context_menu::stack_color_hsla(c).into()
+                                                                                            },
+                                                                                        )
+                                                                                })
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        view()
+                                                                            .test_id(
+                                                                                "tab-filetype-icon",
+                                                                            )
+                                                                            .flex_shrink(0.0)
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .child(dynamic(
+                                                                                move || {
+                                                                                    let kind = tab_file_type_icon(
+                                                                                        &tab_sig.get(),
+                                                                                    );
+                                                                                    file_type_icon_view(
+                                                                                        kind,
+                                                                                        move || {
+                                                                                            f32::from(
+                                                                                                tab_icon_size_px
+                                                                                                    .get(),
+                                                                                            )
+                                                                                        },
+                                                                                    )
+                                                                                    .into_element()
+                                                                                },
+                                                                            )),
+                                                                    )
+                                                                    .child(when(
+                                                                        move || {
+                                                                            tab_sig.get().pinned
+                                                                        },
+                                                                        move || {
+                                                                            icon_view(
+                                                                                Icon::Pin,
+                                                                                14.5,
+                                                                            )
+                                                                        },
+                                                                    ))
+                                                                    .child(when(
+                                                                        move || tab_sig.get().dirty,
+                                                                        move || {
+                                                                            view()
+                                                                                .test_id(
+                                                                                    "tab-dirty-dot",
+                                                                                )
+                                                                                .w(px(6.0))
+                                                                                .h(px(6.0))
+                                                                                .rounded_full()
+                                                                                .flex_shrink(0.0)
+                                                                                .bg(move || {
+                                                                                    theme().primary
+                                                                                })
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        text(move || {
+                                                                            tab_sig.get().title
+                                                                        })
+                                                                        .text_size(px(13.0))
+                                                                        .max_w(px(220.0))
+                                                                        .min_w(px(0.0))
+                                                                        .truncate()
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .style_when(is_active, |s| {
+                                                                            s.font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                        })
+                                                                        .text_color(move || {
+                                                                            if is_active() {
+                                                                                theme().foreground
+                                                                            } else {
+                                                                                theme()
+                                                                                    .muted_foreground
+                                                                            }
+                                                                        }),
+                                                                    ),
+                                                            )
+                                                            .child(when(
+                                                                move || !tab_sig.get().pinned,
+                                                                move || {
+                                                                    view().mr(px(4.0)).child(
+                                                                        close_x_button(
+                                                                            format!(
+                                                                                "Close {}",
+                                                                                tab_sig
+                                                                                    .get_untracked()
+                                                                                    .title
+                                                                            ),
+                                                                            20.0,
+                                                                            12.5,
+                                                                            4.0,
+                                                                            move || {
+                                                                                close_preview_tab(
+                                                                                    tab_id,
+                                                                                );
+                                                                                cx_close.wb.update(
+                                                                                    |w| {
+                                                                                        w.close_tab(
+                                                                                            tab_id,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                                sync_active_tab_into_signals(
+                                                                                    &cx_close,
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                },
+                                                            ));
+
+                                                        view()
+                                                            .flex_shrink(0.0)
+                                                            .on_layout(move |b: &Bounds<Points>| {
+                                                                layouts_pill.borrow_mut().insert(
+                                                                    tab_id,
+                                                                    (b.origin.x.0, b.size.width.0),
+                                                                );
+                                                            })
+                                                            .child(
+                                                                tab_context_menu::attach_file_tab_context_menu(
+                                                                    wb,
+                                                                    tab_id,
+                                                                    pill,
+                                                                    handle_file_tab_menu_action,
+                                                                ),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(when(
+                                    move || {
+                                        compute_tab_strip_overflow(
+                                            tab_strip_scroll_x.get(),
+                                            tab_strip_viewport_w.get(),
+                                            tab_strip_content_w.get(),
+                                        )
+                                        .1
+                                    },
+                                    move || {
+                                        view().window_drag(false).flex_shrink(0.0).child(
+                                            button()
+                                                .test_id("titlebar-tab-strip-scroll-right")
+                                                .accessibility_label("Scroll Open Tabs Right")
+                                                .tooltip(bar_tooltip("Scroll Tabs Right"))
+                                                .cursor(Cursor::Pointer)
+                                                .on_press(move || scroll_tabs_by_dir(1))
+                                                .w(px(20.0))
+                                                .h(px(24.0))
+                                                .rounded(px(5.0))
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| s.bg(move || theme().accent))
+                                                .active(|s| s.opacity(0.82))
+                                                .focus_visible(|s| {
+                                                    s.outline(px(2.0))
+                                                        .outline_color(move || theme().ring)
+                                                })
+                                                .child(icon_view_tinted(
+                                                    Icon::ChevronRight,
+                                                    13.0,
+                                                    move || theme().muted_foreground,
+                                                )),
+                                        )
+                                    },
+                                ))
+                        })
                         // `+` Quick New Buffer Note button
                         .child(
                             view().window_drag(false).flex_shrink(0.0).child(
@@ -10531,79 +10856,104 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 .map_or_else(|| "Stack".to_owned(), |s| format!("Stack: {}", s.name))
                         })
                     }))
-                    .child(each(
-                        move || {
-                            wb.with(|w| {
-                                let Some(sid) = w.active_tab().and_then(|t| t.stack_id) else {
-                                    return Vec::new();
-                                };
-                                w.tabs
-                                    .iter()
-                                    .filter(|t| t.stack_id == Some(sid))
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            })
-                        },
-                        |t| t.id,
-                        move |sub_sig, _idx| {
-                            let tid = sub_sig.get_untracked().id;
-                            let cx_c = cx_sub;
-                            let sub_active =
-                                move || wb.with(|w| w.active_tab().map(|t| t.id) == Some(tid));
-                            let sub_btn = button()
-                                .accessibility_label(move || {
-                                    Some(SharedString::from(sub_sig.with(|t| {
-                                        format!("Switch to stacked tab {}", t.title)
-                                    })))
-                                })
-                                .selected(sub_active)
-                                .cursor(Cursor::Pointer)
-                                .on_press(move || {
-                                    home_open.set(false);
-                                    activate_tab_in_context(&cx_c, tid);
-                                })
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(move || {
-                                    if sub_active() {
-                                        theme().accent
-                                    } else {
-                                        theme().sidebar
-                                    }
-                                })
-                                .hover(|s| s.bg(move || theme().accent))
-                                .active(|s| s.opacity(0.84))
-                                .focus_visible(|s| {
-                                    s.outline(px(2.0)).outline_color(move || theme().ring)
-                                })
-                                .child(
-                                    text(move || sub_sig.get().title)
-                                        .text_xs()
-                                        .max_w(px(200.0))
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .style_when(sub_active, |s| {
-                                            s.font_weight(FontWeight::SEMIBOLD)
-                                        })
-                                        .text_color(move || {
-                                            if sub_active() {
-                                                theme().foreground
-                                            } else {
-                                                theme().muted_foreground
-                                            }
-                                        }),
-                                );
-                            tab_context_menu::attach_file_tab_context_menu(
-                                wb,
-                                tid,
-                                sub_btn,
-                                handle_file_tab_menu_action,
-                            )
-                        },
-                    ))
-                    .child(view().flex_1())
+                    .child(
+                        scroll()
+                            .horizontal()
+                            .scrollbar(false)
+                            .smooth_wheel(move || smooth_scrolling.get())
+                            .fading_edge_length(move || nsh_core::FadingEdge::both(px(14.0)))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .h_full()
+                                    .flex_shrink(0.0)
+                                    .child(each(
+                                        move || {
+                                            wb.with(|w| {
+                                                let Some(sid) =
+                                                    w.active_tab().and_then(|t| t.stack_id)
+                                                else {
+                                                    return Vec::new();
+                                                };
+                                                w.tabs
+                                                    .iter()
+                                                    .filter(|t| t.stack_id == Some(sid))
+                                                    .cloned()
+                                                    .collect::<Vec<_>>()
+                                            })
+                                        },
+                                        |t| t.id,
+                                        move |sub_sig, _idx| {
+                                            let tid = sub_sig.get_untracked().id;
+                                            let cx_c = cx_sub;
+                                            let sub_active = move || {
+                                                wb.with(|w| w.active_tab().map(|t| t.id) == Some(tid))
+                                            };
+                                            let sub_btn = button()
+                                                .accessibility_label(move || {
+                                                    Some(SharedString::from(sub_sig.with(|t| {
+                                                        format!("Switch to stacked tab {}", t.title)
+                                                    })))
+                                                })
+                                                .selected(sub_active)
+                                                .cursor(Cursor::Pointer)
+                                                .on_press(move || {
+                                                    home_open.set(false);
+                                                    activate_tab_in_context(&cx_c, tid);
+                                                })
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(move || {
+                                                    if sub_active() {
+                                                        theme().accent
+                                                    } else {
+                                                        theme().sidebar
+                                                    }
+                                                })
+                                                .hover(|s| s.bg(move || theme().accent))
+                                                .active(|s| s.opacity(0.84))
+                                                .focus_visible(|s| {
+                                                    s.outline(px(2.0))
+                                                        .outline_color(move || theme().ring)
+                                                })
+                                                .child(
+                                                    text(move || sub_sig.get().title)
+                                                        .text_xs()
+                                                        .max_w(px(200.0))
+                                                        .min_w(px(0.0))
+                                                        .truncate()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .style_when(sub_active, |s| {
+                                                            s.font_weight(FontWeight::SEMIBOLD)
+                                                        })
+                                                        .text_color(move || {
+                                                            if sub_active() {
+                                                                theme().foreground
+                                                            } else {
+                                                                theme().muted_foreground
+                                                            }
+                                                        }),
+                                                );
+                                            view().flex_shrink(0.0).child(
+                                                tab_context_menu::attach_file_tab_context_menu(
+                                                    wb,
+                                                    tid,
+                                                    sub_btn,
+                                                    handle_file_tab_menu_action,
+                                                ),
+                                            )
+                                        },
+                                    )),
+                            ),
+                    )
                     .child(
                         text("Two-Level Stack")
                             .text_xs()
@@ -11350,6 +11700,58 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 editor_ref;
                                                                             let ed_for_def =
                                                                                 editor_ref;
+                                                                            let mounted_tid =
+                                                                                tid_sig
+                                                                                    .get_untracked();
+                                                                            if let Some(saved) =
+                                                                                tab_view_states
+                                                                                    .with(|map| {
+                                                                                        map.get(&mounted_tid)
+                                                                                            .cloned()
+                                                                                    })
+                                                                                && (!saved
+                                                                                    .folds
+                                                                                    .is_empty()
+                                                                                    || saved.top_line
+                                                                                        > 0)
+                                                                            {
+                                                                                let ed_for_restore =
+                                                                                    editor_ref;
+                                                                                nsh_core::element::after_render(
+                                                                                    move || {
+                                                                                        if active_tab_id
+                                                                                            .get_untracked()
+                                                                                            == Some(
+                                                                                                mounted_tid,
+                                                                                            )
+                                                                                            && let Some(
+                                                                                                api,
+                                                                                            ) = ed_for_restore
+                                                                                                .api::<EditorApi>()
+                                                                                        {
+                                                                                            if !saved
+                                                                                                .folds
+                                                                                                .is_empty()
+                                                                                            {
+                                                                                                api.set_folds(
+                                                                                                    saved.folds,
+                                                                                                );
+                                                                                            }
+                                                                                            if saved.top_line
+                                                                                                > 0
+                                                                                                && !smooth_scroll
+                                                                                                    .with_untracked(
+                                                                                                        |s| s.animating,
+                                                                                                    )
+                                                                                            {
+                                                                                                api.reveal_line_at_top(
+                                                                                                    saved.top_line,
+                                                                                                );
+                                                                                            }
+                                                                                        }
+                                                                                    },
+                                                                                );
+                                                                            }
                                                                             effect(move || {
                                                                                 let _tid =
                                                                                     tid_sig.get();
@@ -11558,7 +11960,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 })
                                                                                             });
                                                                                             if word_match_summary.get_untracked() != summary {
-                                                                                                word_match_summary.set(summary);
+                                                                                                untracked(|| {
+                                                                                                    word_match_summary.set(summary);
+                                                                                                });
                                                                                             }
                                                                                             decs.extend(word_decs);
                                                                                         }
@@ -11690,6 +12094,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         if editor_top_line.get_untracked() != next_top {
                                                                                             editor_top_line.set(next_top);
                                                                                         }
+                                                                                        if let Some(tid) = active_tab_id.get_untracked() {
+                                                                                            tab_view_states.with(|map| {
+                                                                                                map.entry(tid).or_default().top_line = next_top;
+                                                                                            });
+                                                                                        }
                                                                                         cursor_rig.reset();
                                                                                         // Let NSH Windows' native GPU-paced smooth wheel glide (`wheel_step`)
                                                                                         // drive wheel/touchpad scrolling with ZERO rewind-and-ease latency and
@@ -11707,6 +12116,83 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                         }
                                                                                     },
                                                                                 )
+                                                                                .on_fold_change(
+                                                                                    move |folds: &Vec<EditorFoldRange>| {
+                                                                                        if let Some(tid) = active_tab_id.get_untracked() {
+                                                                                            tab_view_states.with(|map| {
+                                                                                                map.entry(tid).or_default().folds = folds.clone();
+                                                                                            });
+                                                                                        }
+                                                                                    },
+                                                                                )
+                                                                                .on_paste(move |ev: &PasteEvent| {
+                                                                                    if ev.files.is_empty() {
+                                                                                        return;
+                                                                                    }
+                                                                                    let lang_now = active_lang.get_untracked();
+                                                                                    let active_title = wb.with_untracked(|w| {
+                                                                                        w.active_tab().map_or_else(String::new, |t| t.title.clone())
+                                                                                    });
+                                                                                    let is_typst = is_typst_document(lang_now.as_str(), &active_title);
+                                                                                    let is_md = !is_typst && is_markdown_language(lang_now.as_str());
+                                                                                    if !is_typst && !is_md {
+                                                                                        return;
+                                                                                    }
+                                                                                    let Some((bytes, ext)) = ev.files.iter().find_map(|f| {
+                                                                                        if f.data.is_empty() {
+                                                                                            return None;
+                                                                                        }
+                                                                                        pasted_image_extension(&f.mime, &f.name)
+                                                                                            .map(|ext| (f.data.clone(), ext))
+                                                                                    }) else {
+                                                                                        return;
+                                                                                    };
+                                                                                    let on_paste_dir = services
+                                                                                        .with(|s| s.user_settings.typst_on_paste_dir.clone());
+                                                                                    let workspace_root =
+                                                                                        services.with(|s| s.workspace_root.clone());
+                                                                                    let doc_path = wb.with_untracked(|w| {
+                                                                                        w.active_tab().and_then(|t| match &t.kind {
+                                                                                            TabKind::File { path: Some(p) } => {
+                                                                                                Some(PathBuf::from(p))
+                                                                                            }
+                                                                                            _ => None,
+                                                                                        })
+                                                                                    });
+                                                                                    let doc_dir = doc_path
+                                                                                        .as_deref()
+                                                                                        .and_then(std::path::Path::parent)
+                                                                                        .map_or_else(|| workspace_root.clone(), PathBuf::from);
+                                                                                    match save_clipboard_image_to_assets(
+                                                                                        &workspace_root,
+                                                                                        doc_path.as_deref().and_then(std::path::Path::parent),
+                                                                                        &on_paste_dir,
+                                                                                        &bytes,
+                                                                                        ext,
+                                                                                    ) {
+                                                                                        Ok((saved_path, rel)) => {
+                                                                                            let snippet = if is_md {
+                                                                                                let rel_posix = rel.replace('\\', "/");
+                                                                                                format!("![image]({rel_posix})")
+                                                                                            } else {
+                                                                                                format_typst_dropped_asset(
+                                                                                                    &saved_path,
+                                                                                                    &doc_dir,
+                                                                                                    false,
+                                                                                                )
+                                                                                            };
+                                                                                            insert_snippet_at_caret(
+                                                                                                snippet,
+                                                                                                "Pasted image from clipboard",
+                                                                                            );
+                                                                                        }
+                                                                                        Err(err) => {
+                                                                                            toast_status.set(SharedString::from(format!(
+                                                                                                "Clipboard image save failed: {err}"
+                                                                                            )));
+                                                                                        }
+                                                                                    }
+                                                                                })
                                                                                 .on_hover(move |ev: &EditorHoverEvent| {
                                                                                     trigger_typst_hover_at(
                                                                                         ev.position.line,
@@ -12752,6 +13238,62 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                     "Toggled Markdown task",
                                                                                 ),
                                                                             );
+                                                                        }
+                                                                    },
+                                                                    move |fence_line, new_alias| {
+                                                                        let target_id = preview_area
+                                                                            .with_untracked(|p| {
+                                                                                p.active_source_id
+                                                                            });
+                                                                        if target_id
+                                                                            == active_tab_id
+                                                                                .get_untracked()
+                                                                        {
+                                                                            let current =
+                                                                                buffer_text
+                                                                                    .get_untracked();
+                                                                            let updated = set_markdown_code_block_language(
+                                                                                &current,
+                                                                                fence_line,
+                                                                                &new_alias,
+                                                                            );
+                                                                            if updated != current {
+                                                                                apply_buffer_edit(
+                                                                                    updated,
+                                                                                    "Updated Markdown code block language",
+                                                                                );
+                                                                            }
+                                                                        } else if let Some(tid) =
+                                                                            target_id
+                                                                        {
+                                                                            let mut changed = false;
+                                                                            wb.update(|w| {
+                                                                                if let Some(tab) = w
+                                                                                    .tabs
+                                                                                    .iter_mut()
+                                                                                    .find(|t| {
+                                                                                        t.id == tid
+                                                                                    })
+                                                                                {
+                                                                                    let updated = set_markdown_code_block_language(
+                                                                                        &tab.content,
+                                                                                        fence_line,
+                                                                                        &new_alias,
+                                                                                    );
+                                                                                    if updated != tab.content {
+                                                                                        tab.content = updated;
+                                                                                        tab.dirty = true;
+                                                                                        changed = true;
+                                                                                    }
+                                                                                }
+                                                                            });
+                                                                            if changed {
+                                                                                toast_status.set(
+                                                                                    SharedString::from(
+                                                                                        "Updated Markdown code block language",
+                                                                                    ),
+                                                                                );
+                                                                            }
                                                                         }
                                                                     },
                                                                 )
@@ -15772,8 +16314,10 @@ fn build_math_conceal_decoration(
     match span.style {
         MathSpanStyle::BigOperator => {
             // Tall stately n-ary operator (`∫`, `∑`, `∏`): NSH expands only this row's line height
-            // in proportion so upper and lower limits have generous collision-free headroom.
+            // in proportion so upper and lower limits have generous collision-free headroom, and
+            // `font_weight` lets the editor measure the medium-weight operator advance accurately.
             dec.font_size = Some(compensated_pt(1.48));
+            dec.font_weight = Some(FontWeight::MEDIUM);
             style_ref = style_ref.translate_y(px(base_pt * 0.03));
         }
         MathSpanStyle::Differential => {
@@ -16838,6 +17382,11 @@ mod tests {
             .iter()
             .find(|d| d.range.start.line == 0 && d.label.as_deref() == Some("∫"))
             .expect("scaled integral");
+        assert_eq!(
+            int_dec.font_weight,
+            Some(FontWeight::MEDIUM),
+            "big math operators should carry explicit FontWeight::MEDIUM measurement"
+        );
         assert!(
             (scaled_int.font_size.map_or(0.0, |p| p.0) * 1.25
                 - int_dec.font_size.map_or(0.0, |p| p.0))
@@ -16845,5 +17394,21 @@ mod tests {
                 < 0.05,
             "ui_font_scale must be compensated so NSH font_scale() doesn't double-scale"
         );
+    }
+
+    #[test]
+    fn pasted_image_extension_detects_mime_and_filename_fallbacks() {
+        assert_eq!(pasted_image_extension("image/png", "clip"), Some("png"));
+        assert_eq!(pasted_image_extension("image/jpeg", "clip"), Some("jpg"));
+        assert_eq!(pasted_image_extension("image/webp", "clip"), Some("webp"));
+        assert_eq!(
+            pasted_image_extension("image/svg+xml", "diagram.svg"),
+            Some("svg")
+        );
+        assert_eq!(
+            pasted_image_extension("application/octet-stream", "diagram.PNG"),
+            Some("png")
+        );
+        assert_eq!(pasted_image_extension("text/plain", "notes.txt"), None);
     }
 }

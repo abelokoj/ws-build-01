@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ecclesia_typst::LspCompletionItem;
-use nsh_base::editor::{EditorCompletionItem, EditorCompletionKind};
+use nsh_base::editor::{
+    EditorCompletionItem, EditorCompletionKind, EditorEdit, EditorPosition, EditorRange,
+};
 use nsh_core::element::SharedString;
 
 /// Default time-to-live for cached client-side LSP completion entries.
@@ -330,7 +332,9 @@ pub fn row_to_editor_item(row: RankedCompletionRow) -> EditorCompletionItem {
 /// Converts an [`LspCompletionItem`] into an NSH [`EditorCompletionItem`].
 ///
 /// Items flagged with `is_snippet` are given [`EditorCompletionKind::Snippet`]
-/// so NSH expands snippet tab stops on acceptance.
+/// so NSH expands snippet tab stops on acceptance. Any server-supplied
+/// `additional_text_edits` (such as auto-imports) are forwarded directly so NSH
+/// applies them atomically with the completion in a single undo step.
 #[must_use]
 pub fn lsp_item_to_editor_item(lsp_item: &LspCompletionItem) -> EditorCompletionItem {
     let mut ci = EditorCompletionItem::new(shared_from_str(&lsp_item.label));
@@ -343,6 +347,23 @@ pub fn lsp_item_to_editor_item(lsp_item: &LspCompletionItem) -> EditorCompletion
     ci.documentation = lsp_item.documentation.as_deref().map(shared_from_str);
     if !lsp_item.insert_text.is_empty() && lsp_item.insert_text != lsp_item.label {
         ci.insert_text = Some(shared_from_str(&lsp_item.insert_text));
+    }
+    if !lsp_item.additional_text_edits.is_empty() {
+        ci.additional_text_edits = Some(
+            lsp_item
+                .additional_text_edits
+                .iter()
+                .map(|edit| {
+                    EditorEdit::new(
+                        EditorRange::new(
+                            EditorPosition::new(edit.start_line, edit.start_col),
+                            EditorPosition::new(edit.end_line, edit.end_col),
+                        ),
+                        shared_from_str(&edit.new_text),
+                    )
+                })
+                .collect(),
+        );
     }
     ci
 }
@@ -774,5 +795,36 @@ mod tests {
 
         // Zero cap always returns empty.
         assert!(merge_ranked_and_lsp_items(Vec::new(), &lsp_items, "foob", 0).is_empty());
+    }
+
+    #[test]
+    fn lsp_item_to_editor_item_preserves_additional_text_edits() {
+        let plain = make_lsp_item("heading", "Function");
+        let plain_editor = lsp_item_to_editor_item(&plain);
+        assert!(plain_editor.additional_text_edits.is_none());
+
+        let mut with_import = make_lsp_item("cetz_canvas", "Function");
+        with_import
+            .additional_text_edits
+            .push(ecclesia_typst::LspTextEdit {
+                start_line: 0,
+                start_col: 0,
+                end_line: 0,
+                end_col: 0,
+                new_text: "#import \"@preview/cetz:0.3.4\": canvas\n".to_owned(),
+            });
+        let editor_item = lsp_item_to_editor_item(&with_import);
+        let edits = editor_item
+            .additional_text_edits
+            .expect("additional_text_edits should be forwarded");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(
+            edits[0].range,
+            EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 0))
+        );
+        assert_eq!(
+            edits[0].text.as_str(),
+            "#import \"@preview/cetz:0.3.4\": canvas\n"
+        );
     }
 }

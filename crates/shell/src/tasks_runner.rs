@@ -783,6 +783,7 @@ pub(crate) fn tasks_modal_view(
                                 .placeholder("Filter tasks by name, command, or source...")
                                 .placeholder_color(|| color(theme().muted_foreground))
                                 .caret_color(|| color(theme().primary))
+                                .auto_correct(false)
                                 .auto_focus(true)
                                 .flex_1()
                                 .h(px(36.0))
