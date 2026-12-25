@@ -11,7 +11,9 @@ use ecclesia_shell::{ShellLaunchConfig, root_shell_with_config};
 use ecclesia_ui::app_icons::{
     AppIconStyle, register_os_app_icon_applier, set_active_app_icon_quiet,
 };
-use ecclesia_ui::privacy::{register_os_privacy_applier, set_privacy_shield_quiet};
+use ecclesia_ui::privacy::{
+    is_privacy_shield_active, register_os_privacy_applier, set_privacy_shield_quiet,
+};
 use ecclesia_ui::theme::{Density, ThemeChoice, apply as apply_theme, tokens_for};
 use ecclesia_ui::ui_scale::{
     DEFAULT_UI_FONT_SIZE_PX, DEFAULT_UI_ZOOM_PCT, apply_os_ui_scale, clamp_ui_font_size_px,
@@ -238,13 +240,22 @@ pub fn App() -> impl IntoElement {
             attrs.title_bar = Some(bar);
             current_window().set(attrs);
             // Stamp the active embedded RT_GROUP_ICON (1..=12, #01 default) and Privacy Shield
-            // display affinity onto the OS window immediately and on the first painted frame.
+            // display affinity onto visible OS windows once the first painted frame shows them.
             app_icon::apply_process_window_icons();
-            let _ = privacy_shield::refresh_process_windows();
+            if is_privacy_shield_active() {
+                let _ = privacy_shield::refresh_process_windows();
+            }
             spawn(async {
                 next_frame().await;
                 app_icon::apply_process_window_icons();
-                let _ = privacy_shield::refresh_process_windows();
+                if is_privacy_shield_active() {
+                    let _ = privacy_shield::refresh_process_windows();
+                }
+                next_frame().await;
+                app_icon::apply_process_window_icons();
+                if is_privacy_shield_active() {
+                    let _ = privacy_shield::refresh_process_windows();
+                }
             });
 
             view()

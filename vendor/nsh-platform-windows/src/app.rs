@@ -342,6 +342,19 @@ impl AppView {
         options: AppOptions,
         composed: bool,
     ) -> windows::core::Result<Rc<AppView>> {
+        AppView::make_with_cloak(parent, options, composed, false)
+    }
+
+    /// [`AppView::make`] with optional DWM cloaking of a hidden standalone
+    /// host window (`cloak_hidden`) before icon and material sync so Windows 11
+    /// DWM never composites a phantom frame for an unshown
+    /// `WS_EX_NOREDIRECTIONBITMAP` host HWND (Window Model v2).
+    fn make_with_cloak(
+        parent: Option<HWND>,
+        options: AppOptions,
+        composed: bool,
+        cloak_hidden: bool,
+    ) -> windows::core::Result<Rc<AppView>> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
         if options.notifications {
@@ -358,6 +371,9 @@ impl AppView {
         let composed = (composed || transparent) && parent.is_none();
         let hwnd = crate::window::create(&surface, &options.title, options.size, parent, composed)?;
         if parent.is_none() {
+            if cloak_hidden {
+                crate::window::set_cloaked(hwnd, true);
+            }
             crate::window::set_icon(hwnd, options.icon.as_deref());
             // The app's own windows ([`crate::app_window`]) show it too: the
             // visible window of a `mount(App)` or `<Window>` app is one.
@@ -876,7 +892,8 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         }
         _ => None,
     };
-    let view = match AppView::make(None, options.clone(), composed) {
+    let cloak_hidden_host = !launch.visible_at_launch();
+    let view = match AppView::make_with_cloak(None, options.clone(), composed, cloak_hidden_host) {
         Ok(view) => view,
         Err(err) => {
             fatal_error(&format!("Cannot open a window: {err}"));
@@ -1513,5 +1530,46 @@ mod tests {
         assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
         #[cfg(feature = "dev")]
         assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
+    }
+
+    #[test]
+    fn hidden_host_window_opens_cloaked_without_showing() {
+        use windows::Win32::{
+            Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute},
+            UI::WindowsAndMessaging::IsWindowVisible,
+        };
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let view = AppView::make_with_cloak(
+            None,
+            AppOptions {
+                size: (320, 240),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(view.hwnd());
+        // SAFETY: plain query on the test's own hidden host window.
+        assert!(!unsafe { IsWindowVisible(view.hwnd()) }.as_bool());
+        let mut cloaked = 0u32;
+        // SAFETY: queries DWM cloak state into a local `u32` on the test's own window.
+        unsafe {
+            DwmGetWindowAttribute(
+                view.hwnd(),
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .unwrap();
+        assert_eq!(cloaked & DWM_CLOAKED_APP, DWM_CLOAKED_APP);
     }
 }

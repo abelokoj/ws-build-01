@@ -693,7 +693,11 @@ mod win {
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, &raw mut win_pid);
         }
-        if win_pid == ctx.pid {
+        // Skip hidden internal windows (such as NSH's invisible Window Model v2 host HWND,
+        // `OleDdeWndClass`, and IME windows): sending `WM_SETICON` to a hidden
+        // `WS_EX_NOREDIRECTIONBITMAP` window on Windows 11 triggers DWM non-client frame painting.
+        // SAFETY: `hwnd` is a live top-level window enumerated by `EnumWindows`.
+        if win_pid == ctx.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
             apply_to_hwnd(hwnd, ctx.hinst, ctx.style);
         }
         1

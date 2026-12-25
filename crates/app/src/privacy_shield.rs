@@ -86,6 +86,7 @@ mod win {
         ) -> Bool;
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
         fn IsWindow(hwnd: Hwnd) -> Bool;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn SetWindowDisplayAffinity(hwnd: Hwnd, dw_affinity: u32) -> Bool;
         #[cfg(test)]
         fn GetWindowDisplayAffinity(hwnd: Hwnd, pdw_affinity: *mut u32) -> Bool;
@@ -143,8 +144,12 @@ mod win {
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, &raw mut window_pid);
         }
-        if window_pid == ctx.pid {
-            // SAFETY: `hwnd` belongs to the current process and was enumerated by `EnumWindows`.
+        // Only apply display affinity to visible top-level windows: hidden internal windows
+        // (such as NSH's invisible Window Model v2 host HWND, `OleDdeWndClass`, and IME windows)
+        // never appear in captures, and calling `SetWindowDisplayAffinity` on a hidden
+        // `WS_EX_NOREDIRECTIONBITMAP` window on Windows 11 can trigger a phantom DWM frame.
+        // SAFETY: `hwnd` belongs to the current process and was enumerated by `EnumWindows`.
+        if window_pid == ctx.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
             let ok = unsafe {
                 apply_to_hwnd(
                     hwnd,
