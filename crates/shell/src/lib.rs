@@ -5715,9 +5715,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         CommandId::OpenFileFromDisk => {
             toast_status.set(SharedString::from("Opening file dialog..."));
             spawn(async move {
-                if let Ok(Some(paths)) =
-                    pick_paths(nsh_core::file_dialog::OpenDialog::default()).await
-                {
+                if let Ok(paths) = file_dialog().open_files().await {
                     let mut opened_count = 0_usize;
                     for path in paths {
                         if open_local_path(path) {
@@ -5734,10 +5732,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         CommandId::OpenFolderFromDisk => {
             toast_status.set(SharedString::from("Opening folder dialog..."));
             spawn(async move {
-                if let Ok(Some(paths)) =
-                    pick_paths(nsh_core::file_dialog::OpenDialog::folders()).await
-                    && let Some(dir) = paths.into_iter().next()
-                {
+                if let Ok(Some(dir)) = file_dialog().open_folder().await {
                     open_folder_in_sidebar(dir);
                 }
             });
@@ -5752,11 +5747,11 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             let current_dir = services.with(|s| s.scratch_home_dir.clone());
             toast_status.set(SharedString::from("Select Scratch / Home directory..."));
             spawn(async move {
-                let dialog = nsh_core::file_dialog::OpenDialog::folders()
+                if let Ok(Some(chosen)) = file_dialog()
                     .title("Select Scratch / Home Directory")
-                    .directory(current_dir);
-                if let Ok(Some(paths)) = pick_paths(dialog).await
-                    && let Some(chosen) = paths.into_iter().next()
+                    .directory(current_dir)
+                    .open_folder()
+                    .await
                 {
                     let res = services.with_mut(|mut s| s.set_scratch_home_dir(chosen));
                     match res {
@@ -6652,10 +6647,12 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             toast_status.set(SharedString::from("Opening Save As dialog..."));
             spawn(async move {
                 let _ = std::fs::create_dir_all(&default_dir);
-                let dialog = nsh_core::file_dialog::SaveDialog::new()
+                if let Ok(Some(dest)) = file_dialog()
                     .file_name(default_name)
-                    .directory(default_dir);
-                if let Ok(Some(dest)) = pick_save_path(dialog).await {
+                    .directory(default_dir)
+                    .save_file()
+                    .await
+                {
                     match write_file_atomically(&dest, content.as_bytes()) {
                         Ok(()) => {
                             let new_title = dest

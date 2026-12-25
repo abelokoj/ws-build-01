@@ -1335,7 +1335,7 @@ pub(crate) fn render_markdown_code_block_card(
     code: &CodeBlock,
     memory: MarkdownCardMemory,
     on_change_code_language: impl Fn(usize, String) + Copy + 'static,
-) -> impl IntoElement {
+) -> AnyElement {
     let source_line = code.id.as_deref().and_then(|s| s.parse::<usize>().ok());
     let card_key = code
         .id
@@ -1651,6 +1651,7 @@ pub(crate) fn render_markdown_code_block_card(
         .bg(move || theme().card)
         .child(header)
         .child(body)
+        .into_element()
 }
 
 // =============================================================================
