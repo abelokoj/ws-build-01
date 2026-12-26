@@ -74,6 +74,8 @@ pub(crate) enum SettingsCategory {
     StartupPrivacy,
     /// System `typst` and `tinymist` binary path overrides and PATH auto-detection.
     Toolchain,
+    /// Application details, version number, release date, core engines, and copyable build diagnostics.
+    About,
 }
 
 impl SettingsCategory {
@@ -86,16 +88,17 @@ impl SettingsCategory {
     ];
 
     /// Power-user & system sections shown beneath the hairline divider in `Advanced`.
-    pub(crate) const ADVANCED: [Self; 2] = [Self::StartupPrivacy, Self::Toolchain];
+    pub(crate) const ADVANCED: [Self; 3] = [Self::StartupPrivacy, Self::Toolchain, Self::About];
 
     /// Every section in live-search traversal order.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Appearance,
         Self::HomePage,
         Self::Editor,
         Self::TypstPreview,
         Self::StartupPrivacy,
         Self::Toolchain,
+        Self::About,
     ];
 
     /// Human-readable section title shown in the sidebar and page heading.
@@ -108,6 +111,7 @@ impl SettingsCategory {
             Self::TypstPreview => "Typst & Preview",
             Self::StartupPrivacy => "Startup & Privacy",
             Self::Toolchain => "Toolchain",
+            Self::About => "About",
         }
     }
 
@@ -133,6 +137,9 @@ impl SettingsCategory {
             Self::Toolchain => {
                 "Use Ecclesia's built-in Typst 0.15.1 engine or override system typst and tinymist executables."
             }
+            Self::About => {
+                "View Ecclesia Editor version details, release date, platform info, and core native engines."
+            }
         }
     }
 
@@ -146,6 +153,7 @@ impl SettingsCategory {
             Self::TypstPreview => "settings-nav-typst",
             Self::StartupPrivacy => "settings-nav-privacy",
             Self::Toolchain => "settings-nav-toolchain",
+            Self::About => "settings-nav-about",
         }
     }
 
@@ -159,6 +167,7 @@ impl SettingsCategory {
             Self::TypstPreview => Icon::BookOpen,
             Self::StartupPrivacy => Icon::Shield,
             Self::Toolchain => Icon::Terminal,
+            Self::About => Icon::Sparkles,
         }
     }
 }
@@ -962,6 +971,7 @@ fn command_bool_row(
 fn sidebar_group_label(label: &'static str) -> View {
     view().px(px(8.0)).pt(px(8.0)).pb(px(4.0)).child(
         text(label)
+            .role(AccessibilityRole::Header)
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(move || theme().muted_foreground),
@@ -1045,13 +1055,25 @@ fn sidebar_row(
         })
         .active(|s| s.opacity(0.84))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(icon_view_tinted(section.icon(), 16.0, move || {
-            if active() {
-                theme().foreground
-            } else {
-                theme().muted_foreground
-            }
-        }))
+        .child(if section == SettingsCategory::About {
+            about_info_icon_view(16.0, move || {
+                if active() {
+                    theme().foreground
+                } else {
+                    theme().muted_foreground
+                }
+            })
+            .into_element()
+        } else {
+            icon_view_tinted(section.icon(), 16.0, move || {
+                if active() {
+                    theme().foreground
+                } else {
+                    theme().muted_foreground
+                }
+            })
+            .into_element()
+        })
         .child(
             text(section.label())
                 .flex_1()
@@ -1259,7 +1281,14 @@ fn settings_sidebar(
         .border_r_1()
         .border_r_color(move || theme().border)
         .child(header)
-        .child(scroll().smooth_wheel(true).flex_1().child(nav_list))
+        .child(
+            scroll()
+                .smooth_wheel(true)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                .flex_1()
+                .min_h(px(0.0))
+                .child(nav_list),
+        )
         .child(footer)
 }
 
@@ -1282,6 +1311,7 @@ fn page_heading(
                 .gap(px(6.0))
                 .child(
                     text(title)
+                        .role(AccessibilityRole::Header)
                         .text_size(px(24.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .letter_spacing(px(-0.4))
@@ -3428,6 +3458,298 @@ fn toolchain_cards(
 }
 
 // ---------------------------------------------------------------------------
+// Section 7: About
+// ---------------------------------------------------------------------------
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_RELEASE_DATE_ISO: &str = env!("ECCLESIA_RELEASE_DATE_ISO");
+const APP_RELEASE_DATE_DISPLAY: &str = env!("ECCLESIA_RELEASE_DATE_DISPLAY");
+const APP_GIT_SHA: &str = env!("ECCLESIA_GIT_SHA");
+const APP_NSH_VERSION: &str = env!("ECCLESIA_NSH_VERSION");
+const APP_TYPST_VERSION: &str = env!("ECCLESIA_TYPST_VERSION");
+const APP_BUILD_PROFILE: &str = env!("ECCLESIA_BUILD_PROFILE");
+const APP_BUNDLE_ID: &str = "dev.ecclesia.editor";
+
+/// Monochrome info-circle SVG icon used for the Settings > About sidebar navigation row.
+fn about_info_icon_view(size: f32, tint: impl Fn() -> AdaptiveColor + 'static) -> impl IntoElement {
+    static INFO_URI: OnceLock<String> = OnceLock::new();
+    let uri = INFO_URI
+        .get_or_init(|| {
+            const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"##;
+            format!(
+                "data:image/svg+xml;base64,{}",
+                base64_encode(SVG.as_bytes(), Base64Variant::Standard)
+            )
+        })
+        .clone();
+    image(uri)
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink(0.0)
+        .object_fit(ResizeMode::Contain)
+        .tint_color(tint)
+        .accessibility_elements_hidden(true)
+}
+
+#[must_use]
+fn platform_display_label() -> String {
+    let os = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    };
+    format!("{os} ({})", std::env::consts::ARCH)
+}
+
+/// Formats copyable plain-text build and runtime details for the Settings > About card.
+#[must_use]
+pub(crate) fn format_about_diagnostics() -> String {
+    format!(
+        "Ecclesia Editor v{APP_VERSION}\nRelease Date: {APP_RELEASE_DATE_DISPLAY} ({APP_RELEASE_DATE_ISO})\nBuild: {APP_BUILD_PROFILE} (commit {APP_GIT_SHA})\nPlatform: {}\nApplication ID: {APP_BUNDLE_ID}\nUI Framework: Native Shell (NSH) v{APP_NSH_VERSION}\nTypst Engine: Embedded Typst {APP_TYPST_VERSION}\nSyntax Highlighting: pygments-rs (597+ languages)",
+        platform_display_label(),
+    )
+}
+
+fn about_value_badge(value: impl Into<SharedString>) -> impl IntoElement {
+    text(value.into())
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .font_family(DEFAULT_CODE_FONT_STACK)
+        .text_color(move || theme().foreground)
+}
+
+fn about_cards(state: SettingsModalState, query: Option<&str>) -> Vec<View> {
+    let copied = signal(false);
+    let copy_seq = signal(0_u64);
+    let live_state = state.live_state;
+    let platform_label = platform_display_label();
+
+    let hero_matches = match query {
+        None => true,
+        Some(q) => {
+            let tokens: Vec<&str> = q.split_whitespace().collect();
+            let hay = format!(
+                "about ecclesia editor version v{APP_VERSION} release date {APP_RELEASE_DATE_DISPLAY} {APP_RELEASE_DATE_ISO} build info diagnostics"
+            )
+            .to_ascii_lowercase();
+            tokens.iter().all(|tok| hay.contains(tok))
+        }
+    };
+
+    let mut cards = Vec::new();
+
+    if hero_matches {
+        let hero_card = view()
+            .test_id("settings-about-hero")
+            .rounded(px(CARD_RADIUS))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().popover)
+            .px(px(20.0))
+            .py(px(18.0))
+            .flex_row()
+            .items_center()
+            .gap(px(16.0))
+            .child(
+                view()
+                    .w(px(64.0))
+                    .h(px(64.0))
+                    .flex_shrink(0.0)
+                    .rounded(px(14.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().background)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        image(move || state.app_icon_style.get().data_uri())
+                            .w(px(48.0))
+                            .h(px(48.0))
+                            .object_fit(ResizeMode::Contain)
+                            .accessibility_elements_hidden(true),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                text("Ecclesia Editor")
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(pill_badge(format!("v{APP_VERSION}")))
+                            .child(pill_badge(APP_RELEASE_DATE_DISPLAY)),
+                    )
+                    .child(
+                        text(
+                            "Native pure-Rust, GPU-accelerated code, Markdown, and Typst editor built with Native Shell (NSH).",
+                        )
+                        .text_size(px(12.5))
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        text(format!(
+                            "{APP_BUILD_PROFILE} build ({APP_GIT_SHA}) | {platform_label}"
+                        ))
+                        .text_size(px(11.5))
+                        .font_family(DEFAULT_CODE_FONT_STACK)
+                        .text_color(move || theme().muted_foreground),
+                    ),
+            )
+            .child(
+                button()
+                    .test_id("settings-about-copy-btn")
+                    .accessibility_label("Copy Version Info")
+                    .cursor(Cursor::Pointer)
+                    .on_press(move || {
+                        drop(set_clipboard_text(format_about_diagnostics()));
+                        copied.set(true);
+                        let seq = copy_seq.get_untracked().wrapping_add(1);
+                        copy_seq.set(seq);
+                        spawn(async move {
+                            timer(std::time::Duration::from_millis(1800)).await;
+                            if copy_seq.get_untracked() == seq {
+                                copied.set(false);
+                            }
+                        });
+                    })
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .flex_shrink(0.0)
+                    .rounded(px(CONTROL_RADIUS))
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().background)
+                    .hover(|s| s.bg(move || theme().accent))
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                    .child(
+                        text(move || {
+                            if copied.get() {
+                                "Copied"
+                            } else {
+                                "Copy Version Info"
+                            }
+                        })
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                    ),
+            );
+        cards.push(hero_card);
+    }
+
+    let release_rows = vec![
+        SettingRow::new(
+            "Version",
+            "Current installed Ecclesia Editor application version",
+            "about version number release semver",
+            about_value_badge(format!("v{APP_VERSION}")),
+        ),
+        SettingRow::new(
+            "Release Date",
+            "Build and release date of this Ecclesia Editor binary",
+            "about release date build timestamp calendar",
+            about_value_badge(format!(
+                "{APP_RELEASE_DATE_DISPLAY} ({APP_RELEASE_DATE_ISO})"
+            )),
+        ),
+        SettingRow::new(
+            "Build Revision",
+            "Compiler profile and source commit identifier",
+            "about build revision commit sha git release debug",
+            about_value_badge(format!("{APP_BUILD_PROFILE} ({APP_GIT_SHA})")),
+        ),
+        SettingRow::new(
+            "Platform",
+            "Operating system and CPU architecture",
+            "about platform os architecture windows macos linux x86_64 aarch64",
+            about_value_badge(platform_label),
+        ),
+    ];
+
+    let typst_engine_val = text(move || {
+        live_state.with(|s| match &s.detected_typst {
+            Some(t) => format!(
+                "Built-in {APP_TYPST_VERSION} + System {}",
+                t.version.as_deref().unwrap_or("CLI")
+            ),
+            None => format!("Built-in Typst {APP_TYPST_VERSION}"),
+        })
+    })
+    .text_size(px(12.5))
+    .font_weight(FontWeight::MEDIUM)
+    .font_family(DEFAULT_CODE_FONT_STACK)
+    .text_color(move || theme().foreground);
+
+    let engine_rows = vec![
+        SettingRow::new(
+            "UI Framework",
+            "Cross-platform native GPU rendering engine powering Ecclesia Editor",
+            "about ui framework nsh native shell gpu version",
+            about_value_badge(format!("Native Shell (NSH) v{APP_NSH_VERSION}")),
+        ),
+        SettingRow::new(
+            "Typst Compiler",
+            "In-process native Typst typesetting and live preview engine",
+            "about typst compiler engine version preview",
+            typst_engine_val,
+        ),
+        SettingRow::new(
+            "Syntax Highlighting",
+            "Pure-Rust compiled lexer engine for code and Markdown fences",
+            "about syntax highlighting pygments lexers languages",
+            about_value_badge("pygments-rs (597+ languages)"),
+        ),
+        SettingRow::new(
+            "Notes & Crash Recovery",
+            "Zero-nag persistent scratch notes, full-text search, and authenticated encryption",
+            "about notes sqlite wal fts5 zstd encryption recovery",
+            about_value_badge("SQLite WAL + FTS5 + AES-256-GCM"),
+        ),
+    ];
+
+    let identity_rows = vec![
+        SettingRow::new(
+            "Application ID",
+            "Canonical desktop bundle and taskbar grouping identifier",
+            "about application id bundle identifier appid",
+            about_value_badge(APP_BUNDLE_ID),
+        ),
+        SettingRow::new(
+            "Architecture & Memory Safety",
+            "Native Rust 2024 codebase with OS FFI strictly isolated outside the editor shell",
+            "about architecture rust edition safety memory",
+            about_value_badge("Pure Rust 2024"),
+        ),
+    ];
+
+    if let Some(c) = card_from_rows("Release & Build Details", None, query, release_rows) {
+        cards.push(c);
+    }
+    if let Some(c) = card_from_rows("Core Engines & Runtime", None, query, engine_rows) {
+        cards.push(c);
+    }
+    if let Some(c) = card_from_rows("Application Identity", None, query, identity_rows) {
+        cards.push(c);
+    }
+    cards
+}
+
+// ---------------------------------------------------------------------------
 // Public Entry Points: Settings Body & Resizable Fallback Modal
 // ---------------------------------------------------------------------------
 
@@ -3554,8 +3876,16 @@ pub(crate) fn settings_window_body_view(
                 on_save_and_apply,
                 on_auto_detect,
             ),
+            SettingsCategory::About => about_cards(state, query),
         }
     };
+
+    let right_scroll_ref = element_ref();
+    let right_scroll_reset = right_scroll_ref;
+    effect(move || {
+        let _ = content_key.get();
+        right_scroll_reset.scroll_to(nsh_core::geometry::point(px(0.0), px(0.0)), false);
+    });
 
     let right_pane = view()
         .flex_1()
@@ -3563,74 +3893,79 @@ pub(crate) fn settings_window_body_view(
         .min_h(px(0.0))
         .bg(move || theme().background)
         .child(
-            scroll().smooth_wheel(true).flex_1().child(
-                view()
-                    .w_full()
-                    .px(px(28.0))
-                    .py(px(24.0))
-                    .child(dynamic(move || {
-                        let key = content_key.get();
-                        untracked(move || {
-                            let mut page = view().w_full().gap(px(22.0));
-                            if key.query.is_empty() {
+            scroll()
+                .element_ref(&right_scroll_ref)
+                .smooth_wheel(true)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                .flex_1()
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(28.0))
+                        .py(px(24.0))
+                        .child(dynamic(move || {
+                            let key = content_key.get();
+                            untracked(move || {
+                                let mut page = view().w_full().gap(px(22.0));
+                                if key.query.is_empty() {
+                                    page = page.child(page_heading(
+                                        key.section.label(),
+                                        key.section.summary(),
+                                        on_close,
+                                    ));
+                                    for card_view in build_section_cards(key.section, None) {
+                                        page = page.child(card_view);
+                                    }
+                                    return page.into_element();
+                                }
+
+                                let needle = key.query.to_ascii_lowercase();
                                 page = page.child(page_heading(
-                                    key.section.label(),
-                                    key.section.summary(),
+                                    "Search Results",
+                                    "Showing matching settings across every section.",
                                     on_close,
                                 ));
-                                for card_view in build_section_cards(key.section, None) {
-                                    page = page.child(card_view);
+                                let mut matched = 0usize;
+                                for section in SettingsCategory::ALL {
+                                    let title_matches =
+                                        section.label().to_ascii_lowercase().contains(&needle);
+                                    let filter = if title_matches {
+                                        None
+                                    } else {
+                                        Some(needle.as_str())
+                                    };
+                                    for card_view in build_section_cards(section, filter) {
+                                        matched += 1;
+                                        page = page.child(card_view);
+                                    }
                                 }
-                                return page.into_element();
-                            }
-
-                            let needle = key.query.to_ascii_lowercase();
-                            page = page.child(page_heading(
-                                "Search Results",
-                                "Showing matching settings across every section.",
-                                on_close,
-                            ));
-                            let mut matched = 0usize;
-                            for section in SettingsCategory::ALL {
-                                let title_matches =
-                                    section.label().to_ascii_lowercase().contains(&needle);
-                                let filter = if title_matches {
-                                    None
-                                } else {
-                                    Some(needle.as_str())
-                                };
-                                for card_view in build_section_cards(section, filter) {
-                                    matched += 1;
-                                    page = page.child(card_view);
+                                if matched == 0 {
+                                    let display_q = key.query.clone();
+                                    page = page.child(
+                                        view()
+                                            .rounded(px(CARD_RADIUS))
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .bg(move || theme().popover)
+                                            .px(px(20.0))
+                                            .py(px(24.0))
+                                            .gap(px(10.0))
+                                            .child(
+                                                text(format!("No settings match \"{display_q}\"."))
+                                                    .text_size(px(13.5))
+                                                    .text_color(move || theme().muted_foreground),
+                                            )
+                                            .child(view().flex_row().child(settings_action_btn(
+                                                "Clear Search",
+                                                None,
+                                                move || search_query.set(String::new()),
+                                            ))),
+                                    );
                                 }
-                            }
-                            if matched == 0 {
-                                let display_q = key.query.clone();
-                                page = page.child(
-                                    view()
-                                        .rounded(px(CARD_RADIUS))
-                                        .border_1()
-                                        .border_color(move || theme().border)
-                                        .bg(move || theme().popover)
-                                        .px(px(20.0))
-                                        .py(px(24.0))
-                                        .gap(px(10.0))
-                                        .child(
-                                            text(format!("No settings match \"{display_q}\"."))
-                                                .text_size(px(13.5))
-                                                .text_color(move || theme().muted_foreground),
-                                        )
-                                        .child(view().flex_row().child(settings_action_btn(
-                                            "Clear Search",
-                                            None,
-                                            move || search_query.set(String::new()),
-                                        ))),
-                                );
-                            }
-                            page.into_element()
-                        })
-                    })),
-            ),
+                                page.into_element()
+                            })
+                        })),
+                ),
         );
 
     view()
@@ -3823,6 +4158,24 @@ mod tests {
         assert_eq!(parse_and_clamp_setting_number("2", 12.0, 36.0), Some(12.0));
         assert_eq!(parse_and_clamp_setting_number("abc", 12.0, 36.0), None);
         assert_eq!(parse_and_clamp_setting_number("", 12.0, 36.0), None);
+    }
+
+    #[test]
+    fn about_section_metadata_and_diagnostics_include_version_and_release_date() {
+        assert!(SettingsCategory::ADVANCED.contains(&SettingsCategory::About));
+        assert!(SettingsCategory::ALL.contains(&SettingsCategory::About));
+        assert_eq!(SettingsCategory::About.label(), "About");
+        assert_eq!(
+            SettingsCategory::About.sidebar_test_id(),
+            "settings-nav-about"
+        );
+        let info = format_about_diagnostics();
+        assert!(info.contains("Ecclesia Editor v"));
+        assert!(info.contains(APP_VERSION));
+        assert!(info.contains("Release Date:"));
+        assert!(info.contains(APP_RELEASE_DATE_ISO));
+        assert!(info.contains("Native Shell (NSH) v"));
+        assert!(info.contains("pygments-rs"));
     }
 
     #[test]

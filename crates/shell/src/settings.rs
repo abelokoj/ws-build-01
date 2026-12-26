@@ -703,18 +703,32 @@ impl UserSettings {
     }
 }
 
-/// A single disk-backed document tab remembered as part of [`LastSessionState`].
+/// A single document or persistent scratch/buffer-note tab remembered as part of [`LastSessionState`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SavedSessionTab {
-    /// On-disk path of the opened document.
+    /// On-disk path of the opened document (empty when `note_id` is set).
     pub path: PathBuf,
+    /// Persistent Buffer Note UUID (when set, restores a `TabKind::BufferNote` from `NotesStore`).
+    pub note_id: Option<String>,
+    /// Whether a restored Buffer Note has global scope (vs workspace scope).
+    pub note_global: bool,
     /// 0-based cursor line inside this document.
     pub cursor_line: u32,
     /// 0-based cursor column inside this document.
     pub cursor_col: u32,
     /// Whether this document had its live Typst or Markdown preview pane open before close.
     pub preview_open: bool,
+}
+
+impl SavedSessionTab {
+    /// Returns `true` when this saved entry represents a persistent Buffer Note.
+    #[must_use]
+    pub fn is_buffer_note(&self) -> bool {
+        self.note_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    }
 }
 
 /// Returns the default OS user Scratch / Home directory (`<Documents>/Ecclesia`, falling back to
@@ -814,11 +828,13 @@ pub struct LastSessionState {
     pub last_workspace_root: Option<PathBuf>,
     /// Last active disk-backed document path.
     pub last_document_path: Option<PathBuf>,
-    /// 0-based cursor line in `last_document_path`.
+    /// Last active persistent Buffer Note UUID (when a scratch/buffer note was focused at close).
+    pub last_note_id: Option<String>,
+    /// 0-based cursor line in the active document or buffer note.
     pub last_cursor_line: u32,
-    /// 0-based cursor column in `last_document_path`.
+    /// 0-based cursor column in the active document or buffer note.
     pub last_cursor_col: u32,
-    /// All disk-backed tabs that were open before the app was closed, in tab-strip order.
+    /// All disk-backed files, scratch files, and persistent Buffer Notes open before close, in tab-strip order.
     pub open_tabs: Vec<SavedSessionTab>,
     /// Active sidebar panel key (`"explorer"`, `"typst_studio"`, ..., or `"closed"` when hidden).
     pub sidebar_panel: Option<String>,
@@ -850,6 +866,7 @@ impl Default for LastSessionState {
             remember_last_session: true,
             last_workspace_root: None,
             last_document_path: None,
+            last_note_id: None,
             last_cursor_line: 0,
             last_cursor_col: 0,
             open_tabs: Vec::new(),
@@ -922,17 +939,43 @@ impl LastSessionState {
             .cloned()
     }
 
-    /// Returns all remembered open tabs that still exist on disk (deduplicated, preserving order).
+    /// Returns the remembered active Buffer Note ID when resume is enabled.
+    #[must_use]
+    pub fn resolved_note_id(&self) -> Option<String> {
+        if !self.remember_last_session {
+            return None;
+        }
+        self.last_note_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    /// Returns all remembered open tabs that can be restored: existing disk/scratch files and
+    /// persistent Buffer Notes (deduplicated, preserving tab-strip order).
     /// Falls back to [`Self::resolved_document_path`] for older session files without `open_tabs`.
     #[must_use]
     pub fn resolved_open_tabs(&self) -> Vec<SavedSessionTab> {
         if !self.remember_last_session {
             return Vec::new();
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut seen_notes = std::collections::HashSet::new();
         let mut out = Vec::new();
         for tab in &self.open_tabs {
-            if tab.path.is_file() && seen.insert(tab.path.clone()) {
+            if let Some(note_id) = tab
+                .note_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                if seen_notes.insert(note_id.to_owned()) {
+                    let mut normalized = tab.clone();
+                    normalized.note_id = Some(note_id.to_owned());
+                    out.push(normalized);
+                }
+            } else if tab.path.is_file() && seen_paths.insert(tab.path.clone()) {
                 out.push(tab.clone());
             }
         }
@@ -941,6 +984,8 @@ impl LastSessionState {
         {
             out.push(SavedSessionTab {
                 path: doc,
+                note_id: None,
+                note_global: false,
                 cursor_line: self.last_cursor_line,
                 cursor_col: self.last_cursor_col,
                 preview_open: true,
@@ -962,19 +1007,31 @@ impl LastSessionState {
                 .map_or_else(|| p.display().to_string(), ToOwned::to_owned)
         });
         let tab_count = self.open_tabs.len();
-        let doc_name = self.last_document_path.as_ref().map(|p| {
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| p.display().to_string(), ToOwned::to_owned);
-            let line = self.last_cursor_line.saturating_add(1);
-            if tab_count > 1 {
-                format!("{name} (Ln {line}, {tab_count} open tabs)")
-            } else {
-                format!("{name} (Ln {line})")
-            }
-        });
+        let line = self.last_cursor_line.saturating_add(1);
+        let doc_name = self
+            .last_document_path
+            .as_ref()
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| p.display().to_string(), ToOwned::to_owned);
+                if tab_count > 1 {
+                    format!("{name} (Ln {line}, {tab_count} open tabs)")
+                } else {
+                    format!("{name} (Ln {line})")
+                }
+            })
+            .or_else(|| {
+                self.resolved_note_id().map(|_| {
+                    if tab_count > 1 {
+                        format!("Scratch Note (Ln {line}, {tab_count} open tabs)")
+                    } else {
+                        format!("Scratch Note (Ln {line})")
+                    }
+                })
+            });
         match (ws_name, doc_name) {
             (Some(ws), Some(doc)) => format!("Saved state: {ws} | {doc}"),
             (Some(ws), None) => format!("Saved workspace: {ws}"),
@@ -1159,10 +1216,13 @@ mod tests {
             remember_last_session: true,
             last_workspace_root: Some(ws_dir.clone()),
             last_document_path: Some(doc_file.clone()),
+            last_note_id: None,
             last_cursor_line: 2,
             last_cursor_col: 5,
             open_tabs: vec![SavedSessionTab {
                 path: doc_file.clone(),
+                note_id: None,
+                note_global: false,
                 cursor_line: 2,
                 cursor_col: 5,
                 preview_open: true,
@@ -1188,6 +1248,52 @@ mod tests {
         assert_eq!(loaded.resolved_open_tabs().len(), 1);
         assert!(loaded.summary_label().contains("my_project"));
         assert!(loaded.summary_label().contains("chapter1.typ (Ln 3)"));
+
+        // Persistent Buffer Notes survive round-trip and deduplicate cleanly alongside disk files.
+        let note_state = LastSessionState {
+            remember_last_session: true,
+            last_workspace_root: Some(ws_dir.clone()),
+            last_document_path: None,
+            last_note_id: Some("01900000-0000-7000-8000-000000000001".to_owned()),
+            last_cursor_line: 4,
+            last_cursor_col: 2,
+            open_tabs: vec![
+                SavedSessionTab {
+                    path: doc_file.clone(),
+                    note_id: None,
+                    note_global: false,
+                    cursor_line: 1,
+                    cursor_col: 0,
+                    preview_open: false,
+                },
+                SavedSessionTab {
+                    path: PathBuf::new(),
+                    note_id: Some("01900000-0000-7000-8000-000000000001".to_owned()),
+                    note_global: true,
+                    cursor_line: 4,
+                    cursor_col: 2,
+                    preview_open: true,
+                },
+                SavedSessionTab {
+                    path: PathBuf::new(),
+                    note_id: Some("01900000-0000-7000-8000-000000000001".to_owned()),
+                    note_global: true,
+                    cursor_line: 0,
+                    cursor_col: 0,
+                    preview_open: false,
+                },
+            ],
+            ..LastSessionState::default()
+        };
+        let resolved_mixed = note_state.resolved_open_tabs();
+        assert_eq!(resolved_mixed.len(), 2);
+        assert!(!resolved_mixed[0].is_buffer_note());
+        assert!(resolved_mixed[1].is_buffer_note());
+        assert_eq!(
+            note_state.resolved_note_id().as_deref(),
+            Some("01900000-0000-7000-8000-000000000001")
+        );
+        assert!(note_state.summary_label().contains("Scratch Note"));
 
         // Toggling remember_last_session OFF disables both workspace and document resume.
         let mut disabled = loaded.clone();

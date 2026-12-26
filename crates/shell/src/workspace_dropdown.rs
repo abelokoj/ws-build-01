@@ -390,34 +390,38 @@ fn switcher_dropdown_overlay(
         },
     );
 
-    let list_body = scroll().smooth_wheel(true).max_h(px(420.0)).child(
-        view()
-            .flex_col()
-            .px(px(8.0))
-            .py(px(6.0))
-            .gap(px(2.0))
-            .child(rows_list)
-            .child(when(
-                move || {
-                    let needle = query.with(|q| q.trim().to_ascii_lowercase());
-                    !needle.is_empty()
-                        && wb.with(|w| {
-                            !w.workspaces.iter().any(|ws| {
-                                display_workspace_name(&ws.name)
-                                    .to_ascii_lowercase()
-                                    .contains(&needle)
+    let list_body = scroll()
+        .smooth_wheel(true)
+        .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+        .max_h(px(420.0))
+        .child(
+            view()
+                .flex_col()
+                .px(px(8.0))
+                .py(px(6.0))
+                .gap(px(2.0))
+                .child(rows_list)
+                .child(when(
+                    move || {
+                        let needle = query.with(|q| q.trim().to_ascii_lowercase());
+                        !needle.is_empty()
+                            && wb.with(|w| {
+                                !w.workspaces.iter().any(|ws| {
+                                    display_workspace_name(&ws.name)
+                                        .to_ascii_lowercase()
+                                        .contains(&needle)
+                                })
                             })
-                        })
-                },
-                move || {
-                    view().px(px(12.0)).py(px(14.0)).child(
-                        text("No matching workspaces")
-                            .text_size(px(12.5))
-                            .text_color(move || theme().muted_foreground),
-                    )
-                },
-            )),
-    );
+                    },
+                    move || {
+                        view().px(px(12.0)).py(px(14.0)).child(
+                            text("No matching workspaces")
+                                .text_size(px(12.5))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                    },
+                )),
+        );
 
     let footer = view()
         .px(px(12.0))

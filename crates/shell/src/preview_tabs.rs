@@ -68,6 +68,22 @@ impl PreviewAreaState {
         !self.tabs.is_empty()
     }
 
+    /// Updates the displayed title of any active or suspended preview tab linked to `source_tab_id`.
+    pub fn rename_tab(&mut self, source_tab_id: TabId, new_title: &str) {
+        for tab in &mut self.tabs {
+            if tab.source_tab_id == source_tab_id {
+                tab.title = new_title.to_owned();
+            }
+        }
+        for (ws_tabs, _) in self.suspended_workspace_tabs.values_mut() {
+            for tab in ws_tabs {
+                if tab.source_tab_id == source_tab_id {
+                    tab.title = new_title.to_owned();
+                }
+            }
+        }
+    }
+
     /// Returns the currently focused preview tab, if any.
     #[must_use]
     pub fn active_tab(&self) -> Option<&PreviewTab> {

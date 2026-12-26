@@ -368,6 +368,7 @@ fn quick_actions_card(
                 )
                 .child(
                     text("START & QUICK ACTIONS")
+                        .role(AccessibilityRole::Header)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::BOLD)
                         .letter_spacing(px(0.6))
@@ -594,6 +595,7 @@ fn workspaces_card(
                 )
                 .child(
                     text("ECCLESIA WORKSPACES")
+                        .role(AccessibilityRole::Header)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::BOLD)
                         .letter_spacing(px(0.6))
@@ -813,6 +815,7 @@ fn open_tabs_card(
                 )
                 .child(
                     text("JUMP BACK IN")
+                        .role(AccessibilityRole::Header)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::BOLD)
                         .letter_spacing(px(0.6))
@@ -1015,6 +1018,7 @@ fn capabilities_bento_section(
                 .px(px(2.0))
                 .child(
                     text("BATTERIES INCLUDED IN CORE")
+                        .role(AccessibilityRole::Header)
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
                         .letter_spacing(px(0.7))

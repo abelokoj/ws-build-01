@@ -326,12 +326,35 @@ pub struct AppView {
     pub(crate) dev: RefCell<Option<crate::dev::DevSession>>,
 }
 
+/// Host window creation mode for a standalone top-level [`AppView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostWindowMode {
+    /// Standard top-level host window (visible at launch or held for dev server).
+    Standard { composed: bool },
+    /// Invisible `0x0` non-composed Window Model v2 host (`!launch.visible_at_launch()`).
+    HiddenHost,
+}
+
 impl AppView {
     /// A view with no app yet: a child window of `parent`, or a top-level
     /// window (hidden until [`AppView::show`]) when `None`.
     pub fn new(parent: Option<HWND>, options: AppOptions) -> windows::core::Result<Rc<AppView>> {
         let composed = options.transparent;
         AppView::make(parent, options, composed)
+    }
+
+    /// Creates a hidden top-level host window for integration verification of
+    /// frameless, non-composed, DWM-cloaked Window Model v2 host creation.
+    #[doc(hidden)]
+    pub fn make_hidden_host_for_test(options: AppOptions) -> Result<Rc<AppView>, String> {
+        AppView::make_with_mode(None, options, HostWindowMode::HiddenHost)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Returns whether this view currently owns a DirectComposition target.
+    #[doc(hidden)]
+    pub fn has_composition_surface(&self) -> bool {
+        self.surface.base.borrow().is_some()
     }
 
     /// [`AppView::new`]; `composed`: a top-level window is shown by a
@@ -342,18 +365,16 @@ impl AppView {
         options: AppOptions,
         composed: bool,
     ) -> windows::core::Result<Rc<AppView>> {
-        AppView::make_with_cloak(parent, options, composed, false)
+        AppView::make_with_mode(parent, options, HostWindowMode::Standard { composed })
     }
 
-    /// [`AppView::make`] with optional DWM cloaking of a hidden standalone
-    /// host window (`cloak_hidden`) before icon and material sync so Windows 11
-    /// DWM never composites a phantom frame for an unshown
-    /// `WS_EX_NOREDIRECTIONBITMAP` host HWND (Window Model v2).
-    fn make_with_cloak(
+    /// [`AppView::make`] configured with [`HostWindowMode`] so invisible Window
+    /// Model v2 host windows never allocate a framed `WS_EX_NOREDIRECTIONBITMAP`
+    /// surface or trigger Windows 11 DWM ghost titlebars.
+    fn make_with_mode(
         parent: Option<HWND>,
         options: AppOptions,
-        composed: bool,
-        cloak_hidden: bool,
+        mode: HostWindowMode,
     ) -> windows::core::Result<Rc<AppView>> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
@@ -368,24 +389,39 @@ impl AppView {
         surface.native.set_components(options.components.clone());
         surface.native.set_app_id(&options.app_id);
         let transparent = options.transparent && parent.is_none();
-        let composed = (composed || transparent) && parent.is_none();
-        let hwnd = crate::window::create(&surface, &options.title, options.size, parent, composed)?;
+        let is_hidden_host = parent.is_none() && mode == HostWindowMode::HiddenHost;
+        let hwnd = if is_hidden_host {
+            crate::window::create_hidden_host(&surface, &options.title)?
+        } else {
+            let composed_flag = matches!(mode, HostWindowMode::Standard { composed: true });
+            let composed = (composed_flag || transparent) && parent.is_none();
+            crate::window::create(&surface, &options.title, options.size, parent, composed)?
+        };
         if parent.is_none() {
-            if cloak_hidden {
-                crate::window::set_cloaked(hwnd, true);
-            }
-            crate::window::set_icon(hwnd, options.icon.as_deref());
             // The app's own windows ([`crate::app_window`]) show it too: the
             // visible window of a `mount(App)` or `<Window>` app is one.
             surface.icon.replace(options.icon.clone());
-            // The main window's attributes: a normal window's, with the
-            // options'.
-            if let Some(shell) = crate::window::shell(hwnd) {
-                let mut attrs = shell.attrs();
-                attrs.transparent = transparent;
-                attrs.taskbar = !options.skip_taskbar;
-                shell.set(attrs);
-                crate::shell::sync(&surface, hwnd, None, attrs);
+            if is_hidden_host {
+                // Keep the hidden host `0x0`, frameless, non-composed, and cloaked:
+                // skip `set_icon` and `shell::sync` so Win32 never adds `WS_CAPTION`
+                // or triggers DWM non-client rendering on it.
+                if let Some(shell) = crate::window::shell(hwnd) {
+                    let mut attrs = shell.attrs();
+                    attrs.transparent = transparent;
+                    attrs.taskbar = false;
+                    shell.set(attrs);
+                }
+            } else {
+                crate::window::set_icon(hwnd, options.icon.as_deref());
+                // The main window's attributes: a normal window's, with the
+                // options'.
+                if let Some(shell) = crate::window::shell(hwnd) {
+                    let mut attrs = shell.attrs();
+                    attrs.transparent = transparent;
+                    attrs.taskbar = !options.skip_taskbar;
+                    shell.set(attrs);
+                    crate::shell::sync(&surface, hwnd, None, attrs);
+                }
             }
         }
         let view = Rc::new(AppView {
@@ -892,8 +928,12 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         }
         _ => None,
     };
-    let cloak_hidden_host = !launch.visible_at_launch();
-    let view = match AppView::make_with_cloak(None, options.clone(), composed, cloak_hidden_host) {
+    let host_mode = if !held && !launch.visible_at_launch() {
+        HostWindowMode::HiddenHost
+    } else {
+        HostWindowMode::Standard { composed }
+    };
+    let view = match AppView::make_with_mode(None, options.clone(), host_mode) {
         Ok(view) => view,
         Err(err) => {
             fatal_error(&format!("Cannot open a window: {err}"));
@@ -910,8 +950,11 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     // Place and size the main window (including hidden-title-bar frame and
     // restored monitor placement/DPI) BEFORE starting the engine so frame 1
     // lays out at the window's real logical size and DPI rather than the
-    // default 1200x800 size.
-    view.place_main_window(&launch, kept);
+    // default 1200x800 size. Skip for an invisible Window Model v2 host so it
+    // stays `0x0`, frameless, non-composed, and cloaked.
+    if matches!(host_mode, HostWindowMode::Standard { .. }) {
+        view.place_main_window(&launch, kept);
+    }
     // A main window that will show maximized or full screen (its kept
     // placement or nsh.json mode, held while it is hidden, or the process's
     // start-up show state: a shortcut set to "Run: Maximized", `start /max`)
@@ -1027,8 +1070,12 @@ fn pre_show_large_main(surface: &Rc<Surface>, hwnd: HWND) {
 /// drawn: it otherwise shows and animates the default light client surface,
 /// which flashes white on a dark appearance until the first frame.
 pub(crate) fn show_main(surface: &Rc<Surface>, hwnd: HWND) {
-    surface.main_unshown.set(false);
+    let was_unshown = surface.main_unshown.replace(false);
     crate::window::set_cloaked(hwnd, true);
+    if was_unshown && let Some(shell) = crate::window::shell(hwnd) {
+        crate::window::set_icon(hwnd, surface.icon.borrow().as_deref());
+        crate::shell::sync(surface, hwnd, None, shell.attrs());
+    }
     crate::window::fill_background(surface, hwnd);
     crate::window::show_as_it_is(hwnd);
     crate::window_state::enter_held_mode(hwnd);
@@ -1533,10 +1580,14 @@ mod tests {
     }
 
     #[test]
-    fn hidden_host_window_opens_cloaked_without_showing() {
+    fn hidden_host_window_is_zero_sized_frameless_non_composed_and_cloaked() {
         use windows::Win32::{
+            Foundation::RECT,
             Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute},
-            UI::WindowsAndMessaging::IsWindowVisible,
+            UI::WindowsAndMessaging::{
+                GetWindowRect, IsWindowVisible, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_SYSMENU,
+                WS_THICKFRAME,
+            },
         };
         struct DestroyOnDrop(HWND);
         impl Drop for DestroyOnDrop {
@@ -1545,25 +1596,58 @@ mod tests {
                 let _ = unsafe { DestroyWindow(self.0) };
             }
         }
-        let view = AppView::make_with_cloak(
+        let view = AppView::make_with_mode(
             None,
             AppOptions {
-                size: (320, 240),
-                skip_taskbar: true,
+                size: (1360, 860),
+                skip_taskbar: false,
                 ..Default::default()
             },
-            true,
-            true,
+            HostWindowMode::HiddenHost,
         )
         .unwrap();
-        let _guard = DestroyOnDrop(view.hwnd());
-        // SAFETY: plain query on the test's own hidden host window.
-        assert!(!unsafe { IsWindowVisible(view.hwnd()) }.as_bool());
+        let hwnd = view.hwnd();
+        let _guard = DestroyOnDrop(hwnd);
+        let (style, ex) = styles(hwnd);
+        assert_eq!(style & WS_CAPTION.0, 0, "hidden host must have no caption");
+        assert_eq!(
+            style & WS_THICKFRAME.0,
+            0,
+            "hidden host must have no resize frame"
+        );
+        assert_eq!(
+            style & WS_SYSMENU.0,
+            0,
+            "hidden host must have no system menu"
+        );
+        assert_eq!(
+            ex & WS_EX_NOREDIRECTIONBITMAP.0,
+            0,
+            "hidden host must not allocate a composition redirection-less surface"
+        );
+        assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0, "hidden host stays off taskbar");
+        assert_ne!(ex & WS_EX_NOACTIVATE.0, 0, "hidden host never activates");
+        assert!(
+            view.surface().base.borrow().is_none(),
+            "hidden host must not create a DirectComposition target"
+        );
+        assert!(crate::window_state::top_level(hwnd));
+        assert!(crate::window::dpi(hwnd) >= 96);
+
+        let mut rect = RECT::default();
+        // SAFETY: plain queries on the test's own hidden host window.
+        unsafe {
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            GetWindowRect(hwnd, &mut rect).unwrap();
+        }
+        assert_eq!(rect.right - rect.left, 0, "hidden host width must be 0");
+        assert_eq!(rect.bottom - rect.top, 0, "hidden host height must be 0");
+
         let mut cloaked = 0u32;
         // SAFETY: queries DWM cloak state into a local `u32` on the test's own window.
         unsafe {
             DwmGetWindowAttribute(
-                view.hwnd(),
+                hwnd,
                 DWMWA_CLOAKED,
                 (&raw mut cloaked).cast(),
                 std::mem::size_of::<u32>() as u32,

@@ -92,6 +92,33 @@ mod win {
         fn GetWindowDisplayAffinity(hwnd: Hwnd, pdw_affinity: *mut u32) -> Bool;
     }
 
+    // SAFETY: Declarations match documented Windows SDK `dwmapi.dll` `stdcall` exports.
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: Hwnd,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_CLOAKED: u32 = 14;
+
+    fn is_dwm_cloaked(hwnd: Hwnd) -> bool {
+        let mut cloaked: u32 = 0;
+        // SAFETY: `hwnd` is a live top-level window and `cloaked` is a valid `u32` out buffer.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        hr == 0 && cloaked != 0
+    }
+
     struct EnumContext {
         pid: u32,
         enabled: bool,
@@ -144,12 +171,9 @@ mod win {
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, &raw mut window_pid);
         }
-        // Only apply display affinity to visible top-level windows: hidden internal windows
-        // (such as NSH's invisible Window Model v2 host HWND, `OleDdeWndClass`, and IME windows)
-        // never appear in captures, and calling `SetWindowDisplayAffinity` on a hidden
-        // `WS_EX_NOREDIRECTIONBITMAP` window on Windows 11 can trigger a phantom DWM frame.
+        // Only apply display affinity to visible, non-cloaked top-level windows.
         // SAFETY: `hwnd` belongs to the current process and was enumerated by `EnumWindows`.
-        if window_pid == ctx.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+        if window_pid == ctx.pid && unsafe { IsWindowVisible(hwnd) } != 0 && !is_dwm_cloaked(hwnd) {
             let ok = unsafe {
                 apply_to_hwnd(
                     hwnd,

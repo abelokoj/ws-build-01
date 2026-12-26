@@ -2,7 +2,7 @@
 edition = "2024"
 rust-version = "1.97"
 name = "nsh-platform-windows"
-version = "0.11.0"
+version = "0.11.1"
 build = "build.rs"
 autolib = false
 autobins = false
@@ -112,11 +112,11 @@ log = "0.4"
 [target.'cfg(windows)'.dependencies]
 crossbeam-channel = "0.5"
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
-nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false }
-nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", features = ["animation-gif"] }
-nsh-dev = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", features = ["client"], optional = true }
-nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false }
-nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false, features = ["agent"], optional = true }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", features = ["animation-gif"] }
+nsh-dev = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", features = ["client"], optional = true }
+nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
+nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false, features = ["agent"], optional = true }
 rustc-hash = "2.1"
 serde_json = "1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
@@ -187,7 +187,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-nsh-gpu = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0" }
+nsh-gpu = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1" }
 
 [lints.rust]
 missing_docs = "warn"

@@ -6,7 +6,7 @@ on:
       release_number:
         description: "Monotonic release number <N> for EcclesiaEditor-v<yy-MM-dd>.<N>-v<version>-win-x64.exe"
         required: false
-        default: "21"
+        default: "23"
         type: string
       date_stamp:
         description: "Optional build date stamp in yy-MM-dd format (defaults to runner date)"
@@ -41,7 +41,7 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: nsh-v0.11.0-win-installer
+          key: nsh-v0.11.1-win-installer
 
       - name: Install huacnlee/cargo (v0.103.0-6)
         shell: pwsh

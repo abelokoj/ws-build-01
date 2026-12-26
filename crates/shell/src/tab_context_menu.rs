@@ -32,6 +32,8 @@ pub(crate) enum FileTabMenuAction {
     SaveAs(TabId),
     /// Reload `tab_id` from disk (or reset dirty flag) discarding unsaved edits.
     DiscardChanges(TabId),
+    /// Open inline rename for `tab_id` (works for workspace files, scratch files, untitled tabs, and Buffer Notes).
+    Rename(TabId),
     /// Activate `tab_id` and open Document Properties, Path & Word Count summary.
     Properties(TabId),
     /// Reveal `tab_id`'s backing file in Windows Explorer / Finder / OS file manager.
@@ -145,7 +147,11 @@ pub(crate) fn attach_file_tab_context_menu(
 
     context_menu()
         .trigger(trigger)
-        .popup_class("p-1.5 rounded-xl border border-border bg-popover shadow-lg")
+        .popup_class(
+            "p-1.5 rounded-xl border border-border bg-popover shadow-lg transition-opacity duration-120 ease-out motion-reduce:transition-none",
+        )
+        .popup_starting_class("opacity-0")
+        .popup_ending_class("opacity-0")
         .popup_style(|s| s.min_w(px(244.0)).max_w(px(320.0)))
         // 1. Dirty-file actions (Save / Save As / Discard Unsaved Changes)
         .child(when(is_dirty, move || {
@@ -166,7 +172,10 @@ pub(crate) fn attach_file_tab_context_menu(
                 ))
                 .child(tab_menu_separator())
         }))
-        // 2. Properties, Show in Folder & Copy Path
+        // 2. Rename, Properties, Show in Folder & Copy Path
+        .child(tab_menu_item("Rename...", "", move || {
+            on_action(FileTabMenuAction::Rename(tab_id));
+        }))
         .child(tab_menu_item("Properties & File Stats", "", move || {
             on_action(FileTabMenuAction::Properties(tab_id));
         }))

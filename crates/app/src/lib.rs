@@ -22,7 +22,8 @@ use ecclesia_ui::ui_scale::{
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::Root;
 use nsh_core::element::desktop::{
-    OpenChange, current_window, on_last_window_closed, quit, set_quit_mode, window,
+    OpenChange, current_window, main_window, on_last_window_closed, on_reopen, quit, set_quit_mode,
+    window,
 };
 use nsh_core::element::next_frame;
 use nsh_core::geometry::{px, size};
@@ -212,6 +213,11 @@ pub fn App() -> impl IntoElement {
     register_bundled_code_fonts();
     set_quit_mode(QuitMode::LastWindowClosed);
     on_last_window_closed(quit);
+    on_reopen(|| {
+        let win = main_window();
+        win.show();
+        win.focus();
+    });
 
     let config = LAUNCH_CONFIG
         .read()
@@ -238,6 +244,7 @@ pub fn App() -> impl IntoElement {
             bar.height = Some(px(title_bar_height));
             let mut attrs = WindowAttributes::default();
             attrs.title_bar = Some(bar);
+            attrs.capture = Some(!is_privacy_shield_active());
             current_window().set(attrs);
             // Stamp the active embedded RT_GROUP_ICON (1..=12, #01 default) and Privacy Shield
             // display affinity onto visible OS windows once the first painted frame shows them.
@@ -3915,5 +3922,98 @@ mod tests {
             h.press("id:titlebar-tab-strip-scroll-left")
                 .expect("scroll tab strip left");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod hidden_host_tests {
+    use nsh_platform_windows::windows::Win32::{
+        Foundation::{HWND, RECT},
+        Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute},
+        UI::WindowsAndMessaging::{
+            DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, IsWindowVisible,
+            WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_SYSMENU,
+            WS_THICKFRAME,
+        },
+    };
+    use nsh_platform_windows::{AppOptions, AppView};
+
+    #[test]
+    fn hidden_host_window_is_zero_sized_frameless_non_composed_and_cloaked() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let view = AppView::make_hidden_host_for_test(AppOptions {
+            size: (1360, 860),
+            skip_taskbar: false,
+            ..Default::default()
+        })
+        .expect("hidden host creation must succeed");
+        let hwnd = view.hwnd();
+        let _guard = DestroyOnDrop(hwnd);
+
+        // SAFETY: plain style queries on the test's own hidden host HWND.
+        let (style, ex) = unsafe {
+            (
+                GetWindowLongW(hwnd, GWL_STYLE) as u32,
+                GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+            )
+        };
+        assert_eq!(style & WS_CAPTION.0, 0, "hidden host must have no caption");
+        assert_eq!(
+            style & WS_THICKFRAME.0,
+            0,
+            "hidden host must have no resize frame"
+        );
+        assert_eq!(
+            style & WS_SYSMENU.0,
+            0,
+            "hidden host must have no system menu"
+        );
+        assert_eq!(
+            ex & WS_EX_NOREDIRECTIONBITMAP.0,
+            0,
+            "hidden host must not allocate a composition redirection-less surface"
+        );
+        assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0, "hidden host stays off taskbar");
+        assert_ne!(ex & WS_EX_NOACTIVATE.0, 0, "hidden host never activates");
+        assert!(
+            !view.has_composition_surface(),
+            "hidden host must not create a DirectComposition target"
+        );
+
+        let mut rect = RECT::default();
+        // SAFETY: plain visibility and geometry queries on the test's own hidden host HWND.
+        unsafe {
+            assert!(
+                !IsWindowVisible(hwnd).as_bool(),
+                "hidden host must remain invisible"
+            );
+            GetWindowRect(hwnd, &mut rect).expect("GetWindowRect");
+        }
+        assert_eq!(rect.right - rect.left, 0, "hidden host width must be 0");
+        assert_eq!(rect.bottom - rect.top, 0, "hidden host height must be 0");
+
+        let mut cloaked = 0u32;
+        // SAFETY: queries DWM cloak state into a local `u32` on the test's own window.
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .expect("DwmGetWindowAttribute(DWMWA_CLOAKED)");
+        assert_eq!(
+            cloaked & DWM_CLOAKED_APP,
+            DWM_CLOAKED_APP,
+            "hidden host must remain DWM-cloaked"
+        );
     }
 }

@@ -28,6 +28,7 @@ pub mod multibuffer_ui;
 pub mod panels;
 pub mod peek_view;
 pub mod preview_tabs;
+mod rename;
 pub mod services;
 pub mod settings;
 mod settings_ui;
@@ -201,14 +202,19 @@ use nsh_base::editor::{
 };
 use nsh_base::{
     Editor, EditorApi, EditorCommand, EditorContextMenuEvent, EditorDiagnostic,
-    EditorDiagnosticSeverity, EditorPosition, EditorRange, EditorSelection, button, editor, theme,
-    title_bar,
+    EditorDiagnosticSeverity, EditorPosition, EditorRange, EditorSelection, button, editor, input,
+    theme, title_bar,
 };
-use nsh_core::desktop::WindowKind;
-use nsh_core::element::desktop::{OpenChange, WindowRef, open_window, window as desktop_window};
+use nsh_core::desktop::{MenuRole, WindowAttributes, WindowKind, WindowPosition};
+use nsh_core::element::desktop::{
+    MenuItem as DesktopMenuItem, OpenChange, WindowRef, open_window, set_application_menu,
+    window as desktop_window,
+};
 use nsh_core::element::{Style, StyleRefinement};
+use nsh_core::keyboard::KeyEvent;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
+use nsh_core::{AuxClickButton, AuxClickEvent};
 use panels::{
     PanelContext, activate_tab_in_context, flush_live_buffer_to_workbench, next_workspace_color,
     side_panel_drawer, sync_active_tab_into_signals,
@@ -277,6 +283,16 @@ use workspace_replace_ui::{
     WorkspaceReplaceFileEntry, WorkspaceReplaceLineDiff, WorkspaceReplaceState,
     workspace_replace_modal_view,
 };
+
+/// Controls whether session persistence keeps tabs from other folders or filters to the new workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSaveScope {
+    /// Normal edit, tab open/close/rename, or UI toggle inside the active workspace.
+    SameWorkspace,
+    /// User explicitly switched workspace roots; drop unrelated project files while keeping
+    /// scratch files in the Scratch / Home directory and global Buffer Notes.
+    WorkspaceSwitched,
+}
 
 const RUST_SAMPLE: &str = r#"//! Ecclesia Editor: Blazingly Fast Native Rust + NSH Editor
 
@@ -474,10 +490,23 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     } else {
         Vec::new()
     };
+    let resumed_note_id = if should_restore_full_state {
+        initial_session.resolved_note_id()
+    } else {
+        None
+    };
     let resumed_document = if should_restore_full_state {
-        initial_session
-            .resolved_document_path()
-            .or_else(|| resumed_open_tabs.last().map(|t| t.path.clone()))
+        initial_session.resolved_document_path().or_else(|| {
+            if resumed_note_id.is_some() {
+                None
+            } else {
+                resumed_open_tabs
+                    .iter()
+                    .rev()
+                    .find(|t| !t.is_buffer_note())
+                    .map(|t| t.path.clone())
+            }
+        })
     } else {
         None
     };
@@ -997,6 +1026,60 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         let mut active_restored_cursor = resumed_cursor;
 
         for saved_tab in &resumed_open_tabs {
+            if let Some(note_id) = saved_tab
+                .note_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                let Some(note) = services.with(|s| s.get_persistent_note(note_id)) else {
+                    continue;
+                };
+                let lang = if note.language.trim().is_empty() {
+                    "markdown".to_owned()
+                } else {
+                    note.language.clone()
+                };
+                ensure_pygments_highlighter(&lang);
+                let title = note.title.clone();
+                let body = note.content.clone();
+                let mut opened_id = None;
+                wb.update(|w| {
+                    w.open_tab(
+                        title.clone(),
+                        lang.clone(),
+                        body.clone(),
+                        TabKind::BufferNote {
+                            note_id: note.id.clone(),
+                            global: saved_tab.note_global || note.scope_label == "Global",
+                        },
+                        false,
+                    );
+                    opened_id = w.active_tab().map(|t| t.id);
+                });
+                if let Some(tid) = opened_id {
+                    if saved_tab.preview_open
+                        && let Some(kind) = detect_preview_kind(&lang, &title, true)
+                    {
+                        resumed_preview_tab_ids.push((tid, title.clone(), kind));
+                    }
+                    let is_saved_active = resumed_note_id.as_deref() == Some(note_id);
+                    if is_saved_active || active_restored_id.is_none() {
+                        active_restored_id = Some(tid);
+                        active_restored_title = title;
+                        active_restored_lang = lang;
+                        active_restored_text = body;
+                        active_restored_cursor = if is_saved_active {
+                            resumed_cursor
+                        } else {
+                            (saved_tab.cursor_line, saved_tab.cursor_col)
+                        };
+                        restored_active_preview = saved_tab.preview_open;
+                    }
+                }
+                continue;
+            }
+
             let Ok(raw) = std::fs::read(&saved_tab.path) else {
                 continue;
             };
@@ -1031,7 +1114,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 {
                     resumed_preview_tab_ids.push((tid, title.clone(), kind));
                 }
-                let is_saved_active = resumed_document.as_deref() == Some(saved_tab.path.as_path());
+                let is_saved_active = resumed_note_id.is_none()
+                    && resumed_document.as_deref() == Some(saved_tab.path.as_path());
                 if is_saved_active || active_restored_id.is_none() {
                     active_restored_id = Some(tid);
                     active_restored_title = title;
@@ -1370,79 +1454,127 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     };
     refresh_review_and_snapshots();
 
-    let persist_session_state = move |workspace_changed: bool| {
-        let remember = remember_last_session.get_untracked();
-        let prev = last_session_state.get_untracked();
-        let mut next = prev.clone();
-        next.remember_last_session = remember;
-        if remember {
-            let ws = services.with(|s| s.workspace_root.clone());
-            next.last_workspace_root = Some(ws.clone());
-            let cur_line0 = current_cursor_line.get_untracked().saturating_sub(1);
-            let cur_col0 = current_cursor_col.get_untracked();
-            let active_tid = active_tab_id.get_untracked();
+    let build_session_snapshot =
+        move |scope: SessionSaveScope| -> (LastSessionState, LastSessionState) {
+            let remember = remember_last_session.get_untracked();
+            let prev = last_session_state.get_untracked();
+            let mut next = prev.clone();
+            next.remember_last_session = remember;
+            if remember {
+                let (ws, scratch_dir) =
+                    services.with(|s| (s.workspace_root.clone(), s.scratch_home_dir.clone()));
+                next.last_workspace_root = Some(ws.clone());
+                let cur_line0 = current_cursor_line.get_untracked().saturating_sub(1);
+                let cur_col0 = current_cursor_col.get_untracked();
+                let active_tid = active_tab_id.get_untracked();
 
-            // Capture ALL open disk-backed tabs in order (preserving preview & caret state).
-            let mut open_tabs: Vec<SavedSessionTab> = Vec::new();
-            let mut active_disk_path: Option<PathBuf> = None;
-            wb.with_untracked(|w| {
-                for tab in &w.tabs {
-                    if let TabKind::File { path: Some(p) } = &tab.kind {
-                        let pb = PathBuf::from(p);
-                        if workspace_changed && !pb.starts_with(&ws) {
-                            continue;
+                // Capture ALL open disk files, scratch files, and persistent Buffer Notes in order.
+                let mut open_tabs: Vec<SavedSessionTab> = Vec::new();
+                let mut active_disk_path: Option<PathBuf> = None;
+                let mut active_note_id: Option<String> = None;
+                wb.with_untracked(|w| {
+                    for tab in &w.tabs {
+                        match &tab.kind {
+                            TabKind::File { path: Some(p) } => {
+                                let pb = PathBuf::from(p);
+                                if scope == SessionSaveScope::WorkspaceSwitched
+                                    && !pb.starts_with(&ws)
+                                    && !pb.starts_with(&scratch_dir)
+                                {
+                                    continue;
+                                }
+                                let is_active = Some(tab.id) == active_tid;
+                                let (c_line, c_col) = if is_active {
+                                    (cur_line0, cur_col0)
+                                } else {
+                                    prev.open_tabs
+                                        .iter()
+                                        .find(|st| !st.is_buffer_note() && st.path == pb)
+                                        .map_or((0, 0), |st| (st.cursor_line, st.cursor_col))
+                                };
+                                let preview_open =
+                                    preview_area.with_untracked(|pa| pa.has_tab(tab.id));
+                                if is_active {
+                                    active_disk_path = Some(pb.clone());
+                                }
+                                open_tabs.push(SavedSessionTab {
+                                    path: pb,
+                                    note_id: None,
+                                    note_global: false,
+                                    cursor_line: c_line,
+                                    cursor_col: c_col,
+                                    preview_open,
+                                });
+                            }
+                            TabKind::BufferNote { note_id, global } => {
+                                if scope == SessionSaveScope::WorkspaceSwitched && !*global {
+                                    continue;
+                                }
+                                let is_active = Some(tab.id) == active_tid;
+                                let (c_line, c_col) = if is_active {
+                                    (cur_line0, cur_col0)
+                                } else {
+                                    prev.open_tabs
+                                        .iter()
+                                        .find(|st| st.note_id.as_deref() == Some(note_id.as_str()))
+                                        .map_or((0, 0), |st| (st.cursor_line, st.cursor_col))
+                                };
+                                let preview_open =
+                                    preview_area.with_untracked(|pa| pa.has_tab(tab.id));
+                                if is_active {
+                                    active_note_id = Some(note_id.clone());
+                                }
+                                open_tabs.push(SavedSessionTab {
+                                    path: PathBuf::new(),
+                                    note_id: Some(note_id.clone()),
+                                    note_global: *global,
+                                    cursor_line: c_line,
+                                    cursor_col: c_col,
+                                    preview_open,
+                                });
+                            }
+                            _ => {}
                         }
-                        let is_active = Some(tab.id) == active_tid;
-                        let (c_line, c_col) = if is_active {
-                            (cur_line0, cur_col0)
-                        } else {
-                            prev.open_tabs
-                                .iter()
-                                .find(|st| st.path == pb)
-                                .map_or((0, 0), |st| (st.cursor_line, st.cursor_col))
-                        };
-                        let preview_open = preview_area.with_untracked(|pa| pa.has_tab(tab.id));
-                        if is_active {
-                            active_disk_path = Some(pb.clone());
-                        }
-                        open_tabs.push(SavedSessionTab {
-                            path: pb,
-                            cursor_line: c_line,
-                            cursor_col: c_col,
-                            preview_open,
-                        });
                     }
-                }
-            });
+                });
 
-            next.open_tabs = open_tabs;
-            match active_disk_path {
-                Some(doc) => {
+                next.open_tabs = open_tabs;
+                if let Some(doc) = active_disk_path {
                     next.last_document_path = Some(doc);
+                    next.last_note_id = None;
                     next.last_cursor_line = cur_line0;
                     next.last_cursor_col = cur_col0;
-                }
-                None if workspace_changed => {
+                } else if let Some(nid) = active_note_id {
                     next.last_document_path = None;
+                    next.last_note_id = Some(nid);
+                    next.last_cursor_line = cur_line0;
+                    next.last_cursor_col = cur_col0;
+                } else if scope == SessionSaveScope::WorkspaceSwitched {
+                    next.last_document_path = None;
+                    next.last_note_id = None;
                     next.last_cursor_line = 0;
                     next.last_cursor_col = 0;
                 }
-                None => {}
-            }
 
-            next.sidebar_panel = Some(side_panel_to_key(active_panel.get_untracked()));
-            next.preview_zoom_percent = Some(typst_zoom.get_untracked());
-            next.preview_fit_width = Some(preview_fit_width.get_untracked());
-            next.preview_dark_mode = Some(typst_preview_dark.get_untracked());
-            next.preview_bg_theme = Some(typst_preview_bg_theme.get_untracked().id().to_owned());
-            next.preview_html_mode = typst_live.with_untracked(|s| s.html_preview_mode);
-            next.editor_font_size_x10 =
-                Some((editor_target_font_pt.get_untracked() * 10.0).round() as u32);
-            next.markdown_view_mode = Some(md_mode_to_key(md_mode.get_untracked()));
-            next.terminal_open = terminal_open.get_untracked();
-            next.hex_mode = hex_mode.get_untracked();
-            next.start_page_open = home_open.get_untracked();
-        }
+                next.sidebar_panel = Some(side_panel_to_key(active_panel.get_untracked()));
+                next.preview_zoom_percent = Some(typst_zoom.get_untracked());
+                next.preview_fit_width = Some(preview_fit_width.get_untracked());
+                next.preview_dark_mode = Some(typst_preview_dark.get_untracked());
+                next.preview_bg_theme =
+                    Some(typst_preview_bg_theme.get_untracked().id().to_owned());
+                next.preview_html_mode = typst_live.with_untracked(|s| s.html_preview_mode);
+                next.editor_font_size_x10 =
+                    Some((editor_target_font_pt.get_untracked() * 10.0).round() as u32);
+                next.markdown_view_mode = Some(md_mode_to_key(md_mode.get_untracked()));
+                next.terminal_open = terminal_open.get_untracked();
+                next.hex_mode = hex_mode.get_untracked();
+                next.start_page_open = home_open.get_untracked();
+            }
+            (prev, next)
+        };
+
+    let persist_session_state = move |scope: SessionSaveScope| {
+        let (prev, next) = build_session_snapshot(scope);
         let target_path = session_file_sig.get_untracked();
         update_close_flush_snapshot(target_path.as_ref(), &next);
         let needs_initial_write = target_path.as_ref().is_some_and(|p| !p.exists());
@@ -1460,65 +1592,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     // moving actual JSON disk writes off the UI thread after a 250ms quiet window (0 disk I/O
     // stalls during 120 Hz zoom or rapid UI interactions).
     let persist_session_state_debounced = move || {
-        let remember = remember_last_session.get_untracked();
-        let prev = last_session_state.get_untracked();
-        let mut next = prev.clone();
-        next.remember_last_session = remember;
-        if remember {
-            let ws = services.with(|s| s.workspace_root.clone());
-            next.last_workspace_root = Some(ws.clone());
-            let cur_line0 = current_cursor_line.get_untracked().saturating_sub(1);
-            let cur_col0 = current_cursor_col.get_untracked();
-            let active_tid = active_tab_id.get_untracked();
-
-            let mut open_tabs: Vec<SavedSessionTab> = Vec::new();
-            let mut active_disk_path: Option<PathBuf> = None;
-            wb.with_untracked(|w| {
-                for tab in &w.tabs {
-                    if let TabKind::File { path: Some(p) } = &tab.kind {
-                        let pb = PathBuf::from(p);
-                        let is_active = Some(tab.id) == active_tid;
-                        let (c_line, c_col) = if is_active {
-                            (cur_line0, cur_col0)
-                        } else {
-                            prev.open_tabs
-                                .iter()
-                                .find(|st| st.path == pb)
-                                .map_or((0, 0), |st| (st.cursor_line, st.cursor_col))
-                        };
-                        let preview_open = preview_area.with_untracked(|pa| pa.has_tab(tab.id));
-                        if is_active {
-                            active_disk_path = Some(pb.clone());
-                        }
-                        open_tabs.push(SavedSessionTab {
-                            path: pb,
-                            cursor_line: c_line,
-                            cursor_col: c_col,
-                            preview_open,
-                        });
-                    }
-                }
-            });
-
-            next.open_tabs = open_tabs;
-            if let Some(doc) = active_disk_path {
-                next.last_document_path = Some(doc);
-                next.last_cursor_line = cur_line0;
-                next.last_cursor_col = cur_col0;
-            }
-            next.sidebar_panel = Some(side_panel_to_key(active_panel.get_untracked()));
-            next.preview_zoom_percent = Some(typst_zoom.get_untracked());
-            next.preview_fit_width = Some(preview_fit_width.get_untracked());
-            next.preview_dark_mode = Some(typst_preview_dark.get_untracked());
-            next.preview_bg_theme = Some(typst_preview_bg_theme.get_untracked().id().to_owned());
-            next.preview_html_mode = typst_live.with_untracked(|s| s.html_preview_mode);
-            next.editor_font_size_x10 =
-                Some((editor_target_font_pt.get_untracked() * 10.0).round() as u32);
-            next.markdown_view_mode = Some(md_mode_to_key(md_mode.get_untracked()));
-            next.terminal_open = terminal_open.get_untracked();
-            next.hex_mode = hex_mode.get_untracked();
-            next.start_page_open = home_open.get_untracked();
-        }
+        let (prev, next) = build_session_snapshot(SessionSaveScope::SameWorkspace);
         let target_path = session_file_sig.get_untracked();
         update_close_flush_snapshot(target_path.as_ref(), &next);
         let needs_initial_write = target_path.as_ref().is_some_and(|p| !p.exists());
@@ -1543,8 +1617,16 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         }
     };
 
+    // Automatically persist session state when sidebar actions modify open scratch notes or
+    // renamed files in the Explorer / Buffer Notes panels.
+    effect(move || {
+        let _notes_rev = notes_revision.get();
+        let _ws_rev = workspace_root_rev.get();
+        untracked(persist_session_state_debounced);
+    });
+
     if has_explicit_cli_target {
-        persist_session_state(false);
+        persist_session_state(SessionSaveScope::SameWorkspace);
     }
 
     let save_typst_experience = move || {
@@ -1574,7 +1656,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             s.user_settings.remember_last_session = remember_last_session.get_untracked();
             s.save_typst_experience_settings();
         });
-        persist_session_state(false);
+        persist_session_state(SessionSaveScope::SameWorkspace);
     };
 
     // Zero-lag reactive update + 300ms debounced off-thread disk persistence for left Typst Studio
@@ -2886,7 +2968,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 show_line_numbers.get_untracked(),
             );
         });
-        persist_session_state(false);
+        persist_session_state(SessionSaveScope::SameWorkspace);
     };
 
     let open_or_refresh_typst_assist = move |force_open: bool| {
@@ -3503,6 +3585,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             });
             sync_active_tab_into_signals(&cx_for_open_note);
         }
+        persist_session_state(SessionSaveScope::SameWorkspace);
         toast_status.set(SharedString::from(format!(
             "Opened Buffer Note: {}",
             item.title
@@ -3520,7 +3603,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         refresh_review_and_snapshots();
         active_panel.set(Some(SidePanel::Explorer));
         last_active_panel.set(SidePanel::Explorer);
-        persist_session_state(true);
+        persist_session_state(SessionSaveScope::WorkspaceSwitched);
         toast_status.set(SharedString::from(format!("Opened folder: {folder_name}")));
     };
 
@@ -5880,6 +5963,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             if services_dispatch.with(|s| s.user_settings.markdown_auto_preview) {
                 open_preview_for_active_tab();
             }
+            persist_session_state(SessionSaveScope::SameWorkspace);
             toast_status.set(SharedString::from(format!("Created Buffer Note: {title}")));
         }
         CommandId::NewWorkspace => {
@@ -6679,7 +6763,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                 active_lang.set(SharedString::from(new_lang));
                                 preview_area.update(|p| p.update_title(tid, &new_title));
                             }
-                            persist_session_state(false);
+                            persist_session_state(SessionSaveScope::SameWorkspace);
                             toast_status.set(SharedString::from(format!("Saved as {new_title}")));
                         }
                         Err(err) => {
@@ -6791,7 +6875,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             let name = services_dispatch.with_mut(|mut s| s.open_workspace_folder(fallback));
             expanded_dirs.set(HashSet::new());
             workspace_root_rev.update(|r| *r += 1);
-            persist_session_state(true);
+            persist_session_state(SessionSaveScope::WorkspaceSwitched);
             toast_status.set(SharedString::from(format!("Reset folder to {name}")));
         }
         CommandId::ChangeLanguageMode => {
@@ -7768,6 +7852,19 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     };
 
     let main_host_window = stored(nsh_core::element::desktop::current_window());
+    // Sync NSH v0.11.1's native cross-platform `WindowAttributes::capture` across both the main
+    // window and any detached Settings window so popups/menus/tooltips also inherit Privacy Shield.
+    effect(move || {
+        let capture_allowed = !prevent_screen_capture.get();
+        let mut attrs = WindowAttributes::default();
+        attrs.capture = Some(capture_allowed);
+        let _ = main_host_window.try_with(|w| w.set(attrs.clone()));
+        let _ = detached_settings.try_with(|slot| {
+            if let Some(win_ref) = slot.as_ref() {
+                win_ref.set(attrs.clone());
+            }
+        });
+    });
     let close_settings = move || {
         let _ = settings_fallback_open.try_set(false);
         let _ = settings_open.try_set(false);
@@ -8182,7 +8279,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 color_swatches_enabled.set(defaults.color_swatches_enabled);
                 local_history_enabled.set(defaults.local_history_enabled);
                 explorer_hide_binaries.set(defaults.explorer_hide_binaries);
-                persist_session_state(false);
+                persist_session_state(SessionSaveScope::SameWorkspace);
                 toast_status.set(SharedString::from(
                     "Settings reset to defaults (Light Mode)",
                 ));
@@ -8191,76 +8288,262 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         )
     };
 
-    let open_or_toggle_settings = move || {
-        if let Some(existing) = detached_settings.get() {
-            existing.focus();
-            return;
-        }
-        if settings_fallback_open.get_untracked() {
-            close_settings();
-            return;
-        }
-
-        settings_search_query.set(String::new());
-        probe_settings_toolchain();
-
-        let win = desktop_window()
-            .id("settings")
-            .kind(WindowKind::Normal)
-            .title("Ecclesia Editor : Settings".to_owned())
-            .default_size(nsh_core::geometry::size(px(980.0), px(680.0)))
-            .restore_bounds(true)
-            .on_open_change(move |event: &OpenChange| {
-                if event.open {
-                    refresh_open_window_icons();
-                    let _ = refresh_open_window_privacy_shield();
-                } else {
-                    let _ = detached_settings.try_with(|slot| *slot = None);
-                    let _ = settings_open.try_set(false);
-                    let _ = main_host_window.try_with(|w| w.focus());
-                    if let Some(api) = editor_ref.api::<nsh_base::EditorApi>() {
-                        api.focus();
-                    }
+    let open_settings_section: std::rc::Rc<dyn Fn(Option<SettingsCategory>)> =
+        std::rc::Rc::new(move |target_section: Option<SettingsCategory>| {
+            if let Some(section) = target_section {
+                settings_category.set(section);
+                settings_search_query.set(String::new());
+            }
+            if let Some(existing) = detached_settings.get() {
+                existing.focus();
+                return;
+            }
+            if settings_fallback_open.get_untracked() {
+                if target_section.is_none() {
+                    close_settings();
                 }
-            })
-            .content(move || {
-                spawn(async move {
-                    next_frame().await;
-                    refresh_open_window_icons();
-                    let _ = refresh_open_window_privacy_shield();
-                });
-                on_key_with(
-                    "escape",
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        ..KeyOptions::default()
-                    },
-                    move |_| close_settings(),
-                );
-                view()
-                    .flex_1()
-                    .size_full()
-                    .bg(move || theme().popover)
-                    .child(wrap_with_cross_platform_ui_scale(
-                        ui_zoom_pct,
-                        ui_font_size_px,
-                        build_settings_body(),
-                    ))
-            });
+                return;
+            }
 
-        match open_window(win) {
-            Some(win_ref) => {
-                let _ = detached_settings.replace(Some(win_ref));
-                settings_fallback_open.set(false);
-                settings_open.set(true);
+            settings_search_query.set(String::new());
+            probe_settings_toolchain();
+
+            let win = desktop_window()
+                .id("settings")
+                .kind(WindowKind::Normal)
+                .parent("main")
+                .default_position(WindowPosition::ParentCenter)
+                .title("Ecclesia Editor : Settings".to_owned())
+                .default_size(nsh_core::geometry::size(px(980.0), px(680.0)))
+                .restore_bounds(true)
+                .on_open_change(move |event: &OpenChange| {
+                    if event.open {
+                        refresh_open_window_icons();
+                        let _ = refresh_open_window_privacy_shield();
+                    } else {
+                        let _ = detached_settings.try_with(|slot| *slot = None);
+                        let _ = settings_open.try_set(false);
+                        let _ = main_host_window.try_with(|w| w.focus());
+                        if let Some(api) = editor_ref.api::<nsh_base::EditorApi>() {
+                            api.focus();
+                        }
+                    }
+                })
+                .content(move || {
+                    let mut win_attrs = WindowAttributes::default();
+                    win_attrs.capture = Some(!prevent_screen_capture.get_untracked());
+                    win_attrs.close_on_escape = Some(true);
+                    nsh_core::element::desktop::current_window().set(win_attrs);
+                    spawn(async move {
+                        next_frame().await;
+                        refresh_open_window_icons();
+                        let _ = refresh_open_window_privacy_shield();
+                    });
+                    on_key_with(
+                        "escape",
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            ..KeyOptions::default()
+                        },
+                        move |_| close_settings(),
+                    );
+                    view()
+                        .flex_1()
+                        .size_full()
+                        .bg(move || theme().popover)
+                        .child(wrap_with_cross_platform_ui_scale(
+                            ui_zoom_pct,
+                            ui_font_size_px,
+                            build_settings_body(),
+                        ))
+                });
+
+            match open_window(win) {
+                Some(win_ref) => {
+                    let _ = detached_settings.replace(Some(win_ref));
+                    settings_fallback_open.set(false);
+                    settings_open.set(true);
+                }
+                None => {
+                    settings_fallback_open.set(true);
+                    settings_open.set(true);
+                }
             }
-            None => {
-                settings_fallback_open.set(true);
-                settings_open.set(true);
-            }
-        }
-    };
-    let _ = settings_toggle_handler.replace(Some(std::rc::Rc::new(open_or_toggle_settings)));
+        });
+    let open_settings_for_toggle = std::rc::Rc::clone(&open_settings_section);
+    let _ = settings_toggle_handler.replace(Some(std::rc::Rc::new(move || {
+        open_settings_for_toggle(None);
+    })));
+
+    // Native cross-platform desktop application menu (macOS menu bar + Windows/Linux OS menu).
+    let open_about_app_menu = std::rc::Rc::clone(&open_settings_section);
+    let open_about_help_menu = std::rc::Rc::clone(&open_settings_section);
+    effect(move || {
+        let active_id = active_tab_id.get();
+        let (has_active_tab, can_close_active_tab, has_closed_tabs) = wb.with(|w| {
+            let active_tab = active_id.and_then(|id| w.tab_by_id(id));
+            (
+                active_tab.is_some(),
+                active_tab.is_some_and(|t| !t.pinned),
+                !w.closed_trash.is_empty(),
+            )
+        });
+        let is_home_open = home_open.get();
+        let is_panel_open = active_panel.get().is_some();
+        let is_terminal_open = terminal_open.get();
+        let is_word_wrap = word_wrap.get();
+        let is_dark_mode = dark_mode.get();
+        let is_privacy_active = prevent_screen_capture.get();
+
+        let open_about_app = std::rc::Rc::clone(&open_about_app_menu);
+        let open_about_help = std::rc::Rc::clone(&open_about_help_menu);
+
+        let menus = vec![
+            DesktopMenuItem::submenu(
+                "Ecclesia Editor",
+                [
+                    DesktopMenuItem::role(MenuRole::About)
+                        .label("About Ecclesia Editor")
+                        .on_select(move || open_about_app(Some(SettingsCategory::About))),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("Settings...")
+                        .shortcut("mod+,")
+                        .on_select(move || dispatch(CommandId::ToggleSettingsModal)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::role(MenuRole::Hide),
+                    DesktopMenuItem::role(MenuRole::HideOthers),
+                    DesktopMenuItem::role(MenuRole::ShowAll),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::role(MenuRole::Quit),
+                ],
+            ),
+            DesktopMenuItem::submenu(
+                "File",
+                [
+                    DesktopMenuItem::new("New Buffer Note")
+                        .shortcut("mod+n")
+                        .on_select(move || dispatch(CommandId::NewBufferNote)),
+                    DesktopMenuItem::new("New Scratch File")
+                        .on_select(move || dispatch(CommandId::NewScratchFile)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("Open File...")
+                        .shortcut("mod+o")
+                        .on_select(move || dispatch(CommandId::OpenFileFromDisk)),
+                    DesktopMenuItem::new("Open Folder...")
+                        .on_select(move || dispatch(CommandId::OpenFolderFromDisk)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("Save")
+                        .shortcut("mod+s")
+                        .disabled(!has_active_tab)
+                        .on_select(move || dispatch(CommandId::SaveActiveFile)),
+                    DesktopMenuItem::new("Save As...")
+                        .shortcut("mod+shift+s")
+                        .disabled(!has_active_tab)
+                        .on_select(move || dispatch(CommandId::SaveFileAs)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("Restore Closed Tab")
+                        .shortcut("mod+shift+t")
+                        .disabled(!has_closed_tabs)
+                        .on_select(move || dispatch(CommandId::RestoreLastClosed)),
+                    DesktopMenuItem::new("Close Tab")
+                        .shortcut("mod+w")
+                        .disabled(!can_close_active_tab)
+                        .on_select(move || dispatch(CommandId::CloseActiveTab)),
+                ],
+            ),
+            DesktopMenuItem::submenu(
+                "Edit",
+                [
+                    DesktopMenuItem::role(MenuRole::Undo),
+                    DesktopMenuItem::role(MenuRole::Redo),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::role(MenuRole::Cut),
+                    DesktopMenuItem::role(MenuRole::Copy),
+                    DesktopMenuItem::role(MenuRole::Paste),
+                    DesktopMenuItem::role(MenuRole::SelectAll),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("Find in File...")
+                        .shortcut("mod+f")
+                        .disabled(!has_active_tab)
+                        .on_select(move || dispatch(CommandId::OpenFindInFile)),
+                    DesktopMenuItem::new("Replace in File...")
+                        .shortcut("mod+h")
+                        .disabled(!has_active_tab)
+                        .on_select(move || dispatch(CommandId::OpenReplaceInFile)),
+                    DesktopMenuItem::new("Find & Replace in Workspace...")
+                        .shortcut("mod+shift+r")
+                        .on_select(move || dispatch(CommandId::OpenWorkspaceReplace)),
+                    DesktopMenuItem::new("Quick Open File...")
+                        .shortcut("alt+p")
+                        .on_select(move || dispatch(CommandId::OpenFuzzyPickerFiles)),
+                ],
+            ),
+            DesktopMenuItem::submenu(
+                "View",
+                [
+                    DesktopMenuItem::new("Quick Commands...")
+                        .shortcut("f2")
+                        .on_select(move || dispatch(CommandId::ToggleQuickCommands)),
+                    DesktopMenuItem::new("Start Page")
+                        .shortcut("mod+shift+h")
+                        .checked(is_home_open)
+                        .on_select(move || dispatch(CommandId::ToggleStartPage)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("Side Panel")
+                        .shortcut("f4")
+                        .checked(is_panel_open)
+                        .on_select(move || dispatch(CommandId::ToggleSidePanel)),
+                    DesktopMenuItem::new("Integrated Terminal")
+                        .checked(is_terminal_open)
+                        .on_select(move || dispatch(CommandId::ToggleTerminalDrawer)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("Word Wrap")
+                        .shortcut("alt+z")
+                        .checked(is_word_wrap)
+                        .on_select(move || dispatch(CommandId::ToggleWordWrap)),
+                    DesktopMenuItem::new("Dark Appearance")
+                        .checked(is_dark_mode)
+                        .on_select(move || dispatch(CommandId::ToggleAppearance)),
+                    DesktopMenuItem::new("Privacy Shield")
+                        .checked(is_privacy_active)
+                        .on_select(move || dispatch(CommandId::ToggleScreenCaptureProtection)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("Zoom In")
+                        .shortcut("mod+=")
+                        .on_select(move || dispatch(CommandId::TypstPreviewZoomIn)),
+                    DesktopMenuItem::new("Zoom Out")
+                        .shortcut("mod+-")
+                        .on_select(move || dispatch(CommandId::TypstPreviewZoomOut)),
+                    DesktopMenuItem::new("Reset Zoom")
+                        .shortcut("mod+0")
+                        .on_select(move || dispatch(CommandId::TypstPreviewZoomReset)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::role(MenuRole::ToggleFullScreen),
+                ],
+            ),
+            DesktopMenuItem::submenu(
+                "Window",
+                [
+                    DesktopMenuItem::role(MenuRole::Minimize),
+                    DesktopMenuItem::role(MenuRole::Zoom),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::role(MenuRole::Close),
+                ],
+            ),
+            DesktopMenuItem::submenu(
+                "Help",
+                [
+                    DesktopMenuItem::new("Quick Commands & Shortcuts...")
+                        .on_select(move || dispatch(CommandId::ToggleQuickCommands)),
+                    DesktopMenuItem::separator(),
+                    DesktopMenuItem::new("About Ecclesia Editor")
+                        .on_select(move || open_about_help(Some(SettingsCategory::About))),
+                ],
+            ),
+        ];
+
+        set_application_menu(Some(menus));
+    });
 
     // Document-aware formatting check: true when the user is actively typing inside a Markdown
     // or Typst document with no blocking modal open (`Ctrl+B` -> Bold, `Ctrl+Shift+H` -> Highlight).
@@ -9280,7 +9563,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
         {
             open_preview_for_active_tab();
             if has_explicit_cli_target {
-                persist_session_state(false);
+                persist_session_state(SessionSaveScope::SameWorkspace);
             }
         }
     } else if !resumed_preview_tab_ids.is_empty() {
@@ -9486,7 +9769,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
             code_actions_state.update(|c| c.open = false);
             active_asset_preview.set(None);
             refresh_review_and_snapshots();
-            persist_session_state(false);
+            persist_session_state(SessionSaveScope::SameWorkspace);
             if let Some(tid) = current_tab
                 && preview_area.with_untracked(|p| p.has_tab(tid))
             {
@@ -9833,6 +10116,136 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
     let cx_for_subrow = panel_cx;
     let cx_for_tab_menu = panel_cx;
     let cx_for_ws_pop = panel_cx;
+    let tab_rename_target: Signal<Option<workbench::TabId>> = signal(None);
+    let tab_rename_input: Signal<String> = signal(String::new());
+
+    let commit_tab_rename = move |tid: workbench::TabId| {
+        let raw_name = tab_rename_input.get_untracked();
+        let tab_info =
+            wb.with_untracked(|w| w.tab_by_id(tid).map(|t| (t.kind.clone(), t.title.clone())));
+        let Some((kind, old_title)) = tab_info else {
+            tab_rename_target.set(None);
+            return;
+        };
+        match kind {
+            TabKind::File {
+                path: Some(path_str),
+            } => {
+                let old_path = PathBuf::from(&path_str);
+                match rename::rename_disk_entry(&old_path, &raw_name, services) {
+                    Ok(rename::DiskRenameOutcome::Unchanged) => {
+                        tab_rename_target.set(None);
+                    }
+                    Ok(rename::DiskRenameOutcome::Renamed {
+                        new_path,
+                        new_name,
+                        updated_imports,
+                    }) => {
+                        let updated_tabs = rename::sync_renamed_disk_path_in_workbench(
+                            wb, &old_path, &new_path, &new_name,
+                        );
+                        for upd in &updated_tabs {
+                            preview_area.update(|pa| pa.rename_tab(upd.tab_id, &upd.new_title));
+                            if active_tab_id.get_untracked() == Some(upd.tab_id) {
+                                active_lang.set(SharedString::from(upd.new_language.clone()));
+                            }
+                        }
+                        let mut updated_pin = None;
+                        services.with_mut(|mut s| {
+                            if s.pinned_main.as_deref() == Some(old_path.as_path()) {
+                                s.pinned_main = Some(new_path.clone());
+                                updated_pin = Some(s.relative_display_path(&new_path));
+                            }
+                        });
+                        if let Some(rel) = updated_pin {
+                            typst_pinned_main.set(Some(rel));
+                        }
+                        tab_rename_target.set(None);
+                        workspace_root_rev.update(|r| *r += 1);
+                        persist_session_state(SessionSaveScope::SameWorkspace);
+                        let msg = if updated_imports > 0 {
+                            format!(
+                                "Renamed to {new_name} (updated {updated_imports} import file(s) via Tinymist)"
+                            )
+                        } else {
+                            format!("Renamed to {new_name}")
+                        };
+                        toast_status.set(SharedString::from(msg));
+                    }
+                    Err(err) => {
+                        toast_status.set(SharedString::from(err));
+                    }
+                }
+            }
+            TabKind::BufferNote { note_id, .. } => {
+                let clean = match rename::validate_note_title(&raw_name) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        toast_status.set(SharedString::from(err));
+                        return;
+                    }
+                };
+                if clean == old_title {
+                    tab_rename_target.set(None);
+                    return;
+                }
+                match services.with_mut(|mut s| s.rename_persistent_note(&note_id, &clean)) {
+                    Ok(updated) => {
+                        let matched =
+                            rename::sync_renamed_note_in_workbench(wb, &note_id, &updated.title);
+                        for mtid in matched {
+                            preview_area.update(|pa| pa.rename_tab(mtid, &updated.title));
+                        }
+                        tab_rename_target.set(None);
+                        notes_revision.update(|r| *r += 1);
+                        persist_session_state(SessionSaveScope::SameWorkspace);
+                        toast_status.set(SharedString::from(format!(
+                            "Renamed scratch note to {}",
+                            updated.title
+                        )));
+                    }
+                    Err(err) => {
+                        toast_status.set(SharedString::from(err));
+                    }
+                }
+            }
+            _ => {
+                let clean = match rename::validate_note_title(&raw_name) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        toast_status.set(SharedString::from(err));
+                        return;
+                    }
+                };
+                if clean == old_title {
+                    tab_rename_target.set(None);
+                    return;
+                }
+                let mut next_lang = None;
+                wb.update(|w| {
+                    if let Some(tab) = w.tabs.iter_mut().find(|t| t.id == tid) {
+                        tab.title = clean.clone();
+                        let detected = ecclesia_editor::detect_language(Some(&clean), &tab.content)
+                            .unwrap_or("text")
+                            .to_owned();
+                        if detected != tab.language {
+                            tab.language = detected.clone();
+                            next_lang = Some(detected);
+                        }
+                    }
+                });
+                if let Some(lang) = next_lang {
+                    ensure_pygments_highlighter(&lang);
+                    if active_tab_id.get_untracked() == Some(tid) {
+                        active_lang.set(SharedString::from(lang));
+                    }
+                }
+                preview_area.update(|pa| pa.rename_tab(tid, &clean));
+                tab_rename_target.set(None);
+                toast_status.set(SharedString::from(format!("Renamed tab to {clean}")));
+            }
+        }
+    };
 
     let handle_file_tab_menu_action = move |action: tab_context_menu::FileTabMenuAction| {
         use tab_context_menu::{FileTabMenuAction, reveal_path_in_os_file_manager};
@@ -9865,6 +10278,14 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 home_open.set(false);
                 activate_tab_in_context(&cx_for_tab_menu, tid);
                 toast_status.set(SharedString::from("Discarded unsaved changes"));
+            }
+            FileTabMenuAction::Rename(tid) => {
+                if let Some(title) =
+                    wb.with_untracked(|w| w.tab_by_id(tid).map(|t| t.title.clone()))
+                {
+                    tab_rename_input.set(title);
+                    tab_rename_target.set(Some(tid));
+                }
             }
             FileTabMenuAction::Properties(tid) => {
                 home_open.set(false);
@@ -9990,11 +10411,15 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 }));
             }
             FileTabMenuAction::CloseTab(tid) => {
+                if tab_rename_target.get_untracked() == Some(tid) {
+                    tab_rename_target.set(None);
+                }
                 close_preview_tab(tid);
                 wb.update(|w| {
                     w.close_tab(tid);
                 });
                 sync_active_tab_into_signals(&cx_for_tab_menu);
+                persist_session_state(SessionSaveScope::SameWorkspace);
             }
             FileTabMenuAction::CloseOthers(tid) => {
                 let mut closed = Vec::new();
@@ -10006,6 +10431,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                 }
                 home_open.set(false);
                 sync_active_tab_into_signals(&cx_for_tab_menu);
+                persist_session_state(SessionSaveScope::SameWorkspace);
                 toast_status.set(SharedString::from(format!(
                     "Closed {} other tab(s)",
                     closed.len()
@@ -10020,6 +10446,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     close_preview_tab(*cid);
                 }
                 sync_active_tab_into_signals(&cx_for_tab_menu);
+                persist_session_state(SessionSaveScope::SameWorkspace);
                 toast_status.set(SharedString::from(format!(
                     "Closed {} tab(s) to the right",
                     closed.len()
@@ -10034,6 +10461,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     close_preview_tab(*cid);
                 }
                 sync_active_tab_into_signals(&cx_for_tab_menu);
+                persist_session_state(SessionSaveScope::SameWorkspace);
                 toast_status.set(SharedString::from(format!(
                     "Closed {} tab(s) to the left",
                     closed.len()
@@ -10052,6 +10480,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                     close_preview_tab(*cid);
                 }
                 sync_active_tab_into_signals(&cx_for_tab_menu);
+                persist_session_state(SessionSaveScope::SameWorkspace);
                 toast_status.set(SharedString::from(format!(
                     "Closed {} tab(s)",
                     closed.len()
@@ -10413,9 +10842,33 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                         == Some(tab_id)
                                                                 })
                                                         };
+                                                        let is_renaming_tab = move || {
+                                                            tab_rename_target.get() == Some(tab_id)
+                                                        };
                                                         let pill = view()
                                                             .window_drag(false)
                                                             .flex_shrink(0.0)
+                                                            .on_aux_click(move |ev: &AuxClickEvent| {
+                                                                if ev.button == AuxClickButton::Middle
+                                                                    && !tab_sig.get_untracked().pinned
+                                                                {
+                                                                    if tab_rename_target.get_untracked()
+                                                                        == Some(tab_id)
+                                                                    {
+                                                                        tab_rename_target.set(None);
+                                                                    }
+                                                                    close_preview_tab(tab_id);
+                                                                    cx_close.wb.update(|w| {
+                                                                        w.close_tab(tab_id);
+                                                                    });
+                                                                    sync_active_tab_into_signals(
+                                                                        &cx_close,
+                                                                    );
+                                                                    persist_session_state(
+                                                                        SessionSaveScope::SameWorkspace,
+                                                                    );
+                                                                }
+                                                            })
                                                             .h(move || {
                                                                 px(metrics.tab_height.max(
                                                                     f32::from(
@@ -10440,7 +10893,8 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                 nsh_core::element::BorderCurve::Continuous,
                                                             )
                                                             .bg(move || {
-                                                                if is_active() {
+                                                                if is_active() || is_renaming_tab()
+                                                                {
                                                                     theme().background
                                                                 } else {
                                                                     theme()
@@ -10452,7 +10906,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                             })
                                                             .border_1()
                                                             .border_color(move || {
-                                                                if let Some(c) =
+                                                                if is_renaming_tab() {
+                                                                    theme().ring
+                                                                } else if let Some(c) =
                                                                     tab_sig.get().tab_color
                                                                 {
                                                                     tab_context_menu::stack_color_hsla(
@@ -10465,160 +10921,327 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                     AdaptiveColor::TRANSPARENT
                                                                 }
                                                             })
-                                                            .child(
-                                                                button()
-                                                                    .accessibility_label(move || {
-                                                                        Some(SharedString::from(
-                                                                            tab_sig.with(|t| {
-                                                                                format!(
-                                                                                    "Switch to tab {}",
-                                                                                    t.title
-                                                                                )
-                                                                            }),
-                                                                        ))
-                                                                    })
-                                                                    .selected(is_active)
-                                                                    .cursor(Cursor::Pointer)
-                                                                    .on_press(move || {
-                                                                        home_open.set(false);
-                                                                        hex_mode.set(false);
-                                                                        activate_tab_in_context(
-                                                                            &cx_click, tab_id,
-                                                                        );
-                                                                    })
-                                                                    .h(move || {
-                                                                        px(metrics.tab_height.max(
-                                                                            f32::from(
-                                                                                tab_icon_size_px
-                                                                                    .get(),
-                                                                            ) + 8.0,
-                                                                        ))
-                                                                    })
-                                                                    .pl(px(8.0))
-                                                                    .pr(px(6.0))
-                                                                    .flex_row()
-                                                                    .items_center()
-                                                                    .gap(px(6.0))
-                                                                    .hover(|s| {
-                                                                        s.bg(move || theme().accent)
-                                                                    })
-                                                                    .active(|s| s.opacity(0.84))
-                                                                    .focus_visible(|s| {
-                                                                        s.outline(px(2.0))
-                                                                            .outline_color(move || {
-                                                                                theme().ring
-                                                                            })
-                                                                    })
-                                                                    .child(when(
-                                                                        move || {
-                                                                            tab_sig
-                                                                                .get()
-                                                                                .tab_color
-                                                                                .is_some()
-                                                                        },
-                                                                        move || {
-                                                                            view()
-                                                                                .w(px(7.0))
-                                                                                .h(px(7.0))
-                                                                                .rounded(px(3.5))
-                                                                                .flex_shrink(0.0)
-                                                                                .bg(move || {
-                                                                                    tab_sig
+                                                            .child(when(
+                                                                is_renaming_tab,
+                                                                move || {
+                                                                    view()
+                                                                        .test_id("tab-inline-rename")
+                                                                        .h_full()
+                                                                        .px(px(6.0))
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap(px(4.0))
+                                                                        .child(
+                                                                            input()
+                                                                                .label("Rename tab")
+                                                                                .value(move || {
+                                                                                    tab_rename_input
                                                                                         .get()
-                                                                                        .tab_color
-                                                                                        .map_or_else(
-                                                                                            || {
-                                                                                                theme()
-                                                                                                    .primary
-                                                                                            },
-                                                                                            |c| {
-                                                                                                tab_context_menu::stack_color_hsla(c).into()
-                                                                                            },
-                                                                                        )
                                                                                 })
-                                                                        },
-                                                                    ))
-                                                                    .child(
-                                                                        view()
-                                                                            .test_id(
-                                                                                "tab-filetype-icon",
-                                                                            )
-                                                                            .flex_shrink(0.0)
-                                                                            .items_center()
-                                                                            .justify_center()
-                                                                            .child(dynamic(
-                                                                                move || {
-                                                                                    let kind = tab_file_type_icon(
-                                                                                        &tab_sig.get(),
-                                                                                    );
-                                                                                    file_type_icon_view(
-                                                                                        kind,
-                                                                                        move || {
-                                                                                            f32::from(
-                                                                                                tab_icon_size_px
-                                                                                                    .get(),
+                                                                                .on_change(
+                                                                                    move |v: &str| {
+                                                                                        tab_rename_input
+                                                                                            .set(
+                                                                                                v.to_owned(),
+                                                                                            );
+                                                                                    },
+                                                                                )
+                                                                                .on_submit(
+                                                                                    move |_: &str| {
+                                                                                        commit_tab_rename(
+                                                                                            tab_id,
+                                                                                        );
+                                                                                    },
+                                                                                )
+                                                                                .on_key_down(
+                                                                                    move |ev: &KeyEvent| {
+                                                                                        if ev.key
+                                                                                            .as_str()
+                                                                                            .eq_ignore_ascii_case(
+                                                                                                "Escape",
                                                                                             )
-                                                                                        },
+                                                                                        {
+                                                                                            tab_rename_target
+                                                                                                .set(None);
+                                                                                        }
+                                                                                    },
+                                                                                )
+                                                                                .placeholder(
+                                                                                    "New name...",
+                                                                                )
+                                                                                .placeholder_color(
+                                                                                    || {
+                                                                                        color(
+                                                                                            theme()
+                                                                                                .muted_foreground,
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                                .caret_color(|| {
+                                                                                    color(
+                                                                                        theme()
+                                                                                            .primary,
                                                                                     )
-                                                                                    .into_element()
-                                                                                },
-                                                                            )),
-                                                                    )
-                                                                    .child(when(
-                                                                        move || {
-                                                                            tab_sig.get().pinned
-                                                                        },
-                                                                        move || {
-                                                                            icon_view(
-                                                                                Icon::Pin,
-                                                                                14.5,
-                                                                            )
-                                                                        },
-                                                                    ))
-                                                                    .child(when(
-                                                                        move || tab_sig.get().dirty,
-                                                                        move || {
+                                                                                })
+                                                                                .auto_correct(false)
+                                                                                .auto_focus(true)
+                                                                                .w(px(164.0))
+                                                                                .h(px(22.0))
+                                                                                .px(px(5.0))
+                                                                                .rounded(px(4.0))
+                                                                                .bg(move || {
+                                                                                    theme().card
+                                                                                })
+                                                                                .text_size(px(12.5))
+                                                                                .text_color(move || {
+                                                                                    theme()
+                                                                                        .foreground
+                                                                                }),
+                                                                        )
+                                                                        .child(
+                                                                            button()
+                                                                                .accessibility_label(
+                                                                                    "Confirm tab rename",
+                                                                                )
+                                                                                .cursor(
+                                                                                    Cursor::Pointer,
+                                                                                )
+                                                                                .on_press(move || {
+                                                                                    commit_tab_rename(
+                                                                                        tab_id,
+                                                                                    );
+                                                                                })
+                                                                                .w(px(20.0))
+                                                                                .h(px(20.0))
+                                                                                .rounded(px(4.0))
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .hover(|s| {
+                                                                                    s.bg(move || {
+                                                                                        theme()
+                                                                                            .accent
+                                                                                    })
+                                                                                })
+                                                                                .child(
+                                                                                    icon_view_tinted(
+                                                                                        Icon::Check,
+                                                                                        12.0,
+                                                                                        move || {
+                                                                                            theme()
+                                                                                                .primary
+                                                                                        },
+                                                                                    ),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            button()
+                                                                                .accessibility_label(
+                                                                                    "Cancel tab rename",
+                                                                                )
+                                                                                .cursor(
+                                                                                    Cursor::Pointer,
+                                                                                )
+                                                                                .on_press(move || {
+                                                                                    tab_rename_target
+                                                                                        .set(None);
+                                                                                })
+                                                                                .w(px(20.0))
+                                                                                .h(px(20.0))
+                                                                                .rounded(px(4.0))
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .hover(|s| {
+                                                                                    s.bg(move || {
+                                                                                        theme()
+                                                                                            .accent
+                                                                                    })
+                                                                                })
+                                                                                .child(
+                                                                                    icon_view_tinted(
+                                                                                        Icon::Close,
+                                                                                        11.0,
+                                                                                        move || {
+                                                                                            theme()
+                                                                                                .muted_foreground
+                                                                                        },
+                                                                                    ),
+                                                                                ),
+                                                                        )
+                                                                },
+                                                            ))
+                                                            .child(when(
+                                                                move || !is_renaming_tab(),
+                                                                move || {
+                                                                    button()
+                                                                        .accessibility_label(
+                                                                            move || {
+                                                                                Some(SharedString::from(
+                                                                                    tab_sig.with(|t| {
+                                                                                        format!(
+                                                                                            "Switch to tab {}",
+                                                                                            t.title
+                                                                                        )
+                                                                                    }),
+                                                                                ))
+                                                                            },
+                                                                        )
+                                                                        .selected(is_active)
+                                                                        .cursor(Cursor::Pointer)
+                                                                        .on_press(move || {
+                                                                            home_open.set(false);
+                                                                            hex_mode.set(false);
+                                                                            activate_tab_in_context(
+                                                                                &cx_click, tab_id,
+                                                                            );
+                                                                        })
+                                                                        .h(move || {
+                                                                            px(metrics.tab_height.max(
+                                                                                f32::from(
+                                                                                    tab_icon_size_px
+                                                                                        .get(),
+                                                                                ) + 8.0,
+                                                                            ))
+                                                                        })
+                                                                        .pl(px(8.0))
+                                                                        .pr(px(6.0))
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap(px(6.0))
+                                                                        .hover(|s| {
+                                                                            s.bg(move || {
+                                                                                theme().accent
+                                                                            })
+                                                                        })
+                                                                        .active(|s| s.opacity(0.84))
+                                                                        .focus_visible(|s| {
+                                                                            s.outline(px(2.0))
+                                                                                .outline_color(
+                                                                                    move || {
+                                                                                        theme().ring
+                                                                                    },
+                                                                                )
+                                                                        })
+                                                                        .child(when(
+                                                                            move || {
+                                                                                tab_sig
+                                                                                    .get()
+                                                                                    .tab_color
+                                                                                    .is_some()
+                                                                            },
+                                                                            move || {
+                                                                                view()
+                                                                                    .w(px(7.0))
+                                                                                    .h(px(7.0))
+                                                                                    .rounded(px(3.5))
+                                                                                    .flex_shrink(0.0)
+                                                                                    .bg(move || {
+                                                                                        tab_sig
+                                                                                            .get()
+                                                                                            .tab_color
+                                                                                            .map_or_else(
+                                                                                                || {
+                                                                                                    theme()
+                                                                                                        .primary
+                                                                                                },
+                                                                                                |c| {
+                                                                                                    tab_context_menu::stack_color_hsla(c).into()
+                                                                                                },
+                                                                                            )
+                                                                                    })
+                                                                            },
+                                                                        ))
+                                                                        .child(
                                                                             view()
                                                                                 .test_id(
-                                                                                    "tab-dirty-dot",
+                                                                                    "tab-filetype-icon",
                                                                                 )
-                                                                                .w(px(6.0))
-                                                                                .h(px(6.0))
-                                                                                .rounded_full()
                                                                                 .flex_shrink(0.0)
-                                                                                .bg(move || {
-                                                                                    theme().primary
-                                                                                })
-                                                                        },
-                                                                    ))
-                                                                    .child(
-                                                                        text(move || {
-                                                                            tab_sig.get().title
-                                                                        })
-                                                                        .text_size(px(13.0))
-                                                                        .max_w(px(220.0))
-                                                                        .min_w(px(0.0))
-                                                                        .truncate()
-                                                                        .font_weight(
-                                                                            FontWeight::MEDIUM,
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .child(dynamic(
+                                                                                    move || {
+                                                                                        let kind = tab_file_type_icon(
+                                                                                            &tab_sig.get(),
+                                                                                        );
+                                                                                        file_type_icon_view(
+                                                                                            kind,
+                                                                                            move || {
+                                                                                                f32::from(
+                                                                                                    tab_icon_size_px
+                                                                                                        .get(),
+                                                                                                )
+                                                                                            },
+                                                                                        )
+                                                                                        .into_element()
+                                                                                    },
+                                                                                )),
                                                                         )
-                                                                        .style_when(is_active, |s| {
-                                                                            s.font_weight(
-                                                                                FontWeight::SEMIBOLD,
+                                                                        .child(when(
+                                                                            move || {
+                                                                                tab_sig.get().pinned
+                                                                            },
+                                                                            move || {
+                                                                                icon_view(
+                                                                                    Icon::Pin,
+                                                                                    14.5,
+                                                                                )
+                                                                            },
+                                                                        ))
+                                                                        .child(when(
+                                                                            move || {
+                                                                                tab_sig.get().dirty
+                                                                            },
+                                                                            move || {
+                                                                                view()
+                                                                                    .test_id(
+                                                                                        "tab-dirty-dot",
+                                                                                    )
+                                                                                    .w(px(6.0))
+                                                                                    .h(px(6.0))
+                                                                                    .rounded_full()
+                                                                                    .flex_shrink(0.0)
+                                                                                    .bg(move || {
+                                                                                        theme()
+                                                                                            .primary
+                                                                                    })
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            text(move || {
+                                                                                tab_sig.get().title
+                                                                            })
+                                                                            .text_size(px(13.0))
+                                                                            .max_w(px(220.0))
+                                                                            .min_w(px(0.0))
+                                                                            .truncate()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
                                                                             )
-                                                                        })
-                                                                        .text_color(move || {
-                                                                            if is_active() {
-                                                                                theme().foreground
-                                                                            } else {
-                                                                                theme()
-                                                                                    .muted_foreground
-                                                                            }
-                                                                        }),
-                                                                    ),
-                                                            )
+                                                                            .style_when(
+                                                                                is_active,
+                                                                                |s| {
+                                                                                    s.font_weight(
+                                                                                        FontWeight::SEMIBOLD,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .text_color(move || {
+                                                                                if is_active() {
+                                                                                    theme()
+                                                                                        .foreground
+                                                                                } else {
+                                                                                    theme()
+                                                                                        .muted_foreground
+                                                                                }
+                                                                            }),
+                                                                        )
+                                                                },
+                                                            ))
                                                             .child(when(
-                                                                move || !tab_sig.get().pinned,
+                                                                move || {
+                                                                    !is_renaming_tab()
+                                                                        && !tab_sig.get().pinned
+                                                                },
                                                                 move || {
                                                                     view().mr(px(4.0)).child(
                                                                         close_x_button(
@@ -10644,6 +11267,9 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                 );
                                                                                 sync_active_tab_into_signals(
                                                                                     &cx_close,
+                                                                                );
+                                                                                persist_session_state(
+                                                                                    SessionSaveScope::SameWorkspace,
                                                                                 );
                                                                             },
                                                                         ),
@@ -10893,52 +11519,120 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                             let sub_active = move || {
                                                 wb.with(|w| w.active_tab().map(|t| t.id) == Some(tid))
                                             };
-                                            let sub_btn = button()
-                                                .accessibility_label(move || {
-                                                    Some(SharedString::from(sub_sig.with(|t| {
-                                                        format!("Switch to stacked tab {}", t.title)
-                                                    })))
-                                                })
-                                                .selected(sub_active)
-                                                .cursor(Cursor::Pointer)
-                                                .on_press(move || {
-                                                    home_open.set(false);
-                                                    activate_tab_in_context(&cx_c, tid);
-                                                })
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .bg(move || {
-                                                    if sub_active() {
-                                                        theme().accent
-                                                    } else {
-                                                        theme().sidebar
+                                            let is_renaming_sub = move || {
+                                                tab_rename_target.get() == Some(tid)
+                                            };
+                                            let sub_btn = view()
+                                                .flex_row()
+                                                .items_center()
+                                                .on_aux_click(move |ev: &AuxClickEvent| {
+                                                    if ev.button == AuxClickButton::Middle
+                                                        && !sub_sig.get_untracked().pinned
+                                                    {
+                                                        if tab_rename_target.get_untracked()
+                                                            == Some(tid)
+                                                        {
+                                                            tab_rename_target.set(None);
+                                                        }
+                                                        close_preview_tab(tid);
+                                                        cx_c.wb.update(|w| {
+                                                            w.close_tab(tid);
+                                                        });
+                                                        sync_active_tab_into_signals(&cx_c);
+                                                        persist_session_state(
+                                                            SessionSaveScope::SameWorkspace,
+                                                        );
                                                     }
                                                 })
-                                                .hover(|s| s.bg(move || theme().accent))
-                                                .active(|s| s.opacity(0.84))
-                                                .focus_visible(|s| {
-                                                    s.outline(px(2.0))
-                                                        .outline_color(move || theme().ring)
-                                                })
-                                                .child(
-                                                    text(move || sub_sig.get().title)
-                                                        .text_xs()
-                                                        .max_w(px(200.0))
-                                                        .min_w(px(0.0))
-                                                        .truncate()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .style_when(sub_active, |s| {
-                                                            s.font_weight(FontWeight::SEMIBOLD)
+                                                .child(when(is_renaming_sub, move || {
+                                                    input()
+                                                        .label("Rename stacked tab")
+                                                        .value(move || tab_rename_input.get())
+                                                        .on_change(move |v: &str| {
+                                                            tab_rename_input.set(v.to_owned());
                                                         })
-                                                        .text_color(move || {
-                                                            if sub_active() {
-                                                                theme().foreground
-                                                            } else {
-                                                                theme().muted_foreground
+                                                        .on_submit(move |_: &str| {
+                                                            commit_tab_rename(tid);
+                                                        })
+                                                        .on_key_down(move |ev: &KeyEvent| {
+                                                            if ev.key
+                                                                .as_str()
+                                                                .eq_ignore_ascii_case("Escape")
+                                                            {
+                                                                tab_rename_target.set(None);
                                                             }
-                                                        }),
-                                                );
+                                                        })
+                                                        .auto_correct(false)
+                                                        .auto_focus(true)
+                                                        .w(px(150.0))
+                                                        .h(px(20.0))
+                                                        .px(px(5.0))
+                                                        .rounded(px(4.0))
+                                                        .border_1()
+                                                        .border_color(move || theme().ring)
+                                                        .bg(move || theme().card)
+                                                        .text_xs()
+                                                        .text_color(move || theme().foreground)
+                                                }))
+                                                .child(when(
+                                                    move || !is_renaming_sub(),
+                                                    move || {
+                                                        button()
+                                                            .accessibility_label(move || {
+                                                                Some(SharedString::from(
+                                                                    sub_sig.with(|t| {
+                                                                        format!(
+                                                                            "Switch to stacked tab {}",
+                                                                            t.title
+                                                                        )
+                                                                    }),
+                                                                ))
+                                                            })
+                                                            .selected(sub_active)
+                                                            .cursor(Cursor::Pointer)
+                                                            .on_press(move || {
+                                                                home_open.set(false);
+                                                                activate_tab_in_context(&cx_c, tid);
+                                                            })
+                                                            .px(px(8.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(move || {
+                                                                if sub_active() {
+                                                                    theme().accent
+                                                                } else {
+                                                                    theme().sidebar
+                                                                }
+                                                            })
+                                                            .hover(|s| s.bg(move || theme().accent))
+                                                            .active(|s| s.opacity(0.84))
+                                                            .focus_visible(|s| {
+                                                                s.outline(px(2.0)).outline_color(
+                                                                    move || theme().ring,
+                                                                )
+                                                            })
+                                                            .child(
+                                                                text(move || sub_sig.get().title)
+                                                                    .text_xs()
+                                                                    .max_w(px(200.0))
+                                                                    .min_w(px(0.0))
+                                                                    .truncate()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .style_when(sub_active, |s| {
+                                                                        s.font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                    })
+                                                                    .text_color(move || {
+                                                                        if sub_active() {
+                                                                            theme().foreground
+                                                                        } else {
+                                                                            theme().muted_foreground
+                                                                        }
+                                                                    }),
+                                                            )
+                                                    },
+                                                ));
                                             view().flex_shrink(0.0).child(
                                                 tab_context_menu::attach_file_tab_context_menu(
                                                     wb,
@@ -12330,7 +13024,7 @@ pub fn root_shell_with_config(config: ShellLaunchConfig) -> impl IntoElement {
                                                                                                 spawn(async move {
                                                                                                     timer(Duration::from_millis(450)).await;
                                                                                                     if session_cursor_save_seq.get_untracked() == next_seq {
-                                                                                                        persist_session_state(false);
+                                                                                                        persist_session_state(SessionSaveScope::SameWorkspace);
                                                                                                     }
                                                                                                 });
                                                                                             }

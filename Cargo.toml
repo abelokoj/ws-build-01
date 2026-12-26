@@ -36,14 +36,14 @@ unreachable_pub = "deny"
 private_interfaces = "deny"
 
 [workspace.dependencies]
-# Native Shell (NSH v0.11.0 via git tag; works identically locally and in CI)
-nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", features = ["svg"] }
-nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false, features = ["editor", "math"] }
-nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false }
-nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false }
-nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false, features = ["svg", "webp"] }
-nsh-platform-macos = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false, features = ["svg"] }
-nsh-platform-linux = { git = "https://github.com/longbridge/nsh", tag = "v0.11.0", default-features = false, features = ["svg", "webp"] }
+# Native Shell (NSH v0.11.1 via git tag; works identically locally and in CI)
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", features = ["svg"] }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false, features = ["editor", "math"] }
+nsh-engine = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
+nsh-testing = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false, features = ["svg", "webp"] }
+nsh-platform-macos = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false, features = ["svg"] }
+nsh-platform-linux = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false, features = ["svg", "webp"] }
 
 # Universal 597-language syntax highlighting (pinned GitHub revision; works locally and in CI)
 pygments-rs = { git = "https://github.com/abelokoj/pygments-rs", rev = "95d1526615f2c32b13e716e7eff5f6a3e0a7139f" }
@@ -153,7 +153,7 @@ opt-level = 3
 [profile.dev.package.pygments-rs]
 opt-level = 3
 
-# Patched nsh-platform-windows (v0.11.0) for process-wide UI zoom/font-scale bridge,
-# Ctrl+wheel zoom consumption, 120 Hz+ smooth mouse-wheel glide, and cubic downscaling.
+# Patched nsh-platform-windows (v0.11.1) for process-wide UI zoom/font-scale bridge,
+# hidden-host DWM cloaking, Ctrl+wheel zoom consumption, 120 Hz+ smooth wheel glide, and cubic downscaling.
 [patch."https://github.com/longbridge/nsh"]
 nsh-platform-windows = { path = "vendor/nsh-platform-windows" }

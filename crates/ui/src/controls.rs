@@ -37,6 +37,9 @@ pub fn placed_tooltip(label: impl Into<SharedString>, placement: Placement) -> T
         .placement(placement)
         .delay(180.0)
         .offset(px(6.0))
+        .app_class("transition-opacity duration-120 ease-out motion-reduce:transition-none")
+        .starting_class("opacity-0")
+        .ending_class("opacity-0")
         .px_2()
         .py_1()
         .rounded(move || px((theme().radius.0 * 0.75).clamp(0.0, 8.0)))
@@ -145,8 +148,13 @@ pub fn close_x_button_placed(
         .border_curve(BorderCurve::Continuous)
         .items_center()
         .justify_center()
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 140.0_f32 })
         .hover(|s| s.bg(close_hover_bg))
-        .active(|s| s.opacity(0.82))
+        .active(|s| {
+            s.opacity(0.84)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.95_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(icon_view_tinted(Icon::Close, icon_size, move || {
@@ -204,8 +212,13 @@ pub fn close_action_button(
         .justify_center()
         .rounded(move || theme().radius * 0.75)
         .border_curve(BorderCurve::Continuous)
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 150.0_f32 })
         .hover(|s| s.bg(close_hover_bg))
-        .active(|s| s.opacity(0.85))
+        .active(|s| {
+            s.opacity(0.86)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.97_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(text(label).text_xs().text_color(move || {
@@ -329,8 +342,13 @@ fn action_button_inner(
         .justify_center()
         .rounded(move || theme().radius * 0.75)
         .border_curve(BorderCurve::Continuous)
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 150.0_f32 })
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .active(|s| s.opacity(0.85))
+        .active(|s| {
+            s.opacity(0.86)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.97_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45));
     if let Some(tip) = tooltip_text {
         base = base.tooltip(bar_tooltip(tip));
@@ -475,7 +493,12 @@ pub fn toggle_pill(
                 }
             })
         })
-        .active(|s| s.opacity(0.84))
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 150.0_f32 })
+        .active(|s| {
+            s.opacity(0.85)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.97_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
@@ -512,8 +535,13 @@ pub fn sidebar_button(
         .justify_start()
         .rounded(px(6.0))
         .border_curve(BorderCurve::Continuous)
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 150.0_f32 })
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .active(|s| s.opacity(0.85))
+        .active(|s| {
+            s.opacity(0.86)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.97_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45));
 
     match variant {
@@ -607,7 +635,12 @@ pub fn rail_icon_button(
                 s.bg(move || theme().sidebar_accent)
             }
         })
-        .active(|s| s.opacity(0.82))
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 140.0_f32 })
+        .active(|s| {
+            s.opacity(0.84)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.95_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(icon_child)
@@ -667,7 +700,12 @@ pub fn rail_icon_button_sized(
                 s.bg(move || theme().sidebar_accent)
             }
         })
-        .active(|s| s.opacity(0.82))
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 140.0_f32 })
+        .active(|s| {
+            s.opacity(0.84)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.95_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(icon_child)
@@ -728,7 +766,12 @@ pub fn compact_toolbar_icon_button(
                 s.bg(move || theme().accent)
             }
         })
-        .active(|s| s.opacity(0.82))
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 140.0_f32 })
+        .active(|s| {
+            s.opacity(0.84)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.95_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(icon_child)
@@ -745,6 +788,7 @@ pub fn pill_badge(label: impl IntoReactive<SharedString>) -> impl IntoElement {
         .child(
             text(label)
                 .text_xs()
+                .tabular_nums()
                 .text_color(move || theme().muted_foreground),
         )
 }
@@ -778,10 +822,15 @@ pub fn status_pill(
         .rounded(move || theme().radius * 0.5)
         .border_curve(BorderCurve::Continuous)
         .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.opacity(0.85))
+        .transition_transform()
+        .duration(move || if reduce_motion() { 0.0_f32 } else { 150.0_f32 })
+        .active(|s| {
+            s.opacity(0.86)
+                .scale(move || if reduce_motion() { 1.0_f32 } else { 0.97_f32 })
+        })
         .disabled_style(|s| s.opacity(0.45))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-        .child(text(label).text_xs().text_color(move || {
+        .child(text(label).text_xs().tabular_nums().text_color(move || {
             if hovered.get() {
                 theme().accent_foreground
             } else {

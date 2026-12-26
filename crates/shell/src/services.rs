@@ -469,6 +469,90 @@ impl ShellServices {
         })
     }
 
+    /// Loads a single active (non-trashed) persistent Buffer Note by UUID string.
+    #[must_use]
+    pub fn get_persistent_note(&self, note_id_str: &str) -> Option<NoteSummaryItem> {
+        let store = self.notes_store.as_ref()?;
+        let uuid = uuid::Uuid::parse_str(note_id_str.trim()).ok()?;
+        let rec = store.get_note(uuid).ok()?;
+        if rec.deleted_at_ms.is_some() {
+            return None;
+        }
+        let content = store
+            .load_note_content(rec.id, None)
+            .unwrap_or_else(|_| String::new());
+        let scope_label = match rec.scope {
+            NoteScope::Global => "Global".to_owned(),
+            NoteScope::Workspace(_) => "Workspace".to_owned(),
+        };
+        Some(NoteSummaryItem {
+            id: rec.id.to_string(),
+            title: rec.title,
+            language: rec.language_id,
+            scope_label,
+            encrypted: rec.is_encrypted,
+            content,
+        })
+    }
+
+    /// Renames a persistent Buffer Note in SQLite + FTS5 and returns the updated summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the title is blank, the note store is unavailable, or the note ID is invalid.
+    pub fn rename_persistent_note(
+        &mut self,
+        note_id_str: &str,
+        new_title: &str,
+    ) -> Result<NoteSummaryItem, String> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Err("Note title cannot be empty".to_owned());
+        }
+        let store = self
+            .notes_store
+            .as_mut()
+            .ok_or_else(|| "Notes database is unavailable".to_owned())?;
+        let uuid = uuid::Uuid::parse_str(note_id_str.trim())
+            .map_err(|_| "Invalid buffer note identifier".to_owned())?;
+        let rec = store
+            .update_note_metadata(uuid, Some(trimmed), None, None, None, None)
+            .map_err(|err| format!("Failed to rename note: {err}"))?;
+        let content = store
+            .load_note_content(rec.id, None)
+            .unwrap_or_else(|_| String::new());
+        let scope_label = match rec.scope {
+            NoteScope::Global => "Global".to_owned(),
+            NoteScope::Workspace(_) => "Workspace".to_owned(),
+        };
+        Ok(NoteSummaryItem {
+            id: rec.id.to_string(),
+            title: rec.title,
+            language: rec.language_id,
+            scope_label,
+            encrypted: rec.is_encrypted,
+            content,
+        })
+    }
+
+    /// Soft-deletes a persistent Buffer Note into the Notes Trash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store is unavailable or deletion fails.
+    pub fn delete_persistent_note(&mut self, note_id_str: &str) -> Result<(), String> {
+        let store = self
+            .notes_store
+            .as_mut()
+            .ok_or_else(|| "Notes database is unavailable".to_owned())?;
+        let uuid = uuid::Uuid::parse_str(note_id_str.trim())
+            .map_err(|_| "Invalid buffer note identifier".to_owned())?;
+        store
+            .soft_delete_to_trash(uuid)
+            .map(|_| ())
+            .map_err(|err| format!("Failed to delete note: {err}"))
+    }
+
     /// Persists live edits of a Global or Workspace-scoped Buffer Note back to `ecclesia-notes` in O(1).
     pub fn save_persistent_note_content(&mut self, note_id_str: &str, content: &str) {
         let Some(store) = self.notes_store.as_mut() else {

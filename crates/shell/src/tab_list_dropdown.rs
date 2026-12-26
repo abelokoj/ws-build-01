@@ -898,16 +898,20 @@ pub fn tab_list_dropdown_overlay(
                 on_close,
             };
 
-            let sections = scroll().smooth_wheel(true).max_h(px(540.0)).child(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .pb(px(6.0))
-                    .child(section_card(Section::Open, cx, open_entries))
-                    .child(section_card(Section::Inactive, cx, inactive_entries))
-                    .child(section_card(Section::Duplicates, cx, duplicate_entries))
-                    .child(section_card(Section::Closed, cx, closed_entries)),
-            );
+            let sections = scroll()
+                .smooth_wheel(true)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                .max_h(px(540.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .pb(px(6.0))
+                        .child(section_card(Section::Open, cx, open_entries))
+                        .child(section_card(Section::Inactive, cx, inactive_entries))
+                        .child(section_card(Section::Duplicates, cx, duplicate_entries))
+                        .child(section_card(Section::Closed, cx, closed_entries)),
+                );
 
             let resize_handle = view()
                 .test_id("tab-list-resize-handle")
@@ -1145,23 +1149,27 @@ where
             |entry: &TabEntry| entry.key.clone(),
             move |entry, _| tab_entry_row(entry, cx),
         );
-        scroll().smooth_wheel(true).max_h(px(360.0)).child(
-            view()
-                .w_full()
-                .flex_col()
-                .py(px(4.0))
-                .child(rows)
-                .child(when(
-                    move || entries().is_empty(),
-                    move || {
-                        view().px(px(14.0)).py(px(10.0)).child(
-                            text("No tabs in this section")
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                    },
-                )),
-        )
+        scroll()
+            .smooth_wheel(true)
+            .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+            .max_h(px(360.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .py(px(4.0))
+                    .child(rows)
+                    .child(when(
+                        move || entries().is_empty(),
+                        move || {
+                            view().px(px(14.0)).py(px(10.0)).child(
+                                text("No tabs in this section")
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                        },
+                    )),
+            )
     });
 
     view()

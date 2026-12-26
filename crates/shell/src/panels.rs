@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ecclesia_git::{GitFileBadge, head_file_content};
 use ecclesia_modal::InputProfile;
@@ -23,14 +23,20 @@ use ecclesia_ui::controls::{
 };
 use ecclesia_ui::file_icons::{FileTypeIcon, file_type_icon_view};
 use ecclesia_ui::icons::{Icon, icon_view_sized, icon_view_tinted};
-use nsh_base::{button, input, theme};
+use nsh_base::{button, context_menu, input, menu_item, menu_separator, theme};
 use nsh_core::element::{AdaptiveColor, BorderCurve, View, cleanup};
+use nsh_core::keyboard::KeyEvent;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::commands::CommandId;
+use crate::rename::{
+    DiskRenameOutcome, rename_disk_entry, sync_renamed_disk_path_in_workbench,
+    sync_renamed_note_in_workbench, validate_note_title,
+};
 use crate::services::{FolderTreeRow, NoteSummaryItem, ServiceHandle, is_binary_file_path};
 use crate::settings::{step_typst_symbol_box_size, symbol_box_wheel_delta_px};
+use crate::tab_context_menu::reveal_path_in_os_file_manager;
 use crate::typst_modals::{AssetPreviewInfo, is_previewable_asset_path};
 use crate::typst_studio::{
     TypstExportAction, TypstStudioAction, TypstStudioContext, TypstStudioTab, typst_studio_view,
@@ -100,7 +106,9 @@ pub(crate) fn side_panel_drawer(
     let is_floating = move || cx.wb.with(|w| w.panel_behavior == PanelBehavior::Floating);
 
     let drawer_scroll_ref = element_ref();
+    let drawer_scroll_reset = drawer_scroll_ref;
     let drawer_scroll_y = Rc::new(Cell::new(0.0_f32));
+    let drawer_scroll_y_reset = Rc::clone(&drawer_scroll_y);
     let zoom_hold_y = Rc::new(Cell::new(Option::<f32>::None));
     let zoom_hold_seq = Rc::new(Cell::new(0_u64));
     let sy_on_scroll = Rc::clone(&drawer_scroll_y);
@@ -108,6 +116,12 @@ pub(crate) fn side_panel_drawer(
     let sy_on_wheel = Rc::clone(&drawer_scroll_y);
     let hold_on_wheel = Rc::clone(&zoom_hold_y);
     let seq_on_wheel = Rc::clone(&zoom_hold_seq);
+
+    effect(move || {
+        let _ = cx.active_panel.get();
+        drawer_scroll_y_reset.set(0.0);
+        drawer_scroll_reset.scroll_to(point(px(0.0), px(0.0)), false);
+    });
 
     cleanup(move || {
         cx_cleanup.typst_studio.symbols_hovered.set(false);
@@ -205,6 +219,7 @@ pub(crate) fn side_panel_drawer(
                 .test_id("side-panel-scroll")
                 .element_ref(&drawer_scroll_ref)
                 .smooth_wheel(true)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
                 .flex_1()
                 .on_mouse_enter(move |_: &MouseEvent| {
                     cx_hover.typst_studio.symbols_hovered.set(true);
@@ -466,6 +481,7 @@ fn normalize_explorer_path_key(path: &Path) -> String {
 
 fn section_label(label: &'static str) -> impl IntoElement {
     text(label)
+        .role(AccessibilityRole::Header)
         .pt(px(4.0))
         .text_size(px(10.5))
         .font_weight(FontWeight::BOLD)
@@ -576,9 +592,12 @@ fn explorer_panel(
     let new_folder_open = signal(false);
     let new_folder_name = signal(String::new());
     let samples_expanded = signal(false);
+    let selected_path: Signal<Option<PathBuf>> = signal(None);
+    let last_selected_click: Signal<Option<(PathBuf, Instant)>> = signal(None);
     let rename_target: Signal<Option<PathBuf>> = signal(None);
     let rename_input: Signal<String> = signal(String::new());
     let delete_confirm_target: Signal<Option<PathBuf>> = signal(None);
+    const SLOW_RENAME_CLICK_MS: u128 = 350;
     let esc_opts = KeyOptions {
         scope: KeyScope::App,
         when: When::Always,
@@ -1082,13 +1101,48 @@ fn explorer_panel(
                 let row_a11y = if is_dir {
                     format!("Toggle folder {name_for_click}")
                 } else {
-                    format!("Open file {name_for_click}")
+                    format!("Open or click again to rename file {name_for_click}")
                 };
+
+                let path_for_selected_check = row.path.clone();
+                let is_selected_entry = computed(move || {
+                    selected_path.with(|sel| sel.as_ref() == Some(&path_for_selected_check))
+                });
+                let path_for_key_ren = row.path.clone();
+                let name_for_key_ren = row.name.clone();
+                let path_for_ctx_open = row.path.clone();
+                let name_for_ctx_open = row.name.clone();
+                let path_for_ctx_ren = row.path.clone();
+                let name_for_ctx_ren = row.name.clone();
+                let path_for_ctx_reveal = row.path.clone();
+                let path_for_ctx_copy_path = row.path.clone();
+                let name_for_ctx_copy_name = row.name.clone();
+                let path_for_ctx_del = row.path.clone();
 
                 let main_row_btn = button()
                     .accessibility_label(row_a11y)
-                    .selected(move || is_active_doc.get())
+                    .selected(move || is_active_doc.get() || is_selected_entry.get())
                     .on_press(move || {
+                        let now = Instant::now();
+                        let was_selected_and_ready = !is_dir
+                            && selected_path
+                                .with_untracked(|sel| sel.as_ref() == Some(&path_for_click))
+                            && last_selected_click.with_untracked(|prev| {
+                                prev.as_ref().is_some_and(|(p, at)| {
+                                    p == &path_for_click
+                                        && now.duration_since(*at).as_millis()
+                                            >= SLOW_RENAME_CLICK_MS
+                                })
+                            });
+                        if was_selected_and_ready {
+                            delete_confirm_target.set(None);
+                            rename_input.set(name_for_click.clone());
+                            rename_target.set(Some(path_for_click.clone()));
+                            last_selected_click.set(Some((path_for_click.clone(), now)));
+                            return;
+                        }
+                        selected_path.set(Some(path_for_click.clone()));
+                        last_selected_click.set(Some((path_for_click.clone(), now)));
                         if is_dir {
                             let target = path_for_click.clone();
                             cx_open.expanded_dirs.update(|exp| {
@@ -1214,20 +1268,27 @@ fn explorer_panel(
                     .border_curve(BorderCurve::Continuous)
                     .border_1()
                     .border_color(move || {
-                        if is_active_doc.get() {
+                        if is_active_doc.get() || is_selected_entry.get() {
                             theme().primary.opacity(0.55)
                         } else {
                             AdaptiveColor::TRANSPARENT
                         }
                     })
                     .bg(move || {
-                        if is_active_doc.get() {
+                        if is_active_doc.get() || is_selected_entry.get() {
                             theme().accent
                         } else {
                             AdaptiveColor::TRANSPARENT
                         }
                     })
                     .hover(|s| s.bg(move || theme().accent))
+                    .on_key_down(move |ev: &KeyEvent| {
+                        if ev.key.as_str().eq_ignore_ascii_case("F2") {
+                            delete_confirm_target.set(None);
+                            rename_input.set(name_for_key_ren.clone());
+                            rename_target.set(Some(path_for_key_ren.clone()));
+                        }
+                    })
                     .on_mouse_enter(move |_: &MouseEvent| row_hovered.set(true))
                     .on_mouse_leave(move |_: &MouseEvent| row_hovered.set(false));
 
@@ -1416,10 +1477,73 @@ fn explorer_panel(
                         },
                     ));
 
+                let row_with_context_menu = context_menu()
+                    .trigger(row_bar)
+                    .popup_class(
+                        "p-1.5 rounded-xl border border-border bg-popover shadow-lg transition-opacity duration-120 ease-out motion-reduce:transition-none",
+                    )
+                    .popup_starting_class("opacity-0")
+                    .popup_ending_class("opacity-0")
+                    .popup_style(|s| s.min_w(px(208.0)).max_w(px(280.0)))
+                    .child(sidebar_ctx_menu_item(
+                        if is_dir { "Expand / Collapse" } else { "Open" },
+                        move || {
+                            selected_path.set(Some(path_for_ctx_open.clone()));
+                            if is_dir {
+                                let target = path_for_ctx_open.clone();
+                                cx_open.expanded_dirs.update(|exp| {
+                                    if !exp.remove(&target) {
+                                        exp.insert(target);
+                                    }
+                                });
+                            } else {
+                                open_file_path_in_explorer(
+                                    &cx_open,
+                                    &path_for_ctx_open,
+                                    &name_for_ctx_open,
+                                    dispatch,
+                                );
+                            }
+                        },
+                    ))
+                    .child(sidebar_ctx_menu_item("Rename...", move || {
+                        selected_path.set(Some(path_for_ctx_ren.clone()));
+                        delete_confirm_target.set(None);
+                        rename_input.set(name_for_ctx_ren.clone());
+                        rename_target.set(Some(path_for_ctx_ren.clone()));
+                    }))
+                    .child(sidebar_ctx_menu_separator())
+                    .child(sidebar_ctx_menu_item("Show in File Explorer", move || {
+                        if reveal_path_in_os_file_manager(&path_for_ctx_reveal) {
+                            cx_open.toast_status.set(SharedString::from(format!(
+                                "Revealed: {}",
+                                path_for_ctx_reveal.display()
+                            )));
+                        }
+                    }))
+                    .child(sidebar_ctx_menu_item("Copy File Path", move || {
+                        let p = path_for_ctx_copy_path.to_string_lossy().into_owned();
+                        drop(set_clipboard_text(p.clone()));
+                        cx_open
+                            .toast_status
+                            .set(SharedString::from(format!("Copied path: {p}")));
+                    }))
+                    .child(sidebar_ctx_menu_item("Copy File Name", move || {
+                        drop(set_clipboard_text(name_for_ctx_copy_name.clone()));
+                        cx_open.toast_status.set(SharedString::from(format!(
+                            "Copied name: {name_for_ctx_copy_name}"
+                        )));
+                    }))
+                    .child(sidebar_ctx_menu_separator())
+                    .child(sidebar_ctx_menu_item_destructive("Delete", move || {
+                        rename_target.set(None);
+                        delete_confirm_target.set(Some(path_for_ctx_del.clone()));
+                    }));
+
                 view()
                     .w_full()
                     .flex_col()
-                    .child(row_bar)
+                    .child(row_with_context_menu)
                     .child(when(
                         move || {
                             rename_target
@@ -1428,96 +1552,61 @@ fn explorer_panel(
                         move || {
                             let old_path = path_for_rename_submit.clone();
                             let commit_rename = move || {
-                                let next_name = rename_input.get_untracked().trim().to_owned();
-                                if next_name.is_empty()
-                                    || next_name.contains('/')
-                                    || next_name.contains('\\')
-                                    || next_name == "."
-                                    || next_name == ".."
-                                {
-                                    cx_ren.toast_status.set(SharedString::from(
-                                        "Enter a valid single filename (no path separators)",
-                                    ));
-                                    return;
-                                }
-                                let Some(parent) = old_path.parent() else {
-                                    return;
-                                };
-                                let new_path = parent.join(&next_name);
-                                if new_path == old_path {
-                                    rename_target.set(None);
-                                    return;
-                                }
-                                if new_path.exists() {
-                                    cx_ren.toast_status.set(SharedString::from(format!(
-                                        "Target already exists: {next_name}"
-                                    )));
-                                    return;
-                                }
-                                // Fire LSP `workspace/willRenameFiles` BEFORE renaming on disk so
-                                // Tinymist can update `#import` / `#include` paths automatically.
-                                let lsp_edits = cx_ren.services.with(|s| {
-                                    s.request_will_rename_workspace_file(&old_path, &new_path)
-                                });
-                                if let Err(err) = std::fs::rename(&old_path, &new_path) {
-                                    cx_ren.toast_status.set(SharedString::from(format!(
-                                        "Rename failed: {err}"
-                                    )));
-                                    return;
-                                }
-                                let mut updated_imports = 0usize;
-                                for (uri, edits) in lsp_edits {
-                                    if let Some(target_file) =
-                                        crate::file_drop::parse_file_uri(&uri)
-                                        && let Ok(raw) = std::fs::read_to_string(&target_file)
-                                    {
-                                        let patched =
-                                            ecclesia_typst::apply_lsp_text_edits(&raw, &edits);
-                                        if patched != raw
-                                            && std::fs::write(&target_file, &patched).is_ok()
+                                let raw_name = rename_input.get_untracked();
+                                match rename_disk_entry(&old_path, &raw_name, cx_ren.services) {
+                                    Ok(DiskRenameOutcome::Unchanged) => {
+                                        rename_target.set(None);
+                                    }
+                                    Ok(DiskRenameOutcome::Renamed {
+                                        new_path,
+                                        new_name,
+                                        updated_imports,
+                                    }) => {
+                                        let updated_tabs = sync_renamed_disk_path_in_workbench(
+                                            cx_ren.wb,
+                                            &old_path,
+                                            &new_path,
+                                            &new_name,
+                                        );
+                                        if let Some(active_tid) =
+                                            cx_ren.active_tab_id.get_untracked()
+                                            && let Some(active_upd) = updated_tabs
+                                                .iter()
+                                                .find(|u| u.tab_id == active_tid)
                                         {
-                                            updated_imports += 1;
+                                            cx_ren.active_lang.set(SharedString::from(
+                                                active_upd.new_language.clone(),
+                                            ));
                                         }
+                                        // Update pinned_main if the renamed file was pinned.
+                                        let mut updated_pin = None;
+                                        cx_ren.services.with_mut(|mut s| {
+                                            if s.pinned_main.as_deref() == Some(old_path.as_path())
+                                            {
+                                                s.pinned_main = Some(new_path.clone());
+                                                updated_pin =
+                                                    Some(s.relative_display_path(&new_path));
+                                            }
+                                        });
+                                        if let Some(rel) = updated_pin {
+                                            cx_ren.typst_studio.pinned_main.set(Some(rel));
+                                        }
+                                        selected_path.set(Some(new_path));
+                                        rename_target.set(None);
+                                        cx_ren.workspace_root_rev.update(|r| *r += 1);
+                                        let msg = if updated_imports > 0 {
+                                            format!(
+                                                "Renamed to {new_name} (updated {updated_imports} import file(s) via Tinymist)"
+                                            )
+                                        } else {
+                                            format!("Renamed to {new_name}")
+                                        };
+                                        cx_ren.toast_status.set(SharedString::from(msg));
+                                    }
+                                    Err(err) => {
+                                        cx_ren.toast_status.set(SharedString::from(err));
                                     }
                                 }
-                                // Update any open tab pointing to `old_path`.
-                                let old_path_str = old_path.to_string_lossy().into_owned();
-                                let new_path_str = new_path.to_string_lossy().into_owned();
-                                cx_ren.wb.update(|w| {
-                                    for tab in &mut w.tabs {
-                                        if let TabKind::File {
-                                            path: Some(existing),
-                                        } = &mut tab.kind
-                                            && (*existing == old_path_str
-                                                || Path::new(existing.as_str())
-                                                    == old_path.as_path())
-                                        {
-                                            *existing = new_path_str.clone();
-                                            tab.title = next_name.clone();
-                                        }
-                                    }
-                                });
-                                // Update pinned_main if the renamed file was pinned.
-                                let mut updated_pin = None;
-                                cx_ren.services.with_mut(|mut s| {
-                                    if s.pinned_main.as_deref() == Some(old_path.as_path()) {
-                                        s.pinned_main = Some(new_path.clone());
-                                        updated_pin = Some(s.relative_display_path(&new_path));
-                                    }
-                                });
-                                if let Some(rel) = updated_pin {
-                                    cx_ren.typst_studio.pinned_main.set(Some(rel));
-                                }
-                                rename_target.set(None);
-                                cx_ren.workspace_root_rev.update(|r| *r += 1);
-                                let msg = if updated_imports > 0 {
-                                    format!(
-                                        "Renamed to {next_name} (updated {updated_imports} import file(s) via Tinymist)"
-                                    )
-                                } else {
-                                    format!("Renamed to {next_name}")
-                                };
-                                cx_ren.toast_status.set(SharedString::from(msg));
                             };
                             on_key_with("escape", esc_opts, move |_| {
                                 rename_target.set(None);
@@ -1593,7 +1682,7 @@ fn explorer_panel(
                                         .text_color(move || theme().destructive)
                                         .flex_1(),
                                 )
-                                .child(action_button("Yes", ButtonVariant::Danger, move || {
+                                .child(action_button("Delete", ButtonVariant::Danger, move || {
                                     let res = if del_path.is_dir() {
                                         std::fs::remove_dir(&del_path)
                                     } else {
@@ -1619,7 +1708,7 @@ fn explorer_panel(
                                         }
                                     }
                                 }))
-                                .child(action_button("No", ButtonVariant::Ghost, move || {
+                                .child(action_button("Cancel", ButtonVariant::Ghost, move || {
                                     delete_confirm_target.set(None);
                                 }))
                         },
@@ -1850,6 +1939,57 @@ fn workspaces_panel(
         )
 }
 
+fn sidebar_ctx_menu_item(label: &str, on_select: impl Fn() + 'static) -> impl IntoElement {
+    menu_item()
+        .on_select(on_select)
+        .w_full()
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .flex_row()
+        .items_center()
+        .cursor(Cursor::Pointer)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            text(label.to_owned())
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().popover_foreground),
+        )
+}
+
+fn sidebar_ctx_menu_item_destructive(
+    label: &str,
+    on_select: impl Fn() + 'static,
+) -> impl IntoElement {
+    menu_item()
+        .on_select(on_select)
+        .w_full()
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .flex_row()
+        .items_center()
+        .cursor(Cursor::Pointer)
+        .hover(|s| s.bg(move || theme().destructive.opacity(0.14)))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            text(label.to_owned())
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().destructive),
+        )
+}
+
+fn sidebar_ctx_menu_separator() -> impl IntoElement {
+    menu_separator()
+        .my(px(4.0))
+        .h(px(1.0))
+        .w_full()
+        .bg(move || theme().border)
+}
+
 fn buffer_notes_panel(
     cx: PanelContext,
     dispatch: impl Fn(CommandId) + Copy + 'static,
@@ -1859,6 +1999,21 @@ fn buffer_notes_panel(
     let note_q = cx.note_search_query;
     let rev = cx.notes_revision;
     let scratch_dir_sig = cx.scratch_home_dir;
+    let selected_note_id: Signal<Option<String>> = signal(None);
+    let last_note_click: Signal<Option<(String, Instant)>> = signal(None);
+    let rename_note_target: Signal<Option<String>> = signal(None);
+    let rename_note_input: Signal<String> = signal(String::new());
+    let delete_note_confirm_target: Signal<Option<String>> = signal(None);
+    const SLOW_RENAME_CLICK_MS: u128 = 350;
+    let esc_opts = KeyOptions {
+        scope: KeyScope::App,
+        when: When::Always,
+        repeat: false,
+        pass_through: false,
+        for_focus: false,
+        over_focused: OverFocused::Always,
+    };
+
     let active_note_id = computed(move || {
         let _active_id = cx.active_tab_id.get();
         cx.wb.with(|w| {
@@ -1935,26 +2090,49 @@ fn buffer_notes_panel(
             |n| n.id.clone(),
             move |note_sig, _idx| {
                 let note_snapshot = note_sig.get_untracked();
-                let note_id_key = note_snapshot.id;
-                let note_a11y = format!("Open buffer note {}", note_snapshot.title);
+                let note_id_key = note_snapshot.id.clone();
+                let note_id_for_sel = note_id_key.clone();
+                let note_id_for_click = note_id_key.clone();
+                let note_id_for_key = note_id_key.clone();
+                let note_id_for_ren_vis = note_id_key.clone();
+                let note_id_for_del_vis = note_id_key.clone();
+                let note_id_for_ren_btn = note_id_key.clone();
+                let note_id_for_del_btn = note_id_key.clone();
+                let note_id_for_ren_check = note_id_key.clone();
+                let note_id_for_ren_submit = note_id_key.clone();
+                let note_id_for_del_check = note_id_key.clone();
+                let note_id_for_del_exec = note_id_key.clone();
+                let note_id_for_ctx_ren = note_id_key.clone();
+                let note_id_for_ctx_del = note_id_key.clone();
+                let note_a11y = format!(
+                    "Open or click again to rename buffer note {}",
+                    note_snapshot.title
+                );
                 let is_active_note = computed(move || {
                     active_note_id.with(|cur| cur.as_deref() == Some(note_id_key.as_str()))
                 });
-                button()
-                    .accessibility_label(note_a11y)
-                    .selected(move || is_active_note.get())
-                    .on_press(move || on_open_note(note_sig.get_untracked()))
-                    .cursor(Cursor::Pointer)
+                let is_selected_note = computed(move || {
+                    selected_note_id.with(|cur| cur.as_deref() == Some(note_id_for_sel.as_str()))
+                });
+                let row_hovered = signal(false);
+                let show_actions = computed(move || {
+                    row_hovered.get()
+                        || rename_note_target
+                            .with(|t| t.as_deref() == Some(note_id_for_ren_vis.as_str()))
+                        || delete_note_confirm_target
+                            .with(|t| t.as_deref() == Some(note_id_for_del_vis.as_str()))
+                });
+
+                let note_card = view()
                     .w_full()
-                    .px(px(9.0))
-                    .py(px(7.0))
                     .rounded(px(8.0))
                     .border_curve(BorderCurve::Continuous)
                     .flex_row()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(4.0))
+                    .pr(px(5.0))
                     .bg(move || {
-                        if is_active_note.get() {
+                        if is_active_note.get() || is_selected_note.get() {
                             theme().accent
                         } else {
                             theme().card
@@ -1962,21 +2140,59 @@ fn buffer_notes_panel(
                     })
                     .border_1()
                     .border_color(move || {
-                        if is_active_note.get() {
+                        if is_active_note.get() || is_selected_note.get() {
                             theme().primary.opacity(0.55)
                         } else {
                             theme().border
                         }
                     })
                     .hover(|s| s.bg(move || theme().accent))
-                    .active(|s| s.opacity(0.84))
-                    .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                    .on_key_down(move |ev: &KeyEvent| {
+                        if ev.key.as_str().eq_ignore_ascii_case("F2") {
+                            delete_note_confirm_target.set(None);
+                            rename_note_input.set(note_sig.get_untracked().title);
+                            rename_note_target.set(Some(note_id_for_key.clone()));
+                        }
+                    })
+                    .on_mouse_enter(move |_: &MouseEvent| row_hovered.set(true))
+                    .on_mouse_leave(move |_: &MouseEvent| row_hovered.set(false))
                     .child(
-                        view()
+                        button()
+                            .accessibility_label(note_a11y)
+                            .selected(move || is_active_note.get() || is_selected_note.get())
+                            .on_press(move || {
+                                let now = Instant::now();
+                                let already_selected = selected_note_id.with_untracked(|cur| {
+                                    cur.as_deref() == Some(note_id_for_click.as_str())
+                                }) && last_note_click.with_untracked(|prev| {
+                                    prev.as_ref().is_some_and(|(id, at)| {
+                                        id == &note_id_for_click
+                                            && now.duration_since(*at).as_millis()
+                                                >= SLOW_RENAME_CLICK_MS
+                                    })
+                                });
+                                if already_selected {
+                                    delete_note_confirm_target.set(None);
+                                    rename_note_input.set(note_sig.get_untracked().title);
+                                    rename_note_target.set(Some(note_id_for_click.clone()));
+                                    last_note_click.set(Some((note_id_for_click.clone(), now)));
+                                    return;
+                                }
+                                selected_note_id.set(Some(note_id_for_click.clone()));
+                                last_note_click.set(Some((note_id_for_click.clone(), now)));
+                                on_open_note(note_sig.get_untracked());
+                            })
+                            .cursor(Cursor::Pointer)
                             .flex_1()
                             .min_w(px(0.0))
+                            .px(px(9.0))
+                            .py(px(7.0))
                             .flex_col()
                             .gap(px(2.0))
+                            .active(|s| s.opacity(0.84))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0)).outline_color(move || theme().ring)
+                            })
                             .child(
                                 view()
                                     .w_full()
@@ -2010,10 +2226,294 @@ fn buffer_notes_panel(
                                 .text_color(move || theme().muted_foreground),
                             ),
                     )
+                    .child(when(
+                        move || show_actions.get(),
+                        move || {
+                            let ren_id = note_id_for_ren_btn.clone();
+                            let del_id = note_id_for_del_btn.clone();
+                            let del_hovered = signal(false);
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .flex_shrink(0.0)
+                                .child(
+                                    button()
+                                        .accessibility_label("Rename buffer note")
+                                        .tooltip(bar_tooltip("Rename Note"))
+                                        .cursor(Cursor::Pointer)
+                                        .on_press(move || {
+                                            delete_note_confirm_target.set(None);
+                                            let already = rename_note_target.with_untracked(|t| {
+                                                t.as_deref() == Some(ren_id.as_str())
+                                            });
+                                            if already {
+                                                rename_note_target.set(None);
+                                            } else {
+                                                rename_note_input
+                                                    .set(note_sig.get_untracked().title);
+                                                rename_note_target.set(Some(ren_id.clone()));
+                                            }
+                                        })
+                                        .h(px(22.0))
+                                        .px(px(6.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .hover(|s| s.bg(move || theme().secondary))
+                                        .active(|s| s.opacity(0.84))
+                                        .focus_visible(|s| {
+                                            s.outline(px(2.0)).outline_color(move || theme().ring)
+                                        })
+                                        .child(
+                                            text("Rename")
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
+                                )
+                                .child(
+                                    button()
+                                        .accessibility_label("Delete buffer note")
+                                        .tooltip(bar_tooltip("Move Note to Trash"))
+                                        .on_mouse_enter(move |_: &MouseEvent| {
+                                            del_hovered.set(true);
+                                        })
+                                        .on_mouse_leave(move |_: &MouseEvent| {
+                                            del_hovered.set(false);
+                                        })
+                                        .cursor(Cursor::Pointer)
+                                        .on_press(move || {
+                                            rename_note_target.set(None);
+                                            let already =
+                                                delete_note_confirm_target.with_untracked(|t| {
+                                                    t.as_deref() == Some(del_id.as_str())
+                                                });
+                                            if already {
+                                                delete_note_confirm_target.set(None);
+                                            } else {
+                                                delete_note_confirm_target
+                                                    .set(Some(del_id.clone()));
+                                            }
+                                        })
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .hover(|s| s.bg(close_hover_red))
+                                        .active(|s| s.opacity(0.84))
+                                        .focus_visible(|s| {
+                                            s.outline(px(2.0)).outline_color(move || theme().ring)
+                                        })
+                                        .child(icon_view_tinted(Icon::Trash, 14.5, move || {
+                                            if del_hovered.get() {
+                                                close_hover_fg()
+                                            } else {
+                                                theme().muted_foreground
+                                            }
+                                        })),
+                                )
+                        },
+                    ));
+
+                let note_with_ctx = context_menu()
+                    .trigger(note_card)
+                    .popup_class(
+                        "p-1.5 rounded-xl border border-border bg-popover shadow-lg transition-opacity duration-120 ease-out motion-reduce:transition-none",
+                    )
+                    .popup_starting_class("opacity-0")
+                    .popup_ending_class("opacity-0")
+                    .popup_style(|s| s.min_w(px(192.0)).max_w(px(260.0)))
+                    .child(sidebar_ctx_menu_item("Open Note", move || {
+                        on_open_note(note_sig.get_untracked());
+                    }))
+                    .child(sidebar_ctx_menu_item("Rename...", move || {
+                        selected_note_id.set(Some(note_id_for_ctx_ren.clone()));
+                        delete_note_confirm_target.set(None);
+                        rename_note_input.set(note_sig.get_untracked().title);
+                        rename_note_target.set(Some(note_id_for_ctx_ren.clone()));
+                    }))
+                    .child(sidebar_ctx_menu_item("Copy Title", move || {
+                        let title = note_sig.get_untracked().title;
+                        drop(set_clipboard_text(title.clone()));
+                        cx.toast_status
+                            .set(SharedString::from(format!("Copied note title: {title}")));
+                    }))
+                    .child(sidebar_ctx_menu_separator())
+                    .child(sidebar_ctx_menu_item_destructive("Delete to Trash", move || {
+                        rename_note_target.set(None);
+                        delete_note_confirm_target.set(Some(note_id_for_ctx_del.clone()));
+                    }));
+
+                view()
+                    .w_full()
+                    .flex_col()
+                    .child(note_with_ctx)
+                    .child(when(
+                        move || {
+                            rename_note_target
+                                .with(|t| t.as_deref() == Some(note_id_for_ren_check.as_str()))
+                        },
+                        move || {
+                            let target_id = note_id_for_ren_submit.clone();
+                            let commit_note_rename = move || {
+                                let raw = rename_note_input.get_untracked();
+                                let clean = match validate_note_title(&raw) {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        cx.toast_status.set(SharedString::from(err));
+                                        return;
+                                    }
+                                };
+                                match services
+                                    .with_mut(|mut s| s.rename_persistent_note(&target_id, &clean))
+                                {
+                                    Ok(updated) => {
+                                        let _ = sync_renamed_note_in_workbench(
+                                            cx.wb,
+                                            &target_id,
+                                            &updated.title,
+                                        );
+                                        rename_note_target.set(None);
+                                        rev.update(|r| *r += 1);
+                                        cx.toast_status.set(SharedString::from(format!(
+                                            "Renamed note to {}",
+                                            updated.title
+                                        )));
+                                    }
+                                    Err(err) => {
+                                        cx.toast_status.set(SharedString::from(err));
+                                    }
+                                }
+                            };
+                            on_key_with("escape", esc_opts, move |_| {
+                                rename_note_target.set(None);
+                            });
+                            view()
+                                .test_id("note-inline-rename")
+                                .w_full()
+                                .mt(px(3.0))
+                                .mb(px(3.0))
+                                .p(px(5.0))
+                                .rounded(px(7.0))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().primary)
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    input()
+                                        .label("Rename note")
+                                        .value(move || rename_note_input.get())
+                                        .on_change(move |v: &str| {
+                                            rename_note_input.set(v.to_owned())
+                                        })
+                                        .on_submit({
+                                            let commit_submit = commit_note_rename.clone();
+                                            move |_: &str| commit_submit()
+                                        })
+                                        .placeholder("New note title...")
+                                        .placeholder_color(|| color(theme().muted_foreground))
+                                        .caret_color(|| color(theme().primary))
+                                        .auto_correct(false)
+                                        .auto_focus(true)
+                                        .flex_1()
+                                        .h(px(22.0))
+                                        .px(px(6.0))
+                                        .text_xs()
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(action_button(
+                                    "Save",
+                                    ButtonVariant::Primary,
+                                    commit_note_rename,
+                                ))
+                                .child(action_button("Cancel", ButtonVariant::Ghost, move || {
+                                    rename_note_target.set(None);
+                                }))
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            delete_note_confirm_target
+                                .with(|t| t.as_deref() == Some(note_id_for_del_check.as_str()))
+                        },
+                        move || {
+                            on_key_with("escape", esc_opts, move |_| {
+                                delete_note_confirm_target.set(None);
+                            });
+                            let del_id = note_id_for_del_exec.clone();
+                            view()
+                                .test_id("note-inline-delete-confirm")
+                                .w_full()
+                                .mt(px(3.0))
+                                .mb(px(3.0))
+                                .p(px(5.0))
+                                .rounded(px(7.0))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().destructive)
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    text("Move note to Trash?")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().destructive)
+                                        .flex_1(),
+                                )
+                                .child(action_button("Move to Trash", ButtonVariant::Danger, move || {
+                                    match services
+                                        .with_mut(|mut s| s.delete_persistent_note(&del_id))
+                                    {
+                                        Ok(()) => {
+                                            let open_tab_ids: Vec<TabId> =
+                                                cx.wb.with_untracked(|w| {
+                                                    w.tabs
+                                                        .iter()
+                                                        .filter_map(|t| match &t.kind {
+                                                            TabKind::BufferNote {
+                                                                note_id, ..
+                                                            } if note_id == &del_id => Some(t.id),
+                                                            _ => None,
+                                                        })
+                                                        .collect()
+                                                });
+                                            if !open_tab_ids.is_empty() {
+                                                cx.wb.update(|w| {
+                                                    for tid in open_tab_ids {
+                                                        w.close_tab(tid);
+                                                    }
+                                                });
+                                            }
+                                            delete_note_confirm_target.set(None);
+                                            rev.update(|r| *r += 1);
+                                            cx.toast_status.set(SharedString::from(
+                                                "Moved note to Trash",
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            delete_note_confirm_target.set(None);
+                                            cx.toast_status.set(SharedString::from(err));
+                                        }
+                                    }
+                                }))
+                                .child(action_button("Cancel", ButtonVariant::Ghost, move || {
+                                    delete_note_confirm_target.set(None);
+                                }))
+                        },
+                    ))
             },
         )))
         .child(
-            text("Auto-saved automatically with instant crash recovery.")
+            text("Click a selected note again or right-click to rename. Auto-saved with crash recovery.")
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )

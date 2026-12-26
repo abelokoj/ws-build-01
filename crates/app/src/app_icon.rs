@@ -389,6 +389,33 @@ mod win {
         fn SetClassLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> usize;
     }
 
+    // SAFETY: All declarations match the documented Windows SDK `dwmapi.dll` `stdcall` exports.
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: Hwnd,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> Hresult;
+    }
+
+    const DWMWA_CLOAKED: u32 = 14;
+
+    fn is_dwm_cloaked(hwnd: Hwnd) -> bool {
+        let mut cloaked: u32 = 0;
+        // SAFETY: `hwnd` is a live top-level window and `cloaked` is a valid `u32` out buffer.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        hr == 0 && cloaked != 0
+    }
+
     // SAFETY: All declarations match the documented Windows SDK `shell32.dll` `stdcall` exports.
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -693,11 +720,10 @@ mod win {
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, &raw mut win_pid);
         }
-        // Skip hidden internal windows (such as NSH's invisible Window Model v2 host HWND,
-        // `OleDdeWndClass`, and IME windows): sending `WM_SETICON` to a hidden
-        // `WS_EX_NOREDIRECTIONBITMAP` window on Windows 11 triggers DWM non-client frame painting.
+        // Skip hidden or DWM-cloaked internal windows (such as NSH's invisible Window Model v2
+        // host HWND, `OleDdeWndClass`, and IME windows).
         // SAFETY: `hwnd` is a live top-level window enumerated by `EnumWindows`.
-        if win_pid == ctx.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+        if win_pid == ctx.pid && unsafe { IsWindowVisible(hwnd) } != 0 && !is_dwm_cloaked(hwnd) {
             apply_to_hwnd(hwnd, ctx.hinst, ctx.style);
         }
         1
